@@ -1,0 +1,92 @@
+# Scenario 05: Exit VPN Gateway — Embedded Userspace gVisor Exit Node (de-fra-1)
+# Overlay IP: 10.100.0.21/24
+# Sign certificate with: -unsafe-networks "0.0.0.0/0,::/0"
+# Zero host iptables/MASQUERADE or net.ipv4.ip_forward required.
+
+pki:
+  ca: /etc/nebula/ca.crt
+  cert: /etc/nebula/de-fra-1.crt
+  key: /etc/nebula/de-fra-1.key
+
+static_host_map:
+  "10.100.0.1": ["198.51.100.10:4242"]
+
+lighthouse:
+  am_lighthouse: false
+  interval: 60
+  hosts:
+    - "10.100.0.1"
+  link_report_interval: 15s
+
+isolated_exit_cidrs:
+  - "10.100.0.128/25"
+isolated_exit_allowed_targets:
+  - "10.100.0.1"
+  - "10.100.0.21"
+  - "10.100.0.22"
+
+listen:
+  host: 0.0.0.0
+  port: 4242
+  read_buffer: 4194304
+  write_buffer: 4194304
+
+punchy:
+  punch: true
+  respond: true
+
+tun:
+  disabled: false
+  dev: nebula0
+  mtu: 1380
+  tx_queue: 5000
+
+timers:
+  path_probe_interval: 20s
+  path_probe_margin: 10ms
+  bulk_probe_interval: 5m
+  bulk_probe_gate: true
+
+exit_nat:
+  enabled: true
+  mtu: 0
+  mark: 0
+  allow_cidrs: []
+  # Omitting deny_cidrs blocks RFC1918/CGNAT/link-local/ULA behind this exit by default.
+  max_tcp_conns: 4096
+  max_udp_sessions: 4096
+  tcp_dial_timeout: 10s
+  tcp_idle_timeout: 5m
+  udp_idle_timeout: 2m
+  icmp_enabled: true
+
+status:
+  listen: 127.0.0.1:4280
+
+logging:
+  level: info
+  format: text
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any
+    # Isolated exit clients may ONLY traverse exit_nat (never reach host services/TUN).
+    - port: any
+      proto: any
+      group: exit-guests
+      local_cidr: 0.0.0.0/0
+      exit_nat_only: true
+    # Trusted team members may also use exit_nat.
+    - port: any
+      proto: any
+      group: team
+      local_cidr: 0.0.0.0/0
+      exit_nat_only: true

@@ -1,0 +1,88 @@
+# Scenario 06: Desktop Workstation with Local VPN Panel — macOS Client (laptop-alice)
+# Overlay IP: 10.100.0.11/24
+# Run as root via LaunchDaemon with ProcessType=Interactive and Nice=-10!
+# Panel listens strictly on loopback 127.0.0.1:4288.
+
+pki:
+  ca: /etc/nebula/ca.crt
+  cert: /etc/nebula/laptop-alice.crt
+  key: /etc/nebula/laptop-alice.key
+
+static_host_map:
+  "10.100.0.1": ["198.51.100.10:4242"]
+
+lighthouse:
+  am_lighthouse: false
+  interval: 60
+  hosts:
+    - "10.100.0.1"
+  link_report_interval: 15s
+
+listen:
+  host: 0.0.0.0
+  port: 0
+  rebind_on_network_change: true
+  read_buffer: 4194304
+  write_buffer: 4194304
+
+punchy:
+  punch: true
+  respond: true
+
+tun:
+  disabled: false
+  # On macOS, omit or use utun[0-9]+
+  mtu: 1380
+
+timers:
+  path_probe_interval: 20s
+  path_probe_margin: 10ms
+  bulk_probe_interval: 5m
+  bulk_probe_gate: true
+
+exit_client:
+  default_enabled: false
+  exits:
+    - "10.100.0.21" # de-fra-1
+    - "10.100.0.22" # us-nyc-1
+  auto_failover: true
+  auto_failback: false
+  failover_interval: 3s
+  failover_threshold: 3
+  standby_warmup_interval: 20s
+  standby_warmup_count: 2
+  split_routes:
+    - cidr: 192.168.0.0/16
+      direct: true
+      comment: "home/office LAN direct"
+
+vpn_panel:
+  enabled: true
+  always_on: true
+  listen: 127.0.0.1:4288
+  state_dir: /var/run/nebula-vpn-panel
+  dns:
+    - 1.1.1.1
+    - 8.8.8.8
+  bypass_cidrs:
+    - 192.168.0.0/24
+    - 172.20.0.0/16
+
+status:
+  listen: 127.0.0.1:4280
+
+logging:
+  level: info
+  format: text
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any

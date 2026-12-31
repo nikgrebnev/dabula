@@ -1,0 +1,93 @@
+# Scenario 08: Application-Level Egress Proxy — Local Proxy Router (ru-msk-1)
+# Overlay IP: 10.100.0.11/24
+# Exposes local SOCKS5/HTTP CONNECT ports on loopback without altering host routes or DNS.
+# Features warm standby peer tunnels, lowest-RTT upstream selection, and domain suffix rules.
+
+pki:
+  ca: /etc/nebula/ca.crt
+  cert: /etc/nebula/ru-msk-1.crt
+  key: /etc/nebula/ru-msk-1.key
+
+static_host_map:
+  "10.100.0.1": ["198.51.100.10:4242"]
+
+lighthouse:
+  am_lighthouse: false
+  interval: 60
+  hosts:
+    - "10.100.0.1"
+  link_report_interval: 15s
+
+listen:
+  host: 0.0.0.0
+  port: 4242
+  read_buffer: 4194304
+  write_buffer: 4194304
+
+punchy:
+  punch: true
+  respond: true
+
+tun:
+  disabled: false
+  dev: nebula0
+  mtu: 1380
+
+timers:
+  path_probe_interval: 20s
+  path_probe_margin: 10ms
+  bulk_probe_interval: 5m
+  bulk_probe_gate: true
+
+proxy_router:
+  enabled: true
+  mark: 0
+  max_conns: 4096
+  dial_timeout: 10s
+  idle_timeout: 5m
+  failure_cooldown: 15s
+  pools:
+    eu_egress:
+      strategy: lowest_rtt
+      warm_standby: true
+      upstreams:
+        - "10.100.0.21:4289" # de-fra-1
+        - "10.100.0.22:4289" # eu-fi-1
+    us_egress:
+      strategy: ordered
+      warm_standby: true
+      upstreams:
+        - "10.100.0.23:4289" # us-nyc-1
+  listeners:
+    # Smart domain-routing listener for browsers/containers/SDKs:
+    - listen: "127.0.0.1:4290"
+      default_action: direct
+      rules:
+        - pool: eu_egress
+          domains: ["example.org", "cdn.example.net"]
+        - pool: us_egress
+          domains: ["api-us.example.com"]
+    # Dedicated per-pool local ports:
+    - listen: "127.0.0.1:4291"
+      default_pool: eu_egress
+    - listen: "127.0.0.1:4292"
+      default_pool: us_egress
+
+status:
+  listen: 127.0.0.1:4280
+
+logging:
+  level: info
+  format: text
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any

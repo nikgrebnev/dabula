@@ -1,0 +1,85 @@
+# Scenario 09: Managed Node Config (/etc/nebula/config.yaml)
+# Polls Ed25519-signed config bundles from the Control Plane, guards updates with
+# a 45s Dead Man's Switch rollback, and auto-renews its own certificate in-mesh.
+# Typically generated automatically by `curl ... install.sh | sudo sh -s -- --token ...`
+
+pki:
+  ca: /etc/nebula/ca.crt
+  cert: /etc/nebula/laptop-alice.crt
+  key: /etc/nebula/laptop-alice.key
+
+static_host_map:
+  "10.100.0.1": ["198.51.100.10:4242"]
+
+lighthouse:
+  am_lighthouse: false
+  interval: 60
+  hosts:
+    - "10.100.0.1"
+  link_report_interval: 15s
+
+listen:
+  host: 0.0.0.0
+  port: 0
+  read_buffer: 4194304
+  write_buffer: 4194304
+
+punchy:
+  punch: true
+  respond: true
+
+tun:
+  disabled: false
+  dev: nebula0
+  mtu: 1400
+
+timers:
+  path_probe_interval: 20s
+  path_probe_margin: 10ms
+  bulk_probe_interval: 5m
+  bulk_probe_gate: true
+
+sync_agent:
+  enabled: true
+  control_plane_url: "http://10.100.0.1:4299"
+  network_id: "example-mesh"
+  node_id: "laptop-alice"
+  # Replace with the Ed25519 public key from `control_plane.signing_key_path`:
+  control_plane_public_key: "REPLACE_WITH_BASE64_ED25519_PUBLIC_KEY"
+  config_path: "/etc/nebula/config.yaml"
+  state_dir: "/var/lib/dabula/sync"
+  poll_interval: 30s
+  rollback_timeout: 45s
+  auto_apply: true
+  auto_renew: true
+  renew_before: 336h
+  renew_check_interval: 6h
+
+mesh_dns:
+  enabled: true
+  listen: "127.0.0.1:5353"
+  domain: "mesh"
+  upstreams:
+    - "1.1.1.1:53"
+    - "8.8.8.8:53"
+  min_ttl: 60s
+  max_ttl: 1h
+
+status:
+  listen: 127.0.0.1:4280
+
+logging:
+  level: info
+  format: text
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any

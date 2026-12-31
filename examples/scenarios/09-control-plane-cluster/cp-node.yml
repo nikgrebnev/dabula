@@ -1,0 +1,85 @@
+# Scenario 09: Production Fleet with Embedded Control Plane — Control Plane + Lighthouse (eu-fi-1)
+# Overlay IP: 10.100.0.1/24
+# Dual-contour security:
+#   - control_plane.listen (127.0.0.1:4299 or 10.100.0.1:4299): Admin UI + Mesh Sync
+#   - control_plane.bootstrap_listen (0.0.0.0:4300): Isolated token-gated enrollment & binary mirror
+
+pki:
+  ca: /etc/nebula/ca-bundle.crt # ca.crt + subca.crt
+  cert: /etc/nebula/eu-fi-1.crt
+  key: /etc/nebula/eu-fi-1.key
+
+static_host_map: {}
+
+lighthouse:
+  am_lighthouse: true
+  interval: 60
+  link_report_interval: 15s
+  map_push_interval: 15s
+
+listen:
+  host: 0.0.0.0
+  port: 4242
+  read_buffer: 4194304
+  write_buffer: 4194304
+
+punchy:
+  punch: true
+  respond: true
+
+tun:
+  disabled: false
+  dev: nebula0
+  mtu: 1400
+  tx_queue: 5000
+
+timers:
+  path_probe_interval: 20s
+  path_probe_margin: 10ms
+  bulk_probe_interval: 5m
+  bulk_probe_gate: true
+
+control_plane:
+  enabled: true
+  listen: "10.100.0.1:4299"
+  bootstrap_listen: "0.0.0.0:4300"
+  public_base_url: "https://cp.example.com"
+  topology_path: "/etc/dabula/topology.yaml"
+  signing_key_path: "/etc/dabula/cp-ed25519.key"
+  # Sub-CA keeps the root CA private key completely offline:
+  ca_cert: "/etc/nebula/subca.crt"
+  ca_key: "/etc/nebula/subca.key"
+  root_ca_cert: "/etc/nebula/ca.crt"
+  releases_dir: "/var/lib/dabula/releases"
+
+mesh_dns:
+  enabled: true
+  listen: "127.0.0.1:5353"
+  domain: "mesh"
+  upstreams:
+    - "1.1.1.1:53"
+    - "8.8.8.8:53"
+  min_ttl: 60s
+  max_ttl: 1h
+
+status:
+  listen: 127.0.0.1:4280
+
+logging:
+  level: info
+  format: text
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any
+    - port: 4299
+      proto: tcp
+      group: mesh

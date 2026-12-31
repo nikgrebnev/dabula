@@ -1,0 +1,60 @@
+# Scenario 05: Exit VPN Gateway — Lighthouse with Isolated Exit Pool Guard (eu-fi-1)
+# Enforces data-plane isolation for restricted exit clients in 10.100.0.128/25
+# so they can only talk to the designated lighthouse and exit gateways.
+
+pki:
+  ca: /etc/nebula/ca.crt
+  cert: /etc/nebula/eu-fi-1.crt
+  key: /etc/nebula/eu-fi-1.key
+
+static_host_map: {}
+
+lighthouse:
+  am_lighthouse: true
+  interval: 60
+  link_report_interval: 15s
+  map_push_interval: 15s
+
+# Data-plane isolation: peers in 10.100.0.128/25 cannot communicate laterally
+# with general mesh hosts; they may only reach explicitly allowed targets.
+isolated_exit_cidrs:
+  - "10.100.0.128/25"
+isolated_exit_allowed_targets:
+  - "10.100.0.1"
+  - "10.100.0.21"
+  - "10.100.0.22"
+
+listen:
+  host: 0.0.0.0
+  port: 4242
+
+punchy:
+  punch: true
+  respond: true
+
+tun:
+  disabled: false
+  dev: nebula0
+  mtu: 1380
+
+timers:
+  path_probe_interval: 20s
+
+status:
+  listen: 127.0.0.1:4280
+
+logging:
+  level: info
+  format: text
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any

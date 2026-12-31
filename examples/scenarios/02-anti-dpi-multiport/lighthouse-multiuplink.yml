@@ -1,0 +1,71 @@
+# Scenario 02: Anti-DPI Multi-Port Lighthouse (eu-fi-1)
+# Moves lighthouse off well-known UDP/4242 onto a dedicated custom port + backup ports.
+# Note: uplinks[0].port MUST be non-zero on a lighthouse (validated at startup & -test).
+
+pki:
+  ca: /etc/nebula/ca.crt
+  cert: /etc/nebula/eu-fi-1.crt
+  key: /etc/nebula/eu-fi-1.key
+
+static_host_map: {}
+
+lighthouse:
+  am_lighthouse: true
+  interval: 60
+  link_report_interval: 15s
+  map_push_interval: 15s
+  advertise_addrs:
+    - "198.51.100.10:51821"
+    - "198.51.100.10:51822"
+    - "198.51.100.10:51823"
+
+routines: 1
+
+listen:
+  read_buffer: 4194304
+  write_buffer: 4194304
+  uplinks:
+    - name: port-a
+      host: 0.0.0.0
+      port: 51821
+    - name: port-b
+      host: 0.0.0.0
+      port: 51822
+    - name: port-c
+      host: 0.0.0.0
+      port: 51823
+
+punchy:
+  punch: true
+  respond: true
+
+tun:
+  disabled: false
+  dev: nebula0
+  mtu: 1300
+  tx_queue: 5000
+
+timers:
+  path_probe_interval: 20s
+  path_probe_margin: 10ms
+  bulk_probe_interval: 2m
+  bulk_probe_gate: true
+
+status:
+  listen: 127.0.0.1:4280
+
+logging:
+  level: info
+  format: text
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any

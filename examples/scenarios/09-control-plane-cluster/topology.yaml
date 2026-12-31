@@ -1,0 +1,122 @@
+# Scenario 09: Declarative Fleet Topology (/etc/dabula/topology.yaml)
+# Uses 3-layer inheritance: defaults -> profiles -> nodes.
+# Compiled and validated before every atomic save + history/rev-NNNN.yaml snapshot.
+
+version: 1
+rev: 1
+
+network:
+  name: "example-mesh"
+  cidr: "10.100.0.0/24"
+  dns_domain: "mesh"
+  default_mtu: 1400
+  cipher: "aes"
+  cert_duration: "8760h"
+  control_plane:
+    mesh_url: "http://10.100.0.1:4299"
+    bootstrap_url: "https://cp.example.com"
+
+defaults:
+  pki_layout: "standard"
+  pki_dir: "/etc/nebula"
+  tun_dev: "nebula0"
+  listen:
+    read_buffer: 4194304
+    write_buffer: 4194304
+    routines: 1
+  lighthouse:
+    interval: 60
+    link_report_interval: "15s"
+    map_push_interval: "15s"
+  relay:
+    use_relays: true
+    use_map: true
+    use_chains: true
+  timers:
+    path_probe_interval: "20s"
+    path_probe_margin: "10ms"
+    bulk_probe_interval: "5m"
+    bulk_probe_gate: true
+    relay_direct_retry_interval: "3m"
+  mesh_dns:
+    enabled: true
+    listen: "127.0.0.1:5353"
+    domain: "mesh"
+    upstreams: ["1.1.1.1:53", "8.8.8.8:53"]
+    min_ttl: "60s"
+    max_ttl: "1h"
+
+exit_groups:
+  eu-exits:
+    label: "EU Exit Pool"
+    exits: ["de-fra-1"]
+
+domain_routes:
+  - pattern: "*.internal.example.com"
+    action: "direct"
+  - pattern: "*.egress.example.com"
+    exit_group: "eu-exits"
+
+firewall_policies:
+  base-mesh:
+    outbound_action: "drop"
+    inbound_action: "drop"
+    inbound:
+      - proto: "icmp"
+        host: "any"
+      - proto: "tcp"
+        port: "22"
+        group: "ops"
+    outbound:
+      - proto: "any"
+        port: "any"
+        host: "any"
+
+profiles:
+  workstation:
+    role: "client"
+    groups: ["mesh", "workstations"]
+    firewall_policies: ["base-mesh"]
+    exit_client:
+      default_enabled: false
+      exit_group: "eu-exits"
+      auto_failover: true
+    vpn_panel:
+      enabled: true
+      listen: "127.0.0.1:4288"
+  exit-gateway:
+    role: "exit"
+    groups: ["mesh", "exits"]
+    cert_subnets: ["0.0.0.0/0"]
+    firewall_policies: ["base-mesh"]
+    exit_nat:
+      mode: "userspace"
+      icmp_enabled: true
+    firewall_inbound:
+      - proto: "any"
+        port: "any"
+        group: "workstations"
+        local_cidr: "0.0.0.0/0"
+        exit_nat_only: true
+
+nodes:
+  - id: "eu-fi-1"
+    name: "eu-fi-1"
+    vpn_ip: "10.100.0.1"
+    role: "lighthouse"
+    am_lighthouse: true
+    am_relay: true
+    groups: ["mesh", "lighthouses"]
+    public_endpoints: ["198.51.100.10:4242"]
+    firewall_policies: ["base-mesh"]
+
+  - id: "de-fra-1"
+    name: "de-fra-1"
+    vpn_ip: "10.100.0.21"
+    profile: "exit-gateway"
+    public_endpoints: ["203.0.113.21:4242"]
+
+  - id: "laptop-alice"
+    name: "laptop-alice"
+    vpn_ip: "10.100.0.11"
+    profile: "workstation"

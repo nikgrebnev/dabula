@@ -1,0 +1,78 @@
+# Scenario 06: Desktop Workstation with Local VPN Panel — Linux Client (laptop-bob)
+# Overlay IP: 10.100.0.12/24
+# Note: Linux uses userspace exit_client Active-Standby + split routing via vpn_panel / `nebula ctl vpn-*`;
+# macOS PF killswitch is darwin-only (OS driver reports supported: false on Linux).
+
+pki:
+  ca: /etc/nebula/ca.crt
+  cert: /etc/nebula/laptop-bob.crt
+  key: /etc/nebula/laptop-bob.key
+
+static_host_map:
+  "10.100.0.1": ["198.51.100.10:4242"]
+
+lighthouse:
+  am_lighthouse: false
+  interval: 60
+  hosts:
+    - "10.100.0.1"
+  link_report_interval: 15s
+
+listen:
+  host: 0.0.0.0
+  port: 0
+  read_buffer: 4194304
+  write_buffer: 4194304
+
+punchy:
+  punch: true
+  respond: true
+
+tun:
+  disabled: false
+  dev: nebula0
+  mtu: 1380
+
+timers:
+  path_probe_interval: 20s
+  path_probe_margin: 10ms
+  bulk_probe_interval: 5m
+  bulk_probe_gate: true
+
+exit_client:
+  default_enabled: false
+  exits:
+    - "10.100.0.21"
+    - "10.100.0.22"
+  auto_failover: true
+  auto_failback: false
+  standby_warmup_interval: 20s
+  standby_warmup_count: 2
+
+vpn_panel:
+  enabled: true
+  always_on: false
+  listen: 127.0.0.1:4288
+  state_dir: /var/run/nebula-vpn-panel
+  dns:
+    - 1.1.1.1
+    - 8.8.8.8
+
+status:
+  listen: 127.0.0.1:4280
+
+logging:
+  level: info
+  format: text
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any

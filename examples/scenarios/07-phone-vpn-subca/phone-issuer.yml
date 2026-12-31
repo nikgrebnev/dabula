@@ -1,0 +1,72 @@
+# Scenario 07: Mobile Phones & Android (`phone_vpn` + Sub-CA) — Phone Issuer Node
+# Overlay IP: 10.100.0.11/24
+# Issues dabula1: / dabula:// profiles signed by a constrained Subordinate CA
+# (see subca-setup.sh) while keeping the Root CA key offline.
+
+pki:
+  ca: /etc/nebula/ca-bundle.crt # root ca.crt + phone-subca.crt
+  cert: /etc/nebula/issuer-workstation.crt
+  key: /etc/nebula/issuer-workstation.key
+
+static_host_map:
+  "10.100.0.1": ["198.51.100.10:4242"]
+
+lighthouse:
+  am_lighthouse: false
+  interval: 60
+  hosts:
+    - "10.100.0.1"
+  link_report_interval: 15s
+
+listen:
+  host: 0.0.0.0
+  port: 0
+
+punchy:
+  punch: true
+  respond: true
+
+tun:
+  disabled: false
+  mtu: 1380
+
+timers:
+  path_probe_interval: 20s
+
+phone_vpn:
+  enabled: true
+  state_file: /var/lib/dabula/phones.json
+  issuer_cert: /etc/nebula/phone-subca.crt
+  issuer_key: /etc/nebula/phone-subca.key
+  root_ca_cert: /etc/nebula/ca.crt
+  pool_cidr: "10.100.0.128/26"
+  default_ttl: 8760h
+  admin_groups:
+    - "phone-admins"
+  exits:
+    - "10.100.0.21"
+    - "10.100.0.22"
+
+vpn_panel:
+  enabled: true
+  listen: 127.0.0.1:4288
+  state_dir: /var/run/nebula-vpn-panel
+
+status:
+  listen: 127.0.0.1:4280
+
+logging:
+  level: info
+  format: text
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any

@@ -1,0 +1,77 @@
+# Scenario 05: Exit VPN Gateway — Active-Standby Exit Client (laptop-alice)
+# Overlay IP: 10.100.0.11/24
+# Strict single-exit Active-Standby with standby warm-up and split routing.
+
+pki:
+  ca: /etc/nebula/ca.crt
+  cert: /etc/nebula/laptop-alice.crt
+  key: /etc/nebula/laptop-alice.key
+
+static_host_map:
+  "10.100.0.1": ["198.51.100.10:4242"]
+
+lighthouse:
+  am_lighthouse: false
+  interval: 60
+  hosts:
+    - "10.100.0.1"
+  link_report_interval: 15s
+
+listen:
+  host: 0.0.0.0
+  port: 0
+  read_buffer: 4194304
+  write_buffer: 4194304
+
+punchy:
+  punch: true
+  respond: true
+
+tun:
+  disabled: false
+  dev: nebula0
+  mtu: 1380
+
+timers:
+  path_probe_interval: 20s
+  path_probe_margin: 10ms
+  bulk_probe_interval: 5m
+  bulk_probe_gate: true
+
+exit_client:
+  default_enabled: true
+  exits:
+    - "10.100.0.21" # de-fra-1 (primary)
+    - "10.100.0.22" # us-nyc-1 (warm standby)
+  auto_failover: true
+  auto_failback: false
+  failover_interval: 3s
+  failover_threshold: 3
+  standby_warmup_interval: 20s
+  standby_warmup_count: 2
+  split_routes:
+    - cidr: 192.168.0.0/16
+      direct: true
+      comment: "keep local LAN direct"
+    - cidr: 203.0.113.0/24
+      via: "10.100.0.22"
+      comment: "pin partner prefix via us-nyc-1"
+
+status:
+  listen: 127.0.0.1:4280
+
+logging:
+  level: info
+  format: text
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any

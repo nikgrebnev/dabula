@@ -7,6 +7,10 @@ pki:
   ca: /etc/nebula/ca.crt
   cert: /etc/nebula/host.crt
   key: /etc/nebula/host.key
+  # issuer_cert is an optional subordinate CA (Sub-CA) certificate appended to this
+  # node's leaf certificate in handshake messages so peers verifying against the
+  # root CA can validate the 2-level chain. Reloadable.
+  #issuer_cert: /etc/nebula/subca.crt
   # blocklist is a list of certificate fingerprints that we will refuse to talk to
   # Entries are the hex fingerprints shown by `nebula-cert print`, an invalid entry fails startup and reload.
   #blocklist:
@@ -672,7 +676,7 @@ logging:
 # Prerequisites:
 #   - Sign this node's certificate with -subnets 0.0.0.0/0 (or target prefixes).
 #   - Allow exit traffic in firewall.inbound with local_cidr: 0.0.0.0/0.
-#   See docs/exit-nat.md for full details on MTU/MSS, deny_cidrs, and limits.
+#   See docs/en/exit-and-vpn-panel.md for full details on MTU/MSS, deny_cidrs, and limits.
 #exit_nat:
   # Startup-only; requires restart when changed. Default: false.
   #enabled: false
@@ -753,7 +757,7 @@ logging:
 
 # Local web control panel for managing exit_client Active-Standby routing,
 # split routing, channel telemetry, and macOS PF killswitch/DNS integration.
-# Off by default. See docs/vpn-panel.md for the security model, HTTP JSON API,
+# Off by default. See docs/en/exit-and-vpn-panel.md for the security model, HTTP JSON API,
 # CLI commands, and macOS Always-On details.
 # `enabled`, `listen`, and `state_dir` require restart; `always_on`, `dns`,
 # and `bypass_cidrs` are live-reloadable.
@@ -843,7 +847,130 @@ firewall:
 
     # Expose a subnet (unsafe route) to hosts with the group remote_client
     # This example assume you have a subnet of 192.168.100.1/24 or larger encoded in the certificate
+    # Set `exit_nat_only: true` on an inbound rule (exit_nat nodes only) to restrict
+    # matched peers exclusively to external exit_nat traffic (blocking this node's
+    # own overlay IP, broadcast, and multicast).
     - port: 8080
       proto: tcp
       group: remote_client
       local_cidr: 192.168.100.1/24
+      #exit_nat_only: false
+
+# ---------------------------------------------------------------------------
+# Dabula Extensions Reference
+# ---------------------------------------------------------------------------
+
+# Peer isolation for untrusted / phone exit clients. Reloadable.
+# Peers inside isolated_exit_cidrs may reach only lighthouses, live exit_nat nodes,
+# and explicit isolated_exit_allowed_targets (never each other or internal hosts).
+#isolated_exit_cidrs:
+#  - 10.100.200.0/24
+#isolated_exit_allowed_targets:
+#  - 10.100.0.1
+
+# Embedded server-side SOCKS5 TCP CONNECT + HTTP CONNECT egress proxy.
+# Overlay-only listener binding enforced; zero host forwarding/NAT required.
+# `enabled` and `listen` require restart; all other keys are reloadable.
+#egress_proxy:
+#  enabled: false
+#  listen: "10.100.0.1:4289"      # Must be one of this node's own overlay VPN IPs
+#  allow_socks5: true
+#  allow_http_connect: true
+#  allow_cidrs: []
+#  #deny_cidrs: []                # Omit for default RFC1918/CGNAT/link-local/ULA SSRF protection
+#  mark: 0                        # Linux SO_MARK (int or 0x hex)
+#  max_conns: 4096
+#  dial_timeout: 10s
+#  idle_timeout: 5m
+
+# Embedded client-side SOCKS5 + HTTP CONNECT proxy router with live health failover
+# and automatic self-pool direct short-circuiting.
+# `enabled` and `listeners[].listen` require restart; pools, rules, and limits reload on SIGHUP.
+#proxy_router:
+#  enabled: false
+#  #deny_cidrs: []
+#  mark: 0
+#  max_conns: 4096
+#  dial_timeout: 10s
+#  idle_timeout: 5m
+#  failure_cooldown: 15s
+#  pools:
+#    eu:
+#      strategy: lowest_rtt       # lowest_rtt (default) | ordered
+#      warm_standby: true
+#      upstreams:
+#        - "10.100.0.1:4289"
+#        - "10.100.0.2:4289"
+#  listeners:
+#    - listen: "127.0.0.1:4290"   # Must be loopback, RFC1918, ULA, or own overlay IP
+#      default_action: direct     # direct | deny (or specify default_pool instead)
+#      rules:
+#        - pool: eu
+#          domains: ["example.com"]
+
+# Opt-in embedded split-DNS resolver (miekg/dns UDP+TCP). Never touches /etc/resolv.conf.
+# Resolves *.<domain> locally and injects TTL-bounded /32 + /128 split routes into exit_client.
+#mesh_dns:
+#  enabled: false
+#  listen: "127.0.0.1:5353"
+#  domain: "mesh"
+#  upstreams: ["1.1.1.1:53", "8.8.8.8:53"]
+#  min_ttl: 60s
+#  max_ttl: 1h
+#  host_ttl: 30s
+#  #hosts:
+#  #  eu-fi-1: ["10.100.0.1"]
+#  #exit_groups:
+#  #  eu: ["10.100.0.1", "10.100.0.2"]
+#  #domain_routes:
+#  #  - pattern: "*.internal.example.com"
+#  #    action: "direct"
+#  #  - pattern: "*.egress.example.com"
+#  #    exit_group: "eu"
+
+# Mobile phone VPN registry and QR (dabula1: / dabula://) provisioning.
+# `enabled` and `state_file` require restart; pool/TTL/exits/certs reload on SIGHUP.
+#phone_vpn:
+#  enabled: false
+#  state_file: /var/lib/dabula/phones.json
+#  pool_cidr: 10.100.200.0/24
+#  default_ttl: 8760h
+#  admin_groups: ["admins"]
+#  exits: ["10.100.0.1"]
+#  #issuer_cert: /etc/nebula/phone-subca.crt
+#  #issuer_key: /etc/nebula/phone-subca.key
+#  #root_ca_cert: /etc/nebula/ca.crt
+#  #peer_ca_cert: /etc/nebula/ca.crt
+
+# Embedded zero-database Declarative Control Plane (Constructor UI, Mesh Sync, Bootstrap, Sub-CA).
+# All control_plane keys require restart when changed.
+#control_plane:
+#  enabled: false
+#  listen: "127.0.0.1:4299"
+#  #bootstrap_listen: "0.0.0.0:4300"
+#  #public_base_url: "https://cp.example.com"
+#  topology_path: "/etc/dabula/topology.yaml"
+#  signing_key_path: "/etc/dabula/cp-ed25519.key"
+#  #admin_token: ""
+#  #allow_non_loopback_admin: false
+#  #releases_dir: "/var/lib/dabula/releases"
+#  #upstream_releases_url: "https://releases.example.com/dabula"
+#  #ca_cert: "/etc/nebula/subca.crt"
+#  #ca_key: "/etc/nebula/subca.key"
+#  #root_ca_cert: "/etc/nebula/ca.crt"
+
+# In-mesh live config sync agent with 45s Dead Man's Switch rollback & cert auto-renewal.
+#sync_agent:
+#  enabled: false
+#  control_plane_url: "http://10.100.0.1:4299"
+#  network_id: "example-mesh"
+#  node_id: "node-1"
+#  control_plane_public_key: "<base64-ed25519-pubkey>"
+#  config_path: "/etc/nebula/config.yaml"
+#  state_dir: "/var/lib/dabula/sync"
+#  poll_interval: 30s
+#  rollback_timeout: 45s
+#  auto_apply: true
+#  auto_renew: false
+#  renew_before: 336h
+#  renew_check_interval: 6h

@@ -1,0 +1,69 @@
+# Scenario 04: Relays, 2-Hop Chains & Direct Recovery — Relay A (ru-msk-1)
+# Overlay IP: 10.100.0.2/24
+# Permits 2-hop chain forwarding with Relay B (10.100.0.3).
+
+pki:
+  ca: /etc/nebula/ca.crt
+  cert: /etc/nebula/relay-a.crt
+  key: /etc/nebula/relay-a.key
+
+static_host_map:
+  "10.100.0.1": ["198.51.100.10:4242"]
+  "10.100.0.3": ["203.0.113.30:4242"]
+
+lighthouse:
+  am_lighthouse: false
+  interval: 60
+  hosts:
+    - "10.100.0.1"
+  link_report_interval: 15s
+
+listen:
+  host: 0.0.0.0
+  port: 4242
+  read_buffer: 4194304
+  write_buffer: 4194304
+
+punchy:
+  punch: true
+  respond: true
+
+relay:
+  am_relay: true
+  low_mtu: false
+  use_relays: true
+  use_map: true
+  chain_peers:
+    - "10.100.0.3"
+
+tun:
+  disabled: false
+  dev: nebula0
+  mtu: 1380
+  tx_queue: 5000
+
+timers:
+  path_probe_interval: 20s
+  path_probe_margin: 10ms
+  path_probe_spread: 15
+  bulk_probe_interval: 5m
+  bulk_probe_gate: true
+
+status:
+  listen: 127.0.0.1:4280
+
+logging:
+  level: info
+  format: text
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any

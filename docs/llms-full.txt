@@ -1,0 +1,2385 @@
+=== FILE: llms.txt ===
+
+# Dabula
+
+> Dabula is a production-hardened fork of Slack's Nebula overlay network (`https://github.com/nikgrebnev/dabula`, mirror branch `dabula/v1.12` on `nikgrebnev/nebula`), adding active multi-uplink failover (`listen.uplinks`), 32 KB anti-DPI bulk probing, 2-hop relay chains, embedded gVisor `exit_nat`, `egress_proxy` + `proxy_router`, a zero-DB Control Plane with 45s Dead Man's Switch rollback and in-mesh Sub-CA renewal, `mesh_dns`, local `vpn_panel` with macOS PF killswitch, Sub-CA `phone_vpn`, and Reed-Solomon FEC post-quantum hybrid handshakes—all inside the single `nebula` binary.
+
+## Start Here (For Agents)
+
+- [LLM Cluster Deployment Guide (EN)](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/llm/cluster-deployment.md) ([Pages](https://nikgrebnev.github.io/dabula/#/llm/cluster-deployment)): Deterministic zero-guessing deployment runbook with hard startup invariants, turnkey recipes, health checks, and rollback procedures.
+- [LLM Cluster Deployment Guide (RU)](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/llm/cluster-deployment.ru.md) ([Pages](https://nikgrebnev.github.io/dabula/#/llm/cluster-deployment.ru)): Russian mirror of the deterministic LLM deployment runbook.
+- [Config & Topology JSON Schema](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/llm/config-schema.json) ([Pages](https://nikgrebnev.github.io/dabula/llm/config-schema.json)): Draft 2020-12 JSON Schema for all `config.yml` stanzas and `$defs.TopologyYaml`.
+- [5-Minute Quickstart](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/quickstart.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/quickstart)): Install binaries/source/Docker, generate PKI, configure a 3-node mesh, and run as a service.
+- [Exhaustive Config Reference](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/config-reference.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/config-reference)): Every YAML key, default, SIGHUP reloadability flag, and startup validation rule.
+
+## Machine-Readable Indexes & Schemas
+
+- [llms.txt (Raw)](https://raw.githubusercontent.com/nikgrebnev/dabula/main/llms.txt) ([Pages](https://nikgrebnev.github.io/dabula/llms.txt)): Compact `llmstxt.org` index of all Dabula documentation, schemas, and scenario configs.
+- [llms-full.txt (Raw)](https://raw.githubusercontent.com/nikgrebnev/dabula/main/llms-full.txt) ([Pages](https://nikgrebnev.github.io/dabula/llms-full.txt)): Single-file consolidated bundle containing `llms.txt`, LLM deployment guide, and core English docs.
+- [config-schema.json (Raw)](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/llm/config-schema.json) ([Pages](https://nikgrebnev.github.io/dabula/llm/config-schema.json)): Machine-readable schema for node `config.yml` and Control Plane `topology.yaml`.
+- [Standalone Config Constructor](https://nikgrebnev.github.io/dabula/constructor/) ([Source](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/constructor/index.html)): Offline-capable browser tool for generating validated `config.yml`, `topology.yaml`, PKI commands, and sysctl scripts.
+
+## English Documentation
+
+- [Quickstart](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/quickstart.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/quickstart)): Installation, CA/cert creation, 3-node mesh setup, connectivity checks, and systemd/macOS/Windows service scripts.
+- [Architecture](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/architecture.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/architecture)): Overview of multi-uplink sockets, 32 KB bulk probes, 2-hop relays, gVisor `exit_nat`, dual-contour Control Plane, and PQC FEC.
+- [10 Real-World Scenarios](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/scenarios.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/scenarios)): Production recipes for anti-DPI multi-port, dual-WAN Linux, relays, exit VPN, `vpn_panel`, `phone_vpn`, `proxy_router`, Control Plane, and PQC.
+- [Config Constructors](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/constructor.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/constructor)): Guide to the embedded 4-tab Control Plane constructor and standalone browser constructor.
+- [Control Plane, Live Sync & Split-DNS](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/control-plane.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/control-plane)): 3-layer `topology.yaml`, dual-contour security, `sync_agent` 45s Dead Man's Switch, in-mesh renewal, `mesh_dns`, and 1-command bootstrap.
+- [Exit NAT, VPN Panel & Phone VPN](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/exit-and-vpn-panel.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/exit-and-vpn-panel)): Embedded gVisor `exit_nat`, Active-Standby `exit_client`, `isolated_exit_cidrs`, loopback `vpn_panel` with macOS PF killswitch, and `phone_vpn`.
+- [Egress Proxy & Proxy Router](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/egress-proxy.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/egress-proxy)): Server-side SOCKS5/HTTP CONNECT `egress_proxy` and client-side multi-pool domain-routing `proxy_router`.
+- [Transport, Multi-WAN, Relays & PQC](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/transport-and-tuning.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/transport-and-tuning)): `listen.uplinks`, 32 KB bulk probing, 2-hop relay chains, Linux BBR/offloads/CPU pinning, and Reed-Solomon GF(2^8) PQC handshakes.
+- [Config Reference](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/config-reference.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/config-reference)): Exhaustive YAML stanza reference with defaults, SIGHUP reloadability, and hard validation constraints.
+- [CLI & HTTP/Metrics API](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/cli-and-api.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/cli-and-api)): Flags for `nebula`, `nebula ctl`, `nebula-cert`, `nebula-service`, Control Plane/VPN Panel/Status HTTP APIs, and Prometheus metrics.
+- [Troubleshooting & Field Diagnostics](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/troubleshooting.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/troubleshooting)): Diagnosing single-stream CUBIC vs BBR throughput, 16 KB DPI cuts, relay stickiness, macOS QoS stalls, and rollback recovery.
+
+## Russian Documentation
+
+- [Быстрый старт](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/quickstart.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/quickstart)): Установка бинарников/из исходников/Docker, PKI, базовый 3-узловой mesh и системные сервисы.
+- [Архитектура](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/architecture.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/architecture)): Обзор мульти-аплинков, 32 КБ bulk-проб, 2-hop релеев, gVisor `exit_nat`, двухконтурного Control Plane и PQC FEC.
+- [10 практических сценариев](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/scenarios.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/scenarios)): Готовые рецепты для anti-DPI, dual-WAN Linux, релеев, exit VPN, `vpn_panel`, `phone_vpn`, `proxy_router`, Control Plane и PQC.
+- [Конструкторы конфигов](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/constructor.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/constructor)): Работа со встроенным 4-вкладочным конструктором Control Plane и автономным веб-конструктором.
+- [Control Plane, Live Sync и Split-DNS](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/control-plane.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/control-plane)): 3-слойная `topology.yaml`, двухконтурная безопасность, 45s Dead Man's Switch, автообновление сертификатов, `mesh_dns` и bootstrap.
+- [Exit NAT, VPN Panel и Phone VPN](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/exit-and-vpn-panel.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/exit-and-vpn-panel)): Встроенный gVisor `exit_nat`, Active-Standby `exit_client`, `isolated_exit_cidrs`, `vpn_panel` с PF killswitch на macOS и `phone_vpn`.
+- [Egress Proxy и Proxy Router](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/egress-proxy.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/egress-proxy)): Серверный SOCKS5/HTTP CONNECT `egress_proxy` и клиентский мульти-пул роутер `proxy_router`.
+- [Транспорт, Multi-WAN, релеи и PQC](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/transport-and-tuning.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/transport-and-tuning)): `listen.uplinks`, 32 КБ пробы, 2-hop цепочки, тюнинг Linux BBR/offloads/CPU pinning и Reed-Solomon PQC-хендшейки.
+- [Справочник конфигурации](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/config-reference.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/config-reference)): Полный справочник секций YAML, значений по умолчанию, перезагрузки по SIGHUP и ограничений валидации.
+- [CLI и HTTP/Metrics API](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/cli-and-api.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/cli-and-api)): Флаги `nebula`, `nebula ctl`, `nebula-cert`, `nebula-service`, HTTP API и метрики Prometheus.
+- [Диагностика и устранение сбоев](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/troubleshooting.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/troubleshooting)): Диагностика однопоточного TCP CUBIC vs BBR, срезов DPI 16 КБ, залипания на релеях, QoS на macOS и отката.
+
+## Ready-to-Run Scenario Configs
+
+- [Full Annotated Example Config](https://raw.githubusercontent.com/nikgrebnev/dabula/main/examples/config.yml): Complete reference `config.yml` with inline comments for every subsystem.
+- [01 Minimal Mesh](https://github.com/nikgrebnev/dabula/tree/main/examples/scenarios/01-minimal-mesh): 3-node baseline mesh (`lighthouse.yml`, `node-a.yml`, `node-b.yml`).
+- [02 Anti-DPI Multi-Port](https://github.com/nikgrebnev/dabula/tree/main/examples/scenarios/02-anti-dpi-multiport): Multi-port lighthouse off `:4242` + 3 ephemeral client uplinks + 32 KB `bulk_probe_gate` (`lighthouse-multiuplink.yml`, `node-multiport.yml`).
+- [03 Multi-WAN Linux](https://github.com/nikgrebnev/dabula/tree/main/examples/scenarios/03-multi-wan-linux): Dual-ISP `SO_MARK` uplinks + `ip rule fwmark` policy routing (`node-dual-wan.yml`, `policy-routing.sh`).
+- [04 Relays & 2-Hop Chains](https://github.com/nikgrebnev/dabula/tree/main/examples/scenarios/04-relays-and-chains): Mutual `chain_peers`, `use_map`, `use_chains`, and `"PNCH"` direct recovery (`relay-a.yml`, `relay-b.yml`, `client-chains.yml`).
+- [05 Exit VPN Gateway](https://github.com/nikgrebnev/dabula/tree/main/examples/scenarios/05-exit-vpn-gateway): Embedded gVisor `exit_nat`, `isolated_exit_cidrs`, `exit_nat_only: true`, and `exit_client` (`lighthouse-isolated.yml`, `exit-node.yml`, `client-exit.yml`).
+- [06 Desktop VPN Panel](https://github.com/nikgrebnev/dabula/tree/main/examples/scenarios/06-desktop-vpn-panel): Loopback `vpn_panel` with `always_on` macOS PF killswitch and Linux desktop client (`macos-client.yml`, `linux-client.yml`).
+- [07 Phone VPN & Sub-CA](https://github.com/nikgrebnev/dabula/tree/main/examples/scenarios/07-phone-vpn-subca): Constrained `sign-subca` script and QR phone issuer config (`subca-setup.sh`, `phone-issuer.yml`).
+- [08 Egress Proxy & Router](https://github.com/nikgrebnev/dabula/tree/main/examples/scenarios/08-egress-proxy-router): Overlay SOCKS5/HTTP CONNECT `egress_proxy` + domain-routing `proxy_router` (`egress-proxy-node.yml`, `local-proxy-router.yml`).
+- [09 Control Plane Cluster](https://github.com/nikgrebnev/dabula/tree/main/examples/scenarios/09-control-plane-cluster): Zero-DB Control Plane, `topology.yaml`, and `sync_agent` managed node (`cp-node.yml`, `topology.yaml`, `managed-node.yml`).
+- [10 PQC FEC Handshakes](https://github.com/nikgrebnev/dabula/tree/main/examples/scenarios/10-pqc-fec-handshakes): Post-quantum hybrid `Ed25519-MLKEM768-MLDSA65` node with `repair_delay` (`pqc-node.yml`).
+- [Service Scripts (systemd / macOS / OpenRC)](https://github.com/nikgrebnev/dabula/tree/main/examples/service_scripts): `nebula.service`, `nebula.plist` (`ProcessType=Interactive`, `Nice=-10`), `nebula.open-rc`, and `nebula.init.d.sh`.
+
+## Optional / Companion Repos
+
+- [nikgrebnev/dabula](https://github.com/nikgrebnev/dabula): Primary Dabula source repository (`main` branch) and prebuilt releases.
+- [nikgrebnev/nebula (`dabula/v1.12`)](https://github.com/nikgrebnev/nebula/tree/dabula/v1.12): Upstream-aligned mirror branch.
+- [nikgrebnev/dabula-android](https://github.com/nikgrebnev/dabula-android): Companion Android client with 8-network muxing, per-app UID routing, mobile `mesh_dns`, and QR enrollment.
+- [slackhq/nebula](https://github.com/slackhq/nebula): Upstream Nebula project.
+
+
+=== FILE: docs/llm/cluster-deployment.md ===
+
+# Dabula Cluster Deployment Guide (For LLM / AI Agents)
+
+> Deterministic, zero-guessing deployment manual for AI coding and operations agents deploying **Dabula** (a production-hardened fork of Slack's Nebula). Every rule, command, endpoint, and validation constraint below is verified against the Dabula Go codebase and `docs/en/config-reference.md`.
+
+---
+
+## 1. Where to Fetch Indexes, Schemas & Artifacts
+
+### Repositories & Documentation Portal
+- **Primary repository:** `https://github.com/nikgrebnev/dabula` (`main` branch)
+- **Upstream-aligned mirror:** `https://github.com/nikgrebnev/nebula` (`dabula/v1.12` branch)
+- **Interactive docs portal:** `https://nikgrebnev.github.io/dabula/`
+- **Standalone visual Config Constructor:** `https://nikgrebnev.github.io/dabula/constructor/`
+
+### Machine-Readable Indexes & Schema (Read First)
+| Artifact | Raw GitHub URL | GitHub Pages URL | Purpose |
+| --- | --- | --- | --- |
+| Compact index (`llms.txt`) | `https://raw.githubusercontent.com/nikgrebnev/dabula/main/llms.txt` | `https://nikgrebnev.github.io/dabula/llms.txt` | Compact `llmstxt.org` map of all docs, scenarios, and schemas — fetch this first. |
+| Full bundle (`llms-full.txt`) | `https://raw.githubusercontent.com/nikgrebnev/dabula/main/llms-full.txt` | `https://nikgrebnev.github.io/dabula/llms-full.txt` | Single-file consolidated technical bundle of core Dabula documentation. |
+| JSON Schema (`config-schema.json`) | `https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/llm/config-schema.json` | `https://nikgrebnev.github.io/dabula/llm/config-schema.json` | Draft 2020-12 JSON Schema covering `config.yml` and `topology.yaml`. |
+| Agent deployment guide (EN) | `https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/llm/cluster-deployment.md` | `https://nikgrebnev.github.io/dabula/#/llm/cluster-deployment` | This operational deployment runbook. |
+| Agent deployment guide (RU) | `https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/llm/cluster-deployment.ru.md` | `https://nikgrebnev.github.io/dabula/#/llm/cluster-deployment.ru` | Russian mirror of this runbook. |
+
+### Binaries, Source Builds, Docker & Mobile
+- **Prebuilt releases (Linux, macOS, Windows, FreeBSD):** `https://github.com/nikgrebnev/dabula/releases/latest` (each archive ships `nebula` and `nebula-cert`).
+- **Deterministic Go source build (`CGO_ENABLED=0`):**
+  ```sh
+  git clone https://github.com/nikgrebnev/dabula.git
+  cd dabula
+  VERSION="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+  CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.Build=${VERSION}" -o nebula ./cmd/nebula
+  CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.Build=${VERSION}" -o nebula-cert ./cmd/nebula-cert
+  ```
+- **Docker image build & run:**
+  ```sh
+  make docker
+  docker run --rm --cap-add=NET_ADMIN --device=/dev/net/tun \
+    -v /etc/nebula:/etc/nebula:ro \
+    -p 4242:4242/udp \
+    nebulaoss/nebula -config /etc/nebula/config.yml
+  ```
+- **Android companion APK (`dabula-android`):** `https://github.com/nikgrebnev/dabula-android/releases/latest` (supports up to 8 concurrent networks, per-app UID routing, mobile `mesh_dns`, and `dabula1:`/`dabula://` QR import).
+
+---
+
+## 2. Hard Invariants (NEVER Violate)
+
+Startup and `nebula -test` reject violations of these exact runtime rules:
+
+1. **Multi-uplink routine lock:** Whenever `listen.uplinks` is non-empty, top-level **`routines: 1`** is mandatory (`listen.uplinks needs routines: 1`).
+2. **Uplink limit:** `listen.uplinks` accepts **at most 4 entries** (`maxUplinks = 4`), each with a unique `name` and unique non-zero `host:port` bind.
+3. **Lighthouse primary uplink port:** When `lighthouse.am_lighthouse: true`, **`listen.uplinks[0].port` MUST NOT be `0`** (must be an explicit fixed port such as `51821`). Secondary uplinks (`uplinks[1..3]`) may use `port: 0`. Also, `lighthouse.hosts` must be empty when `am_lighthouse: true`.
+4. **Shadowed `listen.host`/`listen.port`:** Whenever `listen.uplinks` is set, top-level `listen.host` and `listen.port` are **ignored** (and in `topology.yaml`, setting both `port` and `uplinks` on the same profile/node is rejected).
+5. **Loopback-only `vpn_panel`:** `vpn_panel.listen` (default `127.0.0.1:4288`) **MUST** resolve strictly to loopback (`127.0.0.0/8`, `::1`, or loopback `localhost`). Wildcards (`0.0.0.0`, `::`, `:4288`) and LAN/mesh IPs fail startup and `-test`.
+6. **Control Plane dual-contour isolation:**
+   - `control_plane.listen` (default `127.0.0.1:4299`) **MUST** bind to loopback or an IP inside `network.cidr` unless `allow_non_loopback_admin: true` is explicitly set.
+   - `control_plane.bootstrap_listen` is a separate external enrollment contour (serves only `POST /api/cp/enroll` and `/bootstrap/*`; admin routes are never mounted there). Setting `control_plane.public_base_url` requires `bootstrap_listen` to be non-empty.
+7. **Proxy listener bounds:**
+   - `egress_proxy.listen` **MUST** match one of this node's own certificate overlay VPN IPs (never `0.0.0.0` or `::`), and at least one of `allow_socks5` / `allow_http_connect` must be `true`.
+   - `proxy_router.listeners[].listen` **MUST** bind to loopback, RFC1918, ULA, or own overlay IP (no `0.0.0.0`, no port `0`, no duplicates), and cannot set both `default_pool` and `default_action`.
+8. **Exit isolation modifier:** `firewall.inbound[].exit_nat_only: true` must be boolean, is **only** valid on `firewall.inbound` rules (rejected on `outbound`), and in `topology.yaml` requires `exit_nat` enabled on that node.
+9. **Mesh-wide cipher & cert family match:** `cipher` (`aes` or `chachapoly`) **MUST** match across all nodes and lighthouses. Post-quantum v2 hybrid curves (`Ed25519-MLKEM768-MLDSA65`, `P384-MLKEM1024-MLDSA87`, `MLKEM1024-MLDSA87`) require all nodes in the mesh to use v2 certs from that CA.
+10. **Pre-flight config test mandatory:** `nebula -test -config <file>` **MUST** return exit code `0` before starting, restarting, or committing any configuration.
+11. **Non-reloadable keys (`RestartRequired`):** `SIGHUP` / `nebula ctl reload` **DOES NOT** reload `listen.uplinks`, `routines`, `listen.host`, `listen.port`, `listen.batch`, `listen.udp_offloads`, `cipher`, `lighthouse.am_lighthouse`, `lighthouse.interval`, `lighthouse.serve_dns`, `tun.disabled`, `tun.dev`, `tun.tx_queue`, `tun.use_offloads`, `tun.pin_threads`, `tun.mtu` (non-Linux), `handshakes.{try_interval,retries,cached_packets,max_pending_responders,max_responders_per_peer}`, `status.listen`, `exit_nat.enabled`, `egress_proxy.{enabled,listen}`, `proxy_router.{enabled,listeners[].listen}`, `vpn_panel.{enabled,listen,state_dir}`, `phone_vpn.{enabled,state_file}`, `control_plane.*`, or `sync_agent.*`. Restart the process when changing any of these.
+12. **macOS LaunchDaemon QoS invariant:** On macOS, the LaunchDaemon plist **MUST** set `<key>ProcessType</key><string>Interactive</string>` and `<key>Nice</key><integer>-10</integer>` (see `examples/service_scripts/nebula.plist`). **NEVER** use `ProcessType=Background` — Background QoS (`PRI 4T`) pins Nebula to Efficiency cores, causing multi-second stalls, UDP packet drops, and false `exit_client` failovers.
+13. **Never stripe a single TCP flow across multiple UDP ports:** Per-packet multi-port UDP striping causes packet reordering across paths, duplicate ACKs, spurious TCP fast retransmits, and `cwnd` collapse. Dabula's `listen.uplinks` pins each tunnel to **one active winning uplink** via `path_probe` + `bulk_probe_gate`. When single-stream TCP (`iperf3`) gets ~20–30 Mbps while `iperf3 -P 5` gets 100+ Mbps, the cause is ~0.1% background loss + Linux TCP `CUBIC` — enable **`net.core.default_qdisc=fq`** and **`net.ipv4.tcp_congestion_control=bbr`** on both endpoints.
+
+---
+
+## 3. Deterministic Turnkey Cluster Recipes
+
+All recipes use synthetic RFC 5737 / RFC 1918 addresses (`10.100.0.0/24`, `198.51.100.10`, `203.0.113.21`, `cp.example.com`). Replace with target deployment values.
+
+### Recipe A — Fast 3-Node Mesh + Anti-DPI Multi-Port
+
+Use this when deploying 1 lighthouse (`eu-fi-1`: `10.100.0.1`, public `198.51.100.10`) and 2 peers (`ru-msk-1`: `10.100.0.11`, `de-fra-1`: `10.100.0.12`) across links where DPI/TSPU cuts UDP flows on `:4242` or after ~16 KB.
+
+1. **Generate PKI on a trusted admin machine (keep `ca.key` off mesh nodes):**
+   ```sh
+   mkdir -p pki && cd pki
+   nebula-cert ca -name "example-mesh" -duration 43800h -out-crt ca.crt -out-key ca.key
+   nebula-cert sign -ca-crt ca.crt -ca-key ca.key -name "eu-fi-1"  -ip "10.100.0.1/24"  -groups "mesh,lighthouses" -out-crt eu-fi-1.crt  -out-key eu-fi-1.key
+   nebula-cert sign -ca-crt ca.crt -ca-key ca.key -name "ru-msk-1" -ip "10.100.0.11/24" -groups "mesh,ops"         -out-crt ru-msk-1.crt -out-key ru-msk-1.key
+   nebula-cert sign -ca-crt ca.crt -ca-key ca.key -name "de-fra-1" -ip "10.100.0.12/24" -groups "mesh,ops"         -out-crt de-fra-1.crt -out-key de-fra-1.key
+   chmod 0600 *.key
+   ```
+
+2. **Write Lighthouse `/etc/nebula/config.yml` on `eu-fi-1` (multi-port, off `:4242`, `uplinks[0].port != 0`):**
+   ```yaml
+   pki:
+     ca: /etc/nebula/ca.crt
+     cert: /etc/nebula/eu-fi-1.crt
+     key: /etc/nebula/eu-fi-1.key
+   static_host_map: {}
+   lighthouse:
+     am_lighthouse: true
+     interval: 60
+     link_report_interval: 15s
+     map_push_interval: 15s
+     advertise_addrs:
+       - "198.51.100.10:51821"
+       - "198.51.100.10:51822"
+       - "198.51.100.10:51823"
+   routines: 1
+   listen:
+     read_buffer: 4194304
+     write_buffer: 4194304
+     uplinks:
+       - {name: port-a, host: 0.0.0.0, port: 51821}
+       - {name: port-b, host: 0.0.0.0, port: 51822}
+       - {name: port-c, host: 0.0.0.0, port: 51823}
+   punchy:
+     punch: true
+     respond: true
+   tun:
+     disabled: false
+     dev: nebula0
+     mtu: 1300
+     tx_queue: 5000
+   timers:
+     path_probe_interval: 20s
+     path_probe_margin: 10ms
+     bulk_probe_interval: 2m
+     bulk_probe_gate: true
+   status:
+     listen: 127.0.0.1:4280
+   firewall:
+     outbound_action: drop
+     inbound_action: drop
+     outbound:
+       - {port: any, proto: any, host: any}
+     inbound:
+       - {port: any, proto: icmp, host: any}
+   ```
+
+3. **Write Peer `/etc/nebula/config.yml` on `ru-msk-1` and `de-fra-1` (3 ephemeral `port: 0` uplinks + `routines: 1`):**
+   ```yaml
+   pki:
+     ca: /etc/nebula/ca.crt
+     cert: /etc/nebula/ru-msk-1.crt   # use de-fra-1.crt on de-fra-1
+     key: /etc/nebula/ru-msk-1.key    # use de-fra-1.key on de-fra-1
+   static_host_map:
+     "10.100.0.1":
+       - "198.51.100.10:51821"
+       - "198.51.100.10:51822"
+       - "198.51.100.10:51823"
+   lighthouse:
+     am_lighthouse: false
+     interval: 60
+     hosts: ["10.100.0.1"]
+     link_report_interval: 15s
+   routines: 1
+   listen:
+     read_buffer: 4194304
+     write_buffer: 4194304
+     uplinks:
+       - {name: p1, host: 0.0.0.0, port: 0}
+       - {name: p2, host: 0.0.0.0, port: 0}
+       - {name: p3, host: 0.0.0.0, port: 0}
+   punchy:
+     punch: true
+     respond: true
+   tun:
+     disabled: false
+     dev: nebula0
+     mtu: 1300
+     tx_queue: 5000
+   timers:
+     path_probe_interval: 20s
+     path_probe_margin: 10ms
+     bulk_probe_interval: 2m
+     bulk_probe_gate: true
+   status:
+     listen: 127.0.0.1:4280
+   firewall:
+     outbound_action: drop
+     inbound_action: drop
+     outbound:
+       - {port: any, proto: any, host: any}
+     inbound:
+       - {port: any, proto: icmp, host: any}
+       - {port: 22, proto: tcp, group: ops}
+   ```
+
+4. **Validate config, enable Linux BBR + `fq` + socket limits, and start on every node:**
+   ```sh
+   sudo nebula -test -config /etc/nebula/config.yml
+   sudo sysctl -w net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr \
+     net.core.rmem_max=16777216 net.core.wmem_max=16777216
+   sudo install -m 0644 examples/service_scripts/nebula.service /etc/systemd/system/nebula.service
+   sudo systemctl daemon-reload && sudo systemctl enable --now nebula
+   ```
+
+5. **Verify tunnels and anti-DPI 32 KB bulk probes:**
+   ```sh
+   ping -c 4 10.100.0.1
+   ping -c 4 10.100.0.12
+   curl -s -X POST http://127.0.0.1:4280/bulk-test | jq .
+   curl -s http://127.0.0.1:4280/status.json | jq '.uplinks, .peers[] | {ip, path, rttMs, bulk}'
+   ```
+
+---
+
+### Recipe B — Full Control Plane + Sub-CA + 1-Command Bootstrap Cluster
+
+Use this for fleet-wide declarative management (`topology.yaml`), offline Root CA via 2-level Sub-CA, `sync_agent` with 45s Dead Man's Switch rollback, `auto_renew`, and `mesh_dns`.
+
+1. **Generate offline Root CA + 2-level Sub-CA + Control Plane node cert:**
+   ```sh
+   mkdir -p pki && cd pki
+   nebula-cert ca -name "example-mesh Root CA" -duration 43800h -out-crt ca.crt -out-key ca.key
+   nebula-cert sign-subca -ca-crt ca.crt -ca-key ca.key \
+     -name "fleet-subca" -networks "10.100.0.0/24" -unsafe-networks "0.0.0.0/0,::/0" \
+     -groups "mesh,lighthouses,exits,workstations,ops" -duration 17520h \
+     -out-crt subca.crt -out-key subca.key
+   cat ca.crt subca.crt > ca-bundle.crt
+   nebula-cert sign -ca-crt subca.crt -ca-key subca.key \
+     -name "eu-fi-1" -ip "10.100.0.1/24" -groups "mesh,lighthouses,ops" \
+     -out-crt eu-fi-1.crt -out-key eu-fi-1.key
+   chmod 0600 *.key
+   # Move ca.key to offline storage; copy ca.crt, ca-bundle.crt, subca.crt, subca.key, eu-fi-1.{crt,key} to eu-fi-1:/etc/nebula/
+   ```
+
+2. **Create `/etc/nebula/config.yml` and `/etc/dabula/topology.yaml` on `eu-fi-1`:**
+   - `/etc/nebula/config.yml`:
+     ```yaml
+     pki:
+       ca: /etc/nebula/ca-bundle.crt
+       cert: /etc/nebula/eu-fi-1.crt
+       key: /etc/nebula/eu-fi-1.key
+       issuer_cert: /etc/nebula/subca.crt
+     static_host_map: {}
+     lighthouse:
+       am_lighthouse: true
+       interval: 60
+       link_report_interval: 15s
+       map_push_interval: 15s
+     listen:
+       host: 0.0.0.0
+       port: 4242
+       read_buffer: 4194304
+       write_buffer: 4194304
+     punchy: {punch: true, respond: true}
+     tun: {disabled: false, dev: nebula0, mtu: 1400, tx_queue: 5000}
+     control_plane:
+       enabled: true
+       listen: "10.100.0.1:4299"
+       bootstrap_listen: "0.0.0.0:4300"
+       public_base_url: "https://cp.example.com"
+       topology_path: "/etc/dabula/topology.yaml"
+       signing_key_path: "/etc/dabula/cp-ed25519.key"
+       admin_token: "<32-byte-random-hex-token>"   # or omit to auto-generate at startup
+       ca_cert: "/etc/nebula/subca.crt"
+       ca_key: "/etc/nebula/subca.key"
+       root_ca_cert: "/etc/nebula/ca.crt"
+       releases_dir: "/var/lib/dabula/releases"
+     mesh_dns:
+       enabled: true
+       listen: "127.0.0.1:5353"
+       domain: "mesh"
+       upstreams: ["1.1.1.1:53", "8.8.8.8:53"]
+     status: {listen: 127.0.0.1:4280}
+     firewall:
+       outbound_action: drop
+       inbound_action: drop
+       outbound: [{port: any, proto: any, host: any}]
+       inbound:
+         - {port: any, proto: icmp, host: any}
+         - {port: 4299, proto: tcp, group: mesh}
+     ```
+   - `/etc/dabula/topology.yaml`:
+     ```yaml
+     version: 1
+     rev: 1
+     network:
+       name: "example-mesh"
+       cidr: "10.100.0.0/24"
+       dns_domain: "mesh"
+       default_mtu: 1400
+       cipher: "aes"
+       cert_duration: "8760h"
+       control_plane:
+         mesh_url: "http://10.100.0.1:4299"
+         bootstrap_url: "https://cp.example.com"
+     defaults:
+       pki_layout: "linux"
+       pki_dir: "/etc/nebula"
+       tun_dev: "nebula0"
+       listen: {read_buffer: 4194304, write_buffer: 4194304, routines: 1}
+       timers: {path_probe_interval: "20s", path_probe_margin: "10ms", bulk_probe_interval: "5m", bulk_probe_gate: true}
+       mesh_dns: {enabled: true, listen: "127.0.0.1:5353", domain: "mesh", upstreams: ["1.1.1.1:53", "8.8.8.8:53"], min_ttl: "60s", max_ttl: "1h"}
+     firewall_policies:
+       base-mesh:
+         outbound_action: "drop"
+         inbound_action: "drop"
+         inbound:
+           - {proto: "icmp", host: "any"}
+           - {proto: "tcp", port: "22", group: "ops"}
+         outbound:
+           - {proto: "any", port: "any", host: "any"}
+     profiles:
+       worker:
+         role: "worker"
+         groups: ["mesh", "ops"]
+         firewall_policies: ["base-mesh"]
+     nodes:
+       - id: "eu-fi-1"
+         name: "eu-fi-1"
+         vpn_ip: "10.100.0.1"
+         role: "lighthouse"
+         am_lighthouse: true
+         am_relay: true
+         port: 4242
+         groups: ["mesh", "lighthouses", "ops"]
+         public_endpoints: ["198.51.100.10:4242"]
+         firewall_policies: ["base-mesh"]
+       - id: "ru-msk-1"
+         name: "ru-msk-1"
+         vpn_ip: "10.100.0.11"
+         profile: "worker"
+     ```
+
+3. **Validate and start the Control Plane node (expose `:4300` behind TLS at `https://cp.example.com`):**
+   ```sh
+   sudo nebula -test -config /etc/nebula/config.yml
+   sudo systemctl enable --now nebula
+   ```
+
+4. **Create a one-time enrollment token (`POST /api/cp/bootstrap/token`):**
+   ```sh
+   curl -fsS -X POST http://10.100.0.1:4299/api/cp/bootstrap/token \
+     -H "X-Dabula-Admin-Token: <admin_token>" \
+     -H "Content-Type: application/json" \
+     -d '{"node_id":"ru-msk-1","platform":"linux","ttl":"30m"}' | jq .
+   ```
+
+5. **Run the 1-command bootstrap on the worker node (`ru-msk-1`):**
+   ```sh
+   curl -fsSL 'https://cp.example.com/bootstrap/install.sh' | sudo sh -s -- --token '<one-time-token>'
+   ```
+   This verifies binary `SHA256SUMS`, generates the private key locally via `nebula -keygen`, sends only the public key to `POST /api/cp/enroll`, applies the signed bundle via `nebula -enroll-apply`, and starts `nebula` with `sync_agent` + `mesh_dns`.
+
+6. **Verify fleet sync and Split-DNS (`mesh_dns`):**
+   ```sh
+   curl -fsS -H "X-Dabula-Admin-Token: <admin_token>" http://10.100.0.1:4299/api/cp/fleet | jq '.nodes[] | {id, online, rev, rollback_reason}'
+   dig @127.0.0.1 -p 5353 eu-fi-1.mesh +short
+   ```
+
+---
+
+### Recipe C — Exit VPN Gateway + Isolated Clients
+
+Use this to run an embedded gVisor `exit_nat` gateway with zero host `ip_forward`/`iptables` rules and strict lateral isolation for untrusted/guest clients.
+
+1. **Sign exit cert with `-subnets "0.0.0.0/0,::/0"` and client cert in isolated pool `10.100.0.128/25`:**
+   ```sh
+   nebula-cert sign -ca-crt ca.crt -ca-key ca.key -name "de-fra-1" \
+     -ip "10.100.0.21/24" -subnets "0.0.0.0/0,::/0" -groups "mesh,exits" \
+     -out-crt de-fra-1.crt -out-key de-fra-1.key
+   nebula-cert sign -ca-crt ca.crt -ca-key ca.key -name "guest-1" \
+     -ip "10.100.0.129/24" -groups "exit-guests" \
+     -out-crt guest-1.crt -out-key guest-1.key
+   ```
+
+2. **Configure `isolated_exit_cidrs` identically on both Lighthouse and Exit Node (`de-fra-1`):**
+   ```yaml
+   isolated_exit_cidrs:
+     - "10.100.0.128/25"
+   isolated_exit_allowed_targets:
+     - "10.100.0.1"    # lighthouse
+     - "10.100.0.21"   # exit node
+   ```
+
+3. **Enable `exit_nat` + `exit_nat_only: true` on Exit Node (`de-fra-1`, `10.100.0.21`):**
+   ```yaml
+   exit_nat:
+     enabled: true
+     mtu: 0
+     allow_cidrs: []          # Omit deny_cidrs to block RFC1918/CGNAT/link-local/ULA behind exit
+     max_tcp_conns: 4096
+     max_udp_sessions: 4096
+     icmp_enabled: true
+   status: {listen: 127.0.0.1:4280}
+   firewall:
+     outbound_action: drop
+     inbound_action: drop
+     outbound:
+       - {port: any, proto: any, host: any}
+     inbound:
+       - {port: any, proto: icmp, group: mesh}
+       - {port: any, proto: any, group: exit-guests, local_cidr: 0.0.0.0/0, exit_nat_only: true}
+   ```
+   `exit_nat_only: true` guarantees `exit-guests` can reach external destinations through `exit_nat` but can **never** reach the exit node's own overlay IP/services (e.g. SSH/API) or other isolated peers.
+
+4. **Configure `exit_client` (and optional loopback `vpn_panel`) on Client (`guest-1`, `10.100.0.129`):**
+   ```yaml
+   exit_client:
+     default_enabled: true
+     exits: ["10.100.0.21"]
+     auto_failover: true
+     standby_warmup_interval: 20s
+     standby_warmup_count: 2
+     split_routes:
+       - {cidr: "192.168.0.0/16", direct: true, comment: "keep local LAN direct"}
+   vpn_panel:
+     enabled: true
+     always_on: true
+     listen: 127.0.0.1:4288
+     state_dir: /var/run/nebula-vpn-panel
+     dns: ["1.1.1.1", "8.8.8.8"]
+   ```
+
+5. **Validate, start, and verify:**
+   ```sh
+   sudo nebula -test -config /etc/nebula/config.yml
+   sudo nebula ctl vpn-status -pretty
+   sudo nebula ctl vpn-external-ip -json
+   curl -s http://127.0.0.1:4280/status.json | jq '.exitNat, .exitClient'
+   ```
+
+---
+
+## 4. Verification & Rollback Matrix
+
+### Health Checks & Expected Healthy Output
+
+| Check | Exact Command | Healthy Signals |
+| --- | --- | --- |
+| Pre-flight validation | `sudo nebula -test -config /etc/nebula/config.yml` | Exit code `0`, no validation errors. |
+| Node status & uplinks | `curl -fsS http://127.0.0.1:4280/status.json` | `uplinks[]` bound, `peers[]` show `path: "direct"` (or expected relay), low `lossPct`, `exitNat.enabled: true` / `exitClient.activeExit` when configured. |
+| Mesh link matrix | `curl -fsS http://127.0.0.1:4280/map.json` | Expected peer nodes present in graph and `detours`. |
+| 32 KB anti-DPI probe | `curl -fsS -X POST http://127.0.0.1:4280/bulk-test` | Each active peer reports **`bulk: "ok"`** (`>= 26/30` packets; `"cut"` or `"fail"` indicates stateful DPI drop or MTU blackhole). |
+| Control Plane fleet | `curl -fsS -H "X-Dabula-Admin-Token: <tok>" http://10.100.0.1:4299/api/cp/fleet` | Target `rev` matches network head, **`online: true`**, `rollback_reason: ""`. |
+| Single-stream TCP (BBR) | `iperf3 -c 10.100.0.12 -t 10 -C bbr` | Approaches `-P 5` / UDP link capacity (if CUBIC without `-C bbr` is 5x slower, enable `fq` + `bbr`). |
+| Tunnel UDP headroom | `iperf3 -c 10.100.0.12 -u -b 100M -l 1200 -t 10` | `< 0.5%` packet loss and zero MTU fragmentation stalls. |
+
+### Rollback & Emergency Recovery
+
+| Failure Scenario | Recovery Mechanism / Exact Command |
+| --- | --- |
+| Bad Control Plane topology revision pushed | `curl -fsS -X POST -H "X-Dabula-Admin-Token: <tok>" http://10.100.0.1:4299/api/cp/rollback/<rev>` (re-validates and commits historical `rev` as new head). |
+| Managed node loses CP reachability or crashes after structural config update | **Automatic 45s Dead Man's Switch:** `sync_agent` arms `<state_dir>/pending_rollback.json` (`0600`) for `rollback_timeout` (`45s`). On timeout or crash-restart (Docker/systemd/launchd), `nebula` pre-boot recovery restores `<state_dir>/last_known_good.yml` and records `failed_rev`. |
+| macOS host left with active PF killswitch / DNS override after `SIGKILL` | Start `nebula` normally (auto-recovers if `always_on: false`), or release while stopped: **`sudo nebula -vpn-restore -config /etc/nebula/config.yml`**. |
+
+
+=== FILE: docs/en/quickstart.md ===
+
+# 5-Minute Quickstart
+
+**Dabula** is a high-resilience fork of [Slack's Nebula](https://github.com/slackhq/nebula) overlay network (`https://github.com/nikgrebnev/dabula`, mirror branch `dabula/v1.12` on `nikgrebnev/nebula`), adding active multi-uplink failover, 32 KB anti-DPI probing, 2-hop relay chains, embedded gVisor exit NAT, SOCKS5/HTTP CONNECT egress proxy + proxy router, a zero-DB Control Plane with 45s Dead Man's Switch rollback, local desktop VPN panel, Sub-CA mobile provisioning, and post-quantum hybrid handshakes—all inside the single `nebula` binary.
+
+This guide brings up a working 3-node encrypted mesh (`10.100.0.0/24`) with one lighthouse (`eu-fi-1`) and two peers (`ru-msk-1`, `de-fra-1`) in five minutes.
+
+---
+
+## 1. Install Dabula
+
+### Prebuilt Binaries (Linux, macOS, Windows, FreeBSD)
+
+Download the archive for your OS/architecture from [GitHub Releases](https://github.com/nikgrebnev/dabula/releases/latest) (each archive contains `nebula` and `nebula-cert`) and place both binaries on your `PATH` (for example `/usr/local/bin/`):
+
+```sh
+tar -xzf nebula-linux-amd64.tar.gz
+sudo install -m 0755 nebula nebula-cert /usr/local/bin/
+nebula -version
+```
+
+### Build from Source (Go, `CGO_ENABLED=0`)
+
+Dabula compiles statically with zero C dependencies:
+
+```sh
+git clone https://github.com/nikgrebnev/dabula.git
+cd dabula
+CGO_ENABLED=0 make bin
+# Produces ./nebula and ./nebula-cert (or use `make all` / `make bin-darwin` / `make bin-windows`)
+sudo install -m 0755 nebula nebula-cert /usr/local/bin/
+```
+
+### Docker
+
+Build a container image directly from the repository (`make docker`) or mount `/etc/nebula` into your container with `NET_ADMIN` and `/dev/net/tun` enabled:
+
+```sh
+docker run --rm --cap-add=NET_ADMIN --device=/dev/net/tun \
+  -v /etc/nebula:/etc/nebula:ro \
+  -p 4242:4242/udp \
+  nebulaoss/nebula -config /etc/nebula/config.yml
+```
+
+> **Note:** On container platforms where `ip_forward` or `iptables` cannot be modified, Dabula's embedded [`exit_nat`](scenarios.md#5-personalteam-exit-vpn-gateway) and [`egress_proxy`](scenarios.md#8-application-level-egress-proxy-without-changing-host-routes) still work out of the box without host NAT rules.
+
+### Android (`dabula-android`)
+
+For Android phones and tablets, install the companion multi-network client from [nikgrebnev/dabula-android](https://github.com/nikgrebnev/dabula-android) ([Latest APK Releases](https://github.com/nikgrebnev/dabula-android/releases/latest)) and scan a `dabula1:` QR code or `dabula://import?p=...` link issued by `vpn_panel` (see [Scenario 7](scenarios.md#7-mobile-phones--android-phone_vpn--sub-ca)).
+
+---
+
+## 2. Generate the CA and Node Certificates
+
+Create a Certificate Authority on a trusted offline or admin machine. **Never copy `ca.key` to mesh nodes.**
+
+```sh
+mkdir -p pki && cd pki
+
+# 1. Root Certificate Authority (valid for 5 years)
+nebula-cert ca -name "example-mesh" -duration 43800h -out-crt ca.crt -out-key ca.key
+
+# 2. Sign the lighthouse and two mesh peers
+nebula-cert sign -ca-crt ca.crt -ca-key ca.key \
+  -name "eu-fi-1" -ip "10.100.0.1/24" -groups "mesh,lighthouses" \
+  -out-crt eu-fi-1.crt -out-key eu-fi-1.key
+
+nebula-cert sign -ca-crt ca.crt -ca-key ca.key \
+  -name "ru-msk-1" -ip "10.100.0.11/24" -groups "mesh,ops" \
+  -out-crt ru-msk-1.crt -out-key ru-msk-1.key
+
+nebula-cert sign -ca-crt ca.crt -ca-key ca.key \
+  -name "de-fra-1" -ip "10.100.0.12/24" -groups "mesh,ops" \
+  -out-crt de-fra-1.crt -out-key de-fra-1.key
+```
+
+If you prefer generating private keys locally on each target host so private keys never cross the network, use the built-in `-keygen` flag on `nebula` itself (no separate `nebula-cert` binary needed on the target node):
+
+```sh
+# On the target host:
+nebula -keygen -out-key /etc/nebula/ru-msk-1.key -out-pub /etc/nebula/ru-msk-1.pub
+
+# On the CA host, sign the public key:
+nebula-cert sign -ca-crt ca.crt -ca-key ca.key \
+  -name "ru-msk-1" -ip "10.100.0.11/24" -groups "mesh,ops" \
+  -in-pub ru-msk-1.pub -out-crt ru-msk-1.crt
+```
+
+---
+
+## 3. Minimal Configurations
+
+Copy `/etc/nebula/ca.crt`, `<node>.crt`, and `<node>.key` (`chmod 0600`) to each host. Ready-to-run files live in [`examples/scenarios/01-minimal-mesh/`](../../examples/scenarios/01-minimal-mesh/).
+
+### Lighthouse (`eu-fi-1` — `10.100.0.1`, public `198.51.100.10:4242`)
+
+```yaml
+# /etc/nebula/config.yml (eu-fi-1)
+pki:
+  ca: /etc/nebula/ca.crt
+  cert: /etc/nebula/eu-fi-1.crt
+  key: /etc/nebula/eu-fi-1.key
+
+static_host_map: {}
+
+lighthouse:
+  am_lighthouse: true
+  interval: 60
+  link_report_interval: 15s
+  map_push_interval: 15s
+
+listen:
+  host: 0.0.0.0
+  port: 4242
+
+punchy:
+  punch: true
+  respond: true
+
+tun:
+  disabled: false
+  dev: nebula0
+  mtu: 1380
+
+timers:
+  path_probe_interval: 30s
+
+status:
+  listen: 127.0.0.1:4280
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any
+```
+
+### Peer A (`ru-msk-1` — `10.100.0.11`) and Peer B (`de-fra-1` — `10.100.0.12`)
+
+Both peers point `static_host_map` and `lighthouse.hosts` to `10.100.0.1` (full files: [`node-a.yml`](../../examples/scenarios/01-minimal-mesh/node-a.yml) and [`node-b.yml`](../../examples/scenarios/01-minimal-mesh/node-b.yml)):
+
+```yaml
+# /etc/nebula/config.yml (ru-msk-1; swap cert/key for de-fra-1)
+pki:
+  ca: /etc/nebula/ca.crt
+  cert: /etc/nebula/ru-msk-1.crt
+  key: /etc/nebula/ru-msk-1.key
+
+static_host_map:
+  "10.100.0.1": ["198.51.100.10:4242"]
+
+lighthouse:
+  am_lighthouse: false
+  interval: 60
+  hosts:
+    - "10.100.0.1"
+  link_report_interval: 15s
+
+listen:
+  host: 0.0.0.0
+  port: 4242
+
+punchy:
+  punch: true
+  respond: true
+
+tun:
+  disabled: false
+  dev: nebula0
+  mtu: 1380
+
+timers:
+  path_probe_interval: 30s
+
+status:
+  listen: 127.0.0.1:4280
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any
+    - port: 22
+      proto: tcp
+      group: ops
+```
+
+---
+
+## 4. Validate and Run
+
+Always validate configuration syntax, PKI bindings, and listener constraints before starting:
+
+```sh
+sudo nebula -test -config /etc/nebula/config.yml
+```
+
+Start Dabula in the foreground to inspect initial handshakes:
+
+```sh
+sudo nebula -config /etc/nebula/config.yml
+```
+
+---
+
+## 5. Verify Connectivity & Diagnostics
+
+1. **Overlay ICMP ping** from `ru-msk-1` (`10.100.0.11`) to `eu-fi-1` and `de-fra-1`:
+   ```sh
+   ping -c 4 10.100.0.1
+   ping -c 4 10.100.0.12
+   ```
+2. **CLI control socket inspection:**
+   ```sh
+   sudo nebula ctl list-hostmap
+   sudo nebula ctl print-tunnel -vpn-ip 10.100.0.12
+   ```
+3. **Built-in Web Diagnostics (`/status` and `/map`):**
+   Open `http://127.0.0.1:4280/status` (or query `http://127.0.0.1:4280/status.json`) for live peer RTT, packet loss, active path (`direct` vs `relay`), and uplinks. On lighthouses or nodes with `lighthouse.map_push_interval` enabled, open `http://127.0.0.1:4280/map` for the interactive mesh graph and matrix.
+
+![Dabula /status overview showing live peers, paths, RTT/loss, and subsystem cards](../assets/status-overview.png)
+
+![Dabula /map interactive mesh topology graph](../assets/mesh-map-graph.png)
+
+---
+
+## 6. Run as a System Service
+
+Ready-to-use service definitions ship in [`examples/service_scripts/`](../../examples/service_scripts/).
+
+### Linux (`systemd`)
+
+```sh
+sudo install -m 0644 examples/service_scripts/nebula.service /etc/systemd/system/nebula.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now nebula
+sudo systemctl status nebula
+```
+
+`nebula.service` sets `Type=notify`, `Nice=-10` (keeps keepalives and path probes responsive under CPU saturation), and `ExecReload=/bin/kill -HUP $MAINPID`.
+
+### macOS (`LaunchDaemon`)
+
+Install [`examples/service_scripts/nebula.plist`](../../examples/service_scripts/nebula.plist) to `/Library/LaunchDaemons/net.defined.nebula.plist`:
+
+```sh
+sudo chown root:wheel /Library/LaunchDaemons/net.defined.nebula.plist
+sudo chmod 644 /Library/LaunchDaemons/net.defined.nebula.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/net.defined.nebula.plist
+
+# Verify priority (must NOT be Background QoS / PRI 4T):
+ps -eo pid,ni,pri,comm | grep '[n]ebula'
+```
+
+> **macOS Critical Warning (`ProcessType=Interactive`, `Nice=-10`):**
+> Never run Dabula under `<key>ProcessType</key><string>Background</string>` on macOS (especially Apple Silicon). Background QoS (`PRI 4T`) pins the daemon to Efficiency cores and throttles goroutine scheduling under host load, causing multi-second stalls, UDP receive drops, `path_probe`/`bulk_probe` timeouts, and false `exit_client` failovers. Always keep `ProcessType=Interactive` and `Nice=-10`.
+
+### Windows Service
+
+Use the dedicated `nebula-service` wrapper (`make service`) to install and manage the Windows Service:
+
+```powershell
+nebula-service.exe -service install -config C:\nebula\config.yml
+nebula-service.exe -service start
+```
+
+---
+
+## 7. Next Steps
+
+- **[Architecture Overview](architecture.md):** Understand multi-uplink sockets, 2-hop relay chains, gVisor `exit_nat`, dual-contour Control Plane, and PQC FEC handshakes.
+- **[10 Real-World Scenarios](scenarios.md):** Copy-paste production setups for anti-DPI multi-port, dual-WAN Linux, exit gateways, macOS VPN Panel, Android phones, proxy router, Control Plane fleet, and PQC.
+- **[Config Constructors](constructor.md):** Visually design your topology and export validated configs via the embedded Control Plane UI or the standalone browser constructor.
+- **[Troubleshooting](troubleshooting.md):** Diagnose single-stream vs `-P 5` BBR throughput, 16 KB DPI cutoffs, relay stickiness, and macOS PF recovery.
+
+
+=== FILE: docs/en/architecture.md ===
+
+# Dabula Architecture
+
+Dabula is a production-hardened fork of [Slack's Nebula](https://github.com/slackhq/nebula) (`https://github.com/nikgrebnev/dabula`, mirror branch `dabula/v1.12` on `nikgrebnev/nebula`). It preserves Nebula's core cryptographic identity and zero-trust UDP mesh while solving real-world failure modes observed across lossy cross-border WANs, DPI/TSPU middleboxes, multi-WAN servers, zero-root container exits, desktop killswitches, mobile fleets, and post-quantum migration.
+
+---
+
+## 1. Upstream Nebula Foundation
+
+At its core, Dabula inherits Nebula's proven architecture:
+
+- **Zero-trust PKI identity:** Every node holds an X.509-like Nebula certificate signed by an offline CA (or constrained Sub-CA) binding its **overlay IP/CIDR**, **hostname**, **security groups**, and optional **`unsafe_networks`**.
+- **Noise Protocol mutual authentication:** Tunnels authenticate both endpoints and establish forward-secret ephemeral keys using the Noise `IX` pattern (`AES-256-GCM` or `ChaCha20-Poly1305`) over UDP.
+- **Lighthouses & hole punching:** Lighthouses maintain a soft-state directory mapping overlay IPs to observed underlay `ip:port` endpoints and coordinate NAT hole punching (`punchy`) so peers establish direct P2P UDP tunnels whenever possible.
+- **Identity-based firewall:** Every packet traversing the TUN interface passes a default-deny stateful firewall matching certificate `group`/`groups`, `host`, `ca_name`/`ca_sha`, and `local_cidr`.
+
+---
+
+## 2. What Dabula Adds
+
+### 2.1 Multi-Uplink Active Failover (`listen.uplinks`)
+
+Standard Nebula opens one UDP listener (`listen.host:listen.port`). Dabula's `listen.uplinks` opens up to **4 dedicated UDP sockets** (`routines: 1` required; fixed `port` required on `uplinks[0]` for lighthouses):
+
+- Each uplink socket binds its own `host`, `port`, and optional Linux `mark` (`SO_MARK`, e.g. `"0x65"`).
+- On multi-WAN Linux routers, pairing `mark` with `ip rule fwmark` forces each socket out of a separate ISP routing table.
+- On anti-DPI nodes, binding 2–4 sockets with `port: 0` spreads traffic across independent UDP 5-tuples.
+- Secondary uplinks discover their external NAT-mapped `ip:port` via lightweight `HostWhoami` probes to lighthouses and advertise all discovered endpoints to peers automatically.
+
+### 2.2 Active Path Probing, 32 KB Anti-DPI Bulk Probes & 2-Hop Relay Chains
+
+Standard Nebula switches away from a path only when a tunnel dies completely. Dabula continuously measures **every candidate path** (direct remotes + established relays + 2-hop relay chains) and steers traffic proactively:
+
+```
+  laptop-alice (10.100.0.11)
+     ├── Direct UDP (uplink 0 / uplink 1) ──[path_probe: 18ms, bulk: cut!]──✗ excluded by bulk_probe_gate
+     ├── 1-Hop Relay A (10.100.0.2)       ──[path_probe: 42ms, bulk: ok]───✓ active or backup
+     └── 2-Hop Chain: Relay A -> Relay B  ──[path_probe: 58ms, bulk: ok]───✓ automatic detour when 1-hop fails
+```
+
+- **Active path probing (`timers.path_probe_interval`):** Sends tiny latency/loss probes across all candidate paths, pins traffic to the lowest rolling median RTT path beating the current path by `path_probe_margin` (default `10ms`), and optionally spreads equivalent relays via `path_probe_spread`.
+- **32 KB DPI / PMTUD bulk probing (`timers.bulk_probe_interval`, `bulk_probe_gate`):** Middleboxes that allow small keepalives but drop UDP flows after ~16 KB look "healthy" to 16-byte probes. Dabula sends staggered 32 KB `TestRequest` bursts (`30 x 1152B`) per leg (`ok`, `cut`, `fail`). When `bulk_probe_gate: true`, paths marked `cut` or `fail` are excluded from selection and direct promotion is held until direct passes a 32 KB check.
+- **2-hop relay chains (`relay.use_map`, `relay.chain_peers`, `relay.use_chains`):** Lighthouses collect `link_report_interval` metrics and distribute a compact link map (`map_push_interval`). When neither direct UDP nor a single relay reaches a peer, nodes compute 1-hop (`use_map: true`) or 2-hop (`use_chains: true`) detours across consenting relays (`chain_peers`). `relay.low_mtu: true` keeps narrow-MTU relays out of automatic detours.
+- **Coordinated `"PNCH"` direct recovery (`timers.relay_direct_retry_interval`):** Relay-only tunnels periodically coordinate synchronized UDP hole punching (`"PNCH"`) over the existing relayed tunnel and run a direct-only handshake. If direct succeeds, traffic promotes smoothly; if blocked, the active relayed tunnel is never disturbed.
+
+### 2.3 Embedded gVisor Exit NAT & Isolated Exit Pools
+
+Dabula embeds a userspace L3/L4 NAT engine (`exit_nat`) powered by gVisor netstack:
+
+- **Zero host OS networking changes:** Works inside distroless or unprivileged containers without `net.ipv4.ip_forward`, `iptables`/`nftables` `MASQUERADE`, or kernel `TCPMSS` clamping.
+- **Honest TCP RST & bidirectional MSS clamping:** Dials the upstream host before completing the gVisor TCP handshake and clamps MSS in both directions to `min(peerRouteMTU, exit_nat.mtu)`.
+- **Active-Standby `exit_client`:** Strictly single-exit (never ECMP, avoiding broken public-IP flows), with automatic health-check failover (`auto_failover`), hysteresis-guarded failback (`auto_failback`), standby tunnel warm-up (`standby_warmup_count`), and longest-prefix `split_routes` (`direct: true` or `via: <exit-ip>`).
+- **Data-plane isolation (`isolated_exit_cidrs` & `exit_nat_only`):** Restricted exit guests in `isolated_exit_cidrs` are blocked from lateral mesh peer-to-peer traffic at the packet/firewall layer (permitted only to `isolated_exit_allowed_targets`), while `exit_nat_only: true` on `firewall.inbound` guarantees their exit flows terminate strictly inside `exit_nat` and never reach the exit host's local TUN/services.
+
+### 2.4 Embedded Egress Proxy & Proxy Router (`egress_proxy` + `proxy_router`)
+
+When you want per-application or per-domain egress without altering host routing tables or requiring `unsafe_networks` in certificates:
+
+- **`egress_proxy`** binds strictly to the exit node's own overlay VPN IP (for example `10.100.0.21:4289`), auto-detects **SOCKS5 TCP CONNECT** (`0x05`) and **HTTP CONNECT** on the same port, and enforces SSRF/DNS-rebinding checks twice (pre-dial + inside `net.Dialer.Control`).
+- **`proxy_router`** runs locally on client hosts or Docker bridges (`127.0.0.1:4290`, `172.18.0.1:4290`), matches strict DNS suffix rules (`domains`) to `direct` or named upstream pools (`lowest_rtt` or `ordered`), warms standby peer tunnels (`warm_standby: true`), short-circuits self-pools locally, and fails over immediately on dial errors.
+
+### 2.5 Declarative Control Plane, Live Sync & Split-DNS
+
+Dabula embeds an optional, zero-database Control Plane (`control_plane:`), signed live sync (`sync_agent:`), in-mesh certificate renewal, and local Split-DNS (`mesh_dns:`):
+
+```
+  topology.yaml (defaults -> profiles -> nodes)
+         │
+         ▼  validate every compiled YAML (nebula -test) + write history/rev-NNNN.yaml
+  Control Plane (Dual-Contour Security)
+    ├── Admin & Mesh Sync Contour: control_plane.listen (127.0.0.1:4299 / mesh IP)
+    │     ├── GET /                4-Tab Web Constructor UI (X-Dabula-Admin-Token)
+    │     ├── /api/cp/sync/bundle  Ed25519-signed node bundle
+    │     └── /api/cp/renew        In-mesh Sub-CA cert rotation (X25519 / P-256 PoP)
+    └── Isolated Enrollment Contour: control_plane.bootstrap_listen (0.0.0.0:4300)
+          ├── GET /bootstrap/install.sh   1-command SHA256SUMS-verified bootstrap
+          └── POST /api/cp/enroll         Single-use SHA-256 token -> -enroll-apply
+```
+
+#### 3-Layer Inheritance (`topology.yaml`)
+
+```
+  defaults  ──▶  profiles (ordered list)  ──▶  nodes (per-node overrides)
+     └──────────────────────────────────────────────┴──▶ compiled node config.yaml
+```
+
+#### 45-Second Dead Man's Switch Rollback (`sync_agent:`)
+
+```
+  New Ed25519-signed bundle arrives
+         │
+         ▼
+  Save last_known_good.yml + write pending_rollback.json (0600)
+         │
+         ▼
+  Apply config (reload or restart) ──▶ Arm 45s Dead Man's Switch timer
+         │
+         ├── Control Plane reachable within 45s ──▶ Clear pending_rollback.json (Commit)
+         └── Unreachable after 45s OR crash-restart (Docker/systemd/launchd)
+                   └── Pre-boot recovery / timer restores last_known_good.yml
+```
+
+- **2-Level Sub-CA & In-Mesh Renewal:** `control_plane.ca_cert` / `ca_key` + `root_ca_cert` let the Control Plane sign node certs and process `sync_agent.auto_renew: true` rotations via Proof-of-Possession without ever placing the Root CA key online.
+- **Opt-in Split-DNS (`mesh_dns:`):** Local UDP+TCP resolver (`127.0.0.1:5353`) resolving `*.mesh` from the compiled node map without touching `/etc/resolv.conf`, plus dynamic `domain_routes` injecting TTL-bounded `/32`/`/128` entries into `exit_client`.
+
+### 2.6 Post-Quantum Hybrid KEM & Reed-Solomon FEC Handshakes
+
+Dabula supports v2 post-quantum hybrid and pure-PQ suites (`Ed25519-MLKEM768-MLDSA65`, `P384-MLKEM1024-MLDSA87`, `MLKEM1024-MLDSA87`). Because PQC keys and composite signatures exceed a single UDP packet, `handshake/fragment` transparently splits `msg1`/`msg2`/`msg3` into `<= 1200 B` packets (`1232 B` when relayed) protected by systematic Cauchy Reed-Solomon FEC over `GF(2^8)`:
+
+- Any `K` distinct symbols reconstruct the message; retries transmit fresh repair symbols so partial attempts combine.
+- Repair fragments trail data fragments by `handshakes.repair_delay` (default `try_interval / 10`) to survive burst tail drops.
+- Responders enforce QUIC-style 3x amplification caps and stateless HMAC-SHA-512 cookies under load.
+
+### 2.7 Built-in Web UIs & Android Companion
+
+- **`status.listen` (`127.0.0.1:4280`):** Live `/status`, `/status.json`, interactive `/map` topology + path matrix (`/map.json`), and on-demand `POST /bulk-test`.
+- **`vpn_panel` (`127.0.0.1:4288`):** Loopback-hardened desktop control panel with CSRF token, macOS PF fail-closed killswitch, Always-On zero-leak restart, `-vpn-restore` escape hatch, split routing, Sub-CA phone QR issuer (`phone_vpn`), and `dabula1:`/`dabula://` desktop profile import.
+- **Control Plane Web Constructor (`control_plane.listen`):** Zero-DB 4-tab web UI for fleet management, profile inheritance, firewall/domain policies, YAML diff, and revision rollback.
+- **Standalone Constructor (`docs/constructor/index.html`):** Offline-capable static config generator ([docs](constructor.md)).
+- **Android Client:** [nikgrebnev/dabula-android](https://github.com/nikgrebnev/dabula-android) with multi-network muxing and QR enrollment.
+
+![Dabula /status overview](../assets/status-overview.png)
+
+![Dabula /map mesh topology graph](../assets/mesh-map-graph.png)
+
+
+=== FILE: docs/en/control-plane.md ===
+
+# Declarative Control Plane, Live Sync & Split-DNS
+
+Dabula embeds an optional, zero-database Control Plane (`control_plane:`), an Ed25519-verified live configuration sync & certificate auto-renewal agent (`sync_agent:`), an opt-in Split-DNS resolver (`mesh_dns:`), and 1-command node enrollment directly into the single `nebula` binary.
+
+![Control Plane Topology & Fleet UI](../assets/cp-topology-fleet.png)
+
+## 1. Control Plane (`control_plane:`)
+
+Enable `control_plane:` on a lighthouse or dedicated management node to compile and distribute per-node configurations across the fleet from a single declarative `topology.yaml` file.
+
+```yaml
+control_plane:
+  enabled: true
+  listen: "127.0.0.1:4299"            # Loopback or mesh IP; Admin UI + Mesh Sync
+  bootstrap_listen: "0.0.0.0:4300"    # Optional isolated external enrollment contour
+  public_base_url: "https://cp.example.com"
+  topology_path: "/etc/dabula/topology.yaml"
+  signing_key_path: "/etc/dabula/cp-ed25519.key"
+  # admin_token: ""                   # Optional static bearer; auto-generates 32-byte random hex if omitted
+  # allow_non_loopback_admin: false   # Required only if listen is a non-loopback, non-mesh IP
+  ca_cert: "/etc/nebula/subca.crt"    # Optional Sub-CA (keeps root CA key offline)
+  ca_key: "/etc/nebula/subca.key"
+  root_ca_cert: "/etc/nebula/ca.crt"
+  releases_dir: "/var/lib/dabula/releases" # Optional local BinaryMirror directory
+  # upstream_releases_url: "https://releases.example.com/dabula" # Optional HTTPS mirror fallback
+```
+
+### Runtime Configuration Keys
+
+| Key | Default | Reloadable | Constraints / Notes |
+| --- | --- | --- | --- |
+| `enabled` | `false` | Restart | Starts/stops the Control Plane server. |
+| `listen` | `127.0.0.1:4299` | Restart | Must be loopback or an IP within `network.cidr` unless `allow_non_loopback_admin: true`. |
+| `bootstrap_listen` | `""` | Restart | Optional separate listener for enrollment and binary mirror routes only. |
+| `public_base_url` | `""` | Restart | Required for generating `install.sh` / `install.ps1` / `docker-compose.yml` URLs; requires `bootstrap_listen`. |
+| `topology_path` | `/etc/dabula/topology.yaml` | Restart | Path to the authoritative YAML topology file (history stored alongside in `history/`). |
+| `signing_key_path` | `/etc/dabula/cp-ed25519.key` | Restart | Ed25519 private key (`0600`) used to sign bundles and renewal DH keys; auto-generated if missing. |
+| `admin_token` | `""` | Restart | Static `X-Dabula-Admin-Token` value. If omitted, a random 32-byte hex token is generated at startup. |
+| `allow_non_loopback_admin` | `false` | Restart | Permits binding `listen` outside loopback and the mesh CIDR. |
+| `releases_dir` | `""` | Restart | Local directory serving `/bootstrap/bin/{os}/{arch}` and `SHA256SUMS`. |
+| `upstream_releases_url` | `""` | Restart | HTTPS-only upstream base URL for on-demand SHA-256-verified binary caching into `releases_dir`. |
+| `ca_cert` | `""` | Restart | CA or Sub-CA certificate used to sign node certificates during enrollment and renewal (must pair with `ca_key`). |
+| `ca_key` | `""` | Restart | CA or Sub-CA private key (must pair with `ca_cert`). |
+| `root_ca_cert` | `""` | Restart | Root CA cert distributed alongside `ca_cert` when `ca_cert` is a Sub-CA (keeps root key offline). |
+
+---
+
+## 2. Three-Layer `topology.yaml` Schema
+
+The compiler merges configuration in three layers: **`network` / `defaults` → `profiles` (in order) → `nodes`**.
+
+Top-level keys in `topology.yaml`:
+
+| Key | Type | Purpose |
+| --- | --- | --- |
+| `version` | `int` | Schema version (currently `1`). |
+| `rev` | `uint64` | Monotonic revision counter managed atomically by the store on every save/rollback. |
+| `network` | `NetworkConfig` | Fleet-wide identity, CIDR, PKI/Sub-CA, MTU, cipher, isolation, phone VPN, and control-plane endpoints. |
+| `defaults` | `DefaultsConfig` | Network-wide defaults inherited by all profiles and nodes (`pki_layout`, `tun_dev`, `tx_queue`, `listen`, `lighthouse`, `relay`, `punchy`, `handshakes`, `timers`, `firewall_conntrack`, `status_port`, `stats`, `logging`, `mesh_dns`, `raw_overrides`). |
+| `profiles` | `map[string]NodeProfile` | Reusable role/platform templates applied via `profile` or `profiles: [...]`. |
+| `exit_groups` | `map[string]ExitGroup` | Named ordered pools of exit nodes (`label`, `exits` by node ID or VPN IP). |
+| `domain_routes` | `[]DomainRoute` | Global domain suffix rules (`pattern`, `exit_group`, `exit_ip`, `action`) compiled into `mesh_dns`. |
+| `firewall_policies` | `map[string]FirewallPolicy` | Reusable inbound/outbound firewall rule sets (`outbound_action`, `inbound_action`, `exit_nat_only_default`, `inbound`, `outbound`). |
+| `proxy_routers` | `map[string]ProxyRouterProfile` | Named `proxy_router` templates with static `upstreams` or dynamic DC/group resolution (`dc`, `node_groups`, `port`). |
+| `pair_mtu` | `[]PairMTUSpec` | Symmetric `/32` `tun.routes` MTU overrides between node pairs (`nodes: [idA, idB]`, `mtu`). |
+| `relay_chains` | `[][]string` | 2-hop relay chain pairs (`[r1, r2]`) compiled into bidirectional `relay.chain_peers`. |
+| `nodes` | `[]NodeSpec` | Per-node declarations (`id`, `name`, `vpn_ip`, `role`, `profile`/`profiles`, `platform`, `dc`, `groups`, `cert_subnets`, endpoints, and overrides). |
+
+### Minimal `topology.yaml` Example (`10.100.0.0/24`)
+
+```yaml
+version: 1
+rev: 1
+network:
+  name: "example-mesh"
+  cidr: "10.100.0.0/24"
+  dns_domain: "mesh"
+  default_mtu: 1380
+  low_mtu: 1200
+  mobile_mtu: 1280
+  cipher: "aes"
+  control_plane:
+    mesh_url: "http://10.100.0.1:4299"
+    bootstrap_url: "https://cp.example.com"
+defaults:
+  mesh_dns:
+    enabled: true
+    listen: "127.0.0.1:5353"
+    domain: "mesh"
+  timers:
+    path_probe_interval: "60s"
+    bulk_probe_interval: "5m"
+    bulk_probe_gate: false
+profiles:
+  workstation:
+    role: "client"
+    groups: ["workstations"]
+    exit_client:
+      exit_group: "eu-exits"
+      auto_failover: true
+exit_groups:
+  eu-exits:
+    label: "EU Exit Pool"
+    exits: ["eu-fi-1", "de-fra-1"]
+domain_routes:
+  - pattern: "*.internal.example.com"
+    action: "direct"
+  - pattern: "*.egress.example.com"
+    exit_group: "eu-exits"
+firewall_policies:
+  base:
+    outbound_action: "drop"
+    inbound_action: "drop"
+    inbound:
+      - proto: "icmp"
+        host: "any"
+nodes:
+  - id: "eu-fi-1"
+    name: "eu-fi-1"
+    vpn_ip: "10.100.0.1"
+    role: "lighthouse"
+    dc: "fi"
+    am_lighthouse: true
+    am_relay: true
+    public_endpoints: ["198.51.100.10:4242"]
+    cert_subnets: ["0.0.0.0/0"]
+    exit_nat:
+      mode: "internet"
+  - id: "de-fra-1"
+    name: "de-fra-1"
+    vpn_ip: "10.100.0.2"
+    role: "exit"
+    dc: "de"
+    am_relay: true
+    public_endpoints: ["203.0.113.20:4242"]
+    cert_subnets: ["0.0.0.0/0"]
+    exit_nat:
+      mode: "internet"
+  - id: "laptop-1"
+    name: "laptop-1"
+    vpn_ip: "10.100.0.10"
+    profile: "workstation"
+    firewall_policies: ["base"]
+```
+
+### Detailed Field Reference (`network`, `defaults`/`profiles`/`nodes`)
+
+- **`network`:** `name`, `cidr`, `dns_domain`, `default_mtu`, `low_mtu`, `mobile_mtu`, `cipher`, `cert_duration`, `ca_cert`, `extra_ca_certs`, `sub_ca_cert`, `sub_ca_key`, `signing_key`, `revoked_fingerprints`, `ipv6_disabled`, `preferred_ranges`, `serve_deny_cidrs`, `isolated_exit_cidrs`, `isolated_exit_allowed_targets`, `isolated_exit_deny_cidrs`, `phone_vpn` (`pool_cidr`, `admin_groups`, `default_ttl`, `state_file`, `exit_group`, `exits`, `issuer_cert`, `issuer_key`, `root_ca_cert`, `peer_ca_cert`), `control_plane` (`mesh_url`, `bootstrap_url`, `public_key`).
+- **Node & Profile fields:** `role`, `platform`, `dc`, `groups`, `cert_subnets`, `pki_layout`, `pki_dir`, `cert_file_prefix`, `use_extra_cas`, `issuer_cert`, `tun_dev`, `mtu`, `low_mtu`, `tx_queue`, `drop_local_broadcast`, `drop_multicast`, `listen` (`read_buffer`, `write_buffer`, `routines`), `bind_host`, `port`, `uplinks` (`name`, `host`, `port`, `mark`), `hide_private`, `nodirect_cidrs`, `nodirect_hide_local`, `am_lighthouse`, `nobootstrap`, `lighthouse` (`interval`, `roster_group`, `roster_cache`, `link_report_interval`, `map_push_interval`), `am_relay`, `use_relays`, `relays`, `use_map`, `use_chains`, `timers`, `handshakes`, `punchy`, `firewall_conntrack`, `exit_nat`, `egress_proxy`, `proxy_router`, `proxy_router_override`, `exit_client`, `vpn_panel`, `phone_issuer`, `phone_vpn`, `mesh_dns`, `firewall_policies`, `firewall_inbound`, `firewall_outbound`, `firewall_replace_outbound`, `status_port`, `stats`, `logging`, `raw_overrides`.
+- **Node-only fields:** `id`, `name`, `vpn_ip`, `profile`, `profiles`, `offline`, `revoked`, `revoked_cert_sha`, `public_endpoints`, `lan_endpoints`, `advertise_addrs`, `sync_with`.
+
+---
+
+## 3. Atomic Store, Revision History & Embedded Constructor UI
+
+- **Zero database:** `Store` persists `topology.yaml` atomically via temp-file write + `fsync` + rename, using optimistic concurrency (`expected_rev`) to reject concurrent conflicting edits with `409 Conflict`.
+- **Compile validation before write:** Every `PUT /api/cp/topology` or rollback validates the schema, compiles every active node config, and runs `ConfigValidator` (matching `nebula -test`) before committing `topology.yaml` and archiving `history/rev-NNNN.yaml`.
+- **4-tab embedded Web Constructor UI (`GET /` on `control_plane.listen`):**
+  1. **Topology & Fleet** — live node online status (3-minute freshness window), current vs target revision, rollback reasons, `force-rotate` certificate trigger, and one-time bootstrap token generator.
+  2. **Nodes & Profiles** — visual editor for defaults, profiles, nodes, and per-node compiled YAML preview.
+  3. **Groups, Domains & Policies** — visual management of `exit_groups`, `domain_routes`, and reusable `firewall_policies`.
+  4. **Raw YAML, Diff & History** — full YAML editor, structural diff preview (`affected_nodes`, hot vs restart classification), revision history browser, and 1-click rollback.
+
+![Raw YAML, Diff & Revision History](../assets/cp-yaml-diff-history.png)
+
+---
+
+## 4. Dual-Contour Security Model
+
+1. **Contour separation:**
+   - **Admin & Mesh Sync contour (`control_plane.listen`):** Serves `GET /`, `/api/cp/topology*`, `/api/cp/history*`, `/api/cp/rollback/*`, `/api/cp/nodes/*`, `/api/cp/fleet`, `/api/cp/bootstrap/token*` (admin-authenticated) and `/api/cp/sync/*`, `/api/cp/renew*` (mesh-peer verified). Refuses non-loopback, non-mesh addresses unless `allow_non_loopback_admin: true`.
+   - **External Bootstrap contour (`control_plane.bootstrap_listen`):** Optional separate HTTP listener mounting **only** `POST /api/cp/enroll`, `GET /bootstrap/install.sh`, `GET /bootstrap/install.ps1`, `GET /bootstrap/docker-compose.yml`, and `GET/HEAD /bootstrap/bin/*`. Admin endpoints are never mounted here.
+2. **Admin authentication & CSRF:** All admin `/api/cp/*` endpoints require `X-Dabula-Admin-Token` (constant-time comparison). State-changing requests with an `Origin` header must also match `Host`.
+3. **Mesh Sync peer verification:** `/api/cp/sync/bundle` and `/api/cp/sync/ack` verify that the HTTP client source IP matches the node's declared `vpn_ip` in `topology.yaml` (and reject `offline` or `revoked` nodes with `403`).
+4. **Hardened enrollment & binary mirror:**
+   - One-time enrollment tokens are 256-bit random secrets stored **only as SHA-256 hashes** in memory, short-lived (default `30m`, clamped to `1m..24h`), and burned atomically under lock on first use.
+   - `BinaryMirror` serves `/bootstrap/bin/SHA256SUMS` and `/bootstrap/bin/{os}/{arch}` (strict allowlist: `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`), enforces HTTPS-only upstreams + redirects, and verifies SHA-256 digests before caching or executing.
+
+---
+
+## 5. Live Config Sync & 45s Dead Man's Switch (`sync_agent:`)
+
+Managed nodes poll `GET /api/cp/sync/bundle?node_id=<id>&current_rev=<rev>`, verify the bundle's `Ed25519` signature against `control_plane_public_key`, validate the compiled YAML locally, and apply updates:
+
+```yaml
+sync_agent:
+  enabled: true
+  control_plane_url: "http://10.100.0.1:4299"
+  network_id: "example-mesh"
+  node_id: "laptop-1"
+  control_plane_public_key: "<base64-ed25519-pubkey>"
+  config_path: "/etc/nebula/config.yaml"
+  state_dir: "/var/lib/dabula/sync"
+  poll_interval: 30s
+  rollback_timeout: 45s
+  auto_apply: true
+```
+
+### Hot Reload vs Dead Man's Switch Rollback
+
+- **Hot-reloadable changes** (e.g., firewall rules, `exit_client` exits, `mesh_dns`, `timers`, `pki.blocklist`) are applied in-process without dropping active tunnels.
+- **Structural changes** (listener ports, `tun`, cipher, `uplinks`) trigger the Dead Man's Switch:
+  1. `sync_agent` saves the working config to `<state_dir>/last_known_good.yml` and writes `<state_dir>/pending_rollback.json` (`0600`) **before** applying the new config.
+  2. During `rollback_timeout` (default `45s`), a connectivity probe polls Control Plane reachability every `3s`.
+  3. If reachability succeeds, `pending_rollback.json` is cleared and `last_good_rev` advances in `sync_state.json`.
+  4. If the timer expires without reachability—or if the process crash-restarts under **Docker**, **systemd**, or **launchd**—the Dead Man's Switch and `nebula` pre-boot startup recovery automatically restore `last_known_good.yml` and mark `failed_rev` so the node does not boot-loop on a broken revision.
+- When `auto_apply: false`, verified bundles are buffered until approved manually (e.g. via `ApprovePendingSync` on mobile).
+
+---
+
+## 6. In-Mesh Certificate Auto-Renewal
+
+Enable `auto_renew: true` under `sync_agent:` to rotate node keys and certificates in-mesh without manual intervention or exposing private keys:
+
+```yaml
+sync_agent:
+  auto_renew: true
+  renew_before: 336h          # Renew 14 days before certificate expiry
+  renew_check_interval: 6h
+```
+
+1. **Local keygen:** When `time.Until(cert.NotAfter) <= renew_before` (or the Control Plane sets `force_rotate: true` in `POST /api/cp/sync/ack`), the node generates a fresh keypair locally. The new private key **never** leaves the node.
+2. **Proof-of-Possession (`POST /api/cp/renew`):** The node builds a domain-separated canonical payload (`"dabula-renew-v1\n" + JSON{node_id, new_public_key_pem, timestamp, nonce}`) and proves possession of its **current** private key:
+   - **Curve25519:** Fetches the Control Plane's Ed25519-signed X25519 DH public key (`GET /api/cp/renew/key`), derives a shared secret via X25519 ECDH, and computes `HMAC-SHA256(shared, canonicalPayload)`.
+   - **Curve P-256:** Signs `canonicalPayload` directly with ECDSA P-256.
+3. **Replay & skew defense:** Requests enforce bounded clock skew (`±5m`) and single-use nonces (TTL `11m`, max 64 per node).
+4. **Offline root CA via Sub-CA:** Configuring `control_plane.ca_cert`, `control_plane.ca_key`, and `control_plane.root_ca_cert` lets the Control Plane mint renewed leaf certs with a subordinate CA while keeping the root CA private key completely offline.
+5. **Atomic activation:** The node persists the renewed private key + leaf certificate (+ `issuer_cert` when Sub-CA is used) atomically (`0600`) and reloads PKI via `SIGHUP` without dropping existing tunnels.
+
+---
+
+## 7. Opt-in Split-DNS (`mesh_dns:`)
+
+`mesh_dns` embeds a `miekg/dns` UDP+TCP resolver inside Nebula without modifying host `/etc/resolv.conf` (disabled by default):
+
+```yaml
+mesh_dns:
+  enabled: true
+  listen: "127.0.0.1:5353"
+  domain: "mesh"
+  upstreams: ["1.1.1.1:53", "8.8.8.8:53"]
+  min_ttl: 60s
+  max_ttl: 1h
+  host_ttl: 30s
+  # hosts:
+  #   eu-fi-1: ["10.100.0.1"]
+  # exit_groups:
+  #   eu-exits: ["10.100.0.1", "10.100.0.2"]
+  domain_routes:
+    - pattern: "*.internal.example.com"
+      action: "direct"
+    - pattern: "*.egress.example.com"
+      exit_group: "eu-exits"
+    - pattern: "specific.example.org"
+      exit_ip: "10.100.0.2"
+```
+
+- **Zero-leak `*.mesh` resolution:** Queries matching `*.<domain>` (e.g. `eu-fi-1.mesh`) answer locally from `hosts` / compiled node tables with `host_ttl` (default `30s`) and never leak to upstream resolvers.
+- **Dynamic split-route injection:** Matched `domain_routes` are resolved upstream (through the target exit when `exit_group`/`exit_ip` is set, or directly when `action: direct`) and inject TTL-clamped (`min_ttl..max_ttl`) `/32` and `/128` entries directly into `exit_client`'s dynamic split-route table.
+
+---
+
+## 8. 1-Command Node Bootstrap & Desktop Import
+
+1. **Standalone local keygen** (no `nebula-cert` binary required):
+   ```sh
+   nebula -keygen -out-key /etc/nebula/node.key -out-pub /etc/nebula/node.pub
+   ```
+2. **One-time enrollment command** (Linux/macOS `install.sh`, Windows `install.ps1`, or `docker-compose.yml` from `bootstrap_listen`):
+   ```sh
+   curl -fsSL 'https://cp.example.com/bootstrap/install.sh' | sudo sh -s -- --token '<one-time-token>'
+   ```
+   The script downloads the verified binary from `/bootstrap/bin/{os}/{arch}` (checking `SHA256SUMS`), generates the keypair locally via `nebula -keygen`, sends only the public key to `POST /api/cp/enroll`, writes certificates and initial config atomically via `nebula -enroll-apply - -config-dir /etc/nebula`, and installs a `systemd` or `launchd` service.
+3. **Desktop profile import (`vpn_panel`):** Paste a `dabula1:...` payload or `dabula://import?p=...` deep link into **Import Desktop Profile** in `vpn_panel` (`/api/desktop/import/inspect` -> `/api/desktop/import/save`) to inspect endpoints and save a `0600` desktop config.
+
+
+=== FILE: docs/en/exit-and-vpn-panel.md ===
+
+# Exit NAT, Isolated Exits, VPN Panel & Phone VPN
+
+Dabula builds a complete zero-host-config exit gateway and client VPN stack directly into Nebula, covering server-side userspace NAT (`exit_nat`), client Active-Standby exit switching (`exit_client`), peer-isolated exits (`isolated_exit_cidrs`), the local web/CLI control panel (`vpn_panel`), and mobile phone QR provisioning (`phone_vpn` + `dabula-android`).
+
+---
+
+## 1. Userspace Exit NAT (`exit_nat:`)
+
+> **Throughput & Scope Warning — Not for 10G / Datacenter Transit**
+>
+> `exit_nat` is an embedded userspace L3/L4 NAT proxy built on gVisor netstack. It is designed for **personal and selective VPN exit traffic** (typically tens to a few hundred Mbps per CPU core) where **zero host OS configuration** matters most—for example, running an exit node inside a distroless or unprivileged container without enabling `net.ipv4.ip_forward`, writing `iptables`/`nftables` `MASQUERADE` rules, or configuring `TCPMSS` clamping.
+>
+> It is **NOT intended for 10G or high-throughput datacenter L3 transit**. For multi-Gbps / 10G forwarding, keep `exit_nat.enabled: false` and use kernel L3 forwarding (`net.ipv4.ip_forward=1`) with `iptables`/`nftables` `MASQUERADE` (or routed subnets without NAT) and kernel `TCPMSS` clamping.
+
+### How `exit_nat` Works
+
+When `exit_nat.enabled: true`, inbound overlay packets that pass the Nebula firewall and are not addressed to this node's own overlay IP, broadcast address, or multicast are routed into the embedded gVisor netstack instead of the host TUN device:
+
+1. **TCP:** Connections terminate in userspace in gVisor. Nebula dials the destination from the host network stack *before* completing the TCP handshake, so refused or unreachable targets immediately return an honest TCP `RST` to the peer instead of hanging an already-accepted socket.
+2. **UDP:** Flows create per-4-tuple sessions proxied through connected host UDP sockets, torn down automatically after `udp_idle_timeout`.
+3. **ICMPv4 Echo (`ping`):** Intercepted when `icmp_enabled: true`, probed via host ICMP sockets (`udp4` unprivileged ping sockets first, falling back to raw `ip4:icmp`), and answered with synthesized IPv4 + ICMPv4 Echo Replies.
+
+All outbound sockets originate from the exit node's normal host network namespace, so replies route back naturally with zero `MASQUERADE` or `ip_forward` rules.
+
+### Prerequisites
+
+1. **Certificate subnet (`unsafe_networks`):** Sign the exit node's certificate with `-subnets 0.0.0.0/0` (and/or `::/0` or specific exit prefixes).
+2. **Inbound firewall rule (`local_cidr`):** Because `default_local_cidr_any` defaults to `false`, add explicit `firewall.inbound` rule(s) with `local_cidr: 0.0.0.0/0` (and/or `::/0`):
+   ```yaml
+   firewall:
+     inbound:
+       - port: any
+         proto: any
+         group: exit-clients
+         local_cidr: 0.0.0.0/0
+   ```
+3. **Client routing:** Configure `exit_client` or `tun.unsafe_routes` on client nodes.
+
+### Configuration Reference (`exit_nat:`)
+
+```yaml
+exit_nat:
+  enabled: true                 # Startup-only; default false
+  mtu: 0                        # Reloadable; 0 = auto from peer route MTU / tun.mtu (clamped >= 576 IPv4 / >= 1280 IPv6)
+  mark: 0                       # Reloadable; Linux SO_MARK (int or 0x hex; warning + no-op on non-Linux)
+  allow_cidrs: []               # Reloadable; empty = own all non-local destinations
+  #deny_cidrs: []               # Reloadable; defaults to RFC1918/CGNAT/link-local/ULA when omitted
+  max_tcp_conns: 4096           # Reloadable
+  max_udp_sessions: 4096        # Reloadable
+  tcp_dial_timeout: 10s         # Reloadable
+  tcp_idle_timeout: 5m          # Reloadable
+  udp_idle_timeout: 2m          # Reloadable
+  icmp_enabled: true            # Reloadable
+```
+
+### Security, Ownership & Default-Exit Advertisement
+
+- **Ownership & no fall-through on deny:** When `allow_cidrs` is empty, `exit_nat` owns every non-local destination. When `allow_cidrs` is non-empty, only matching destinations are handled by `exit_nat`; non-matching `unsafe_routes` pass through to the host TUN device. If `exit_nat` owns a destination and drops it due to `deny_cidrs` or an unconditionally denied range, it is dropped (`exit_nat.dropped.denied`) and **never** falls through to the host TUN device.
+- **SSRF & LAN protection:** Omitting `deny_cidrs` blocks `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `100.64.0.0/10`, `fc00::/7`, and `fe80::/10` by default. Set `deny_cidrs: []` explicitly to allow RFC1918 LAN targets behind the exit node. Loopback (`127.0.0.0/8`, `::1/128`), unspecified (`0.0.0.0/8`, `::/128`), multicast (`224.0.0.0/4`, `ff00::/8`), and this node's own overlay networks are **always unconditionally denied**.
+- **Default-exit advertisement guard (`linkFlagExitNat` / `AdvertisesDefaultExit`):** An `exit_nat` node advertises `linkFlagExitNat` in lighthouse link reports (making it discoverable as an internet exit gateway in `exit_client` / `vpn_panel`) **only** when both hold:
+  1. Its certificate includes a `/0` default prefix in `UnsafeNetworks` (`0.0.0.0/0` or `::/0`).
+  2. `exit_nat.allow_cidrs` is empty or explicitly includes a `/0` prefix.
+
+#### LAN-Only Exit Gateway Example
+
+To expose `192.168.15.0/24` behind an `exit_nat` node without advertising it as a general internet exit:
+1. Sign the gateway cert with `-subnets "192.168.15.0/24"` (no `0.0.0.0/0`).
+2. Configure `exit_nat.allow_cidrs: ["192.168.15.0/24"]`, `exit_nat.deny_cidrs: []`, and `firewall.inbound` with `local_cidr: 192.168.15.0/24`.
+3. Route the prefix on clients via `exit_client.split_routes` (`via: 10.100.0.30`). Because `AdvertisesDefaultExit` is `false`, `exit_client` excludes it from automatic default-exit discovery.
+
+### MTU, Bidirectional TCP MSS Clamping & Limits
+
+For every packet, `exit_nat` resolves `peerMTU` from the peer's overlay `MTUProvider` (`tun.routes` / `tun.mtu`), capped by `exit_nat.mtu` when `> 0` and clamped to `>= 576` (IPv4) / `>= 1280` (IPv6):
+- **Bidirectional TCP MSS clamping:** Clamps TCP MSS to `min(existingMSS, peerMTU - ipHdrLen - 20)` on **both** inbound `SYN` and outbound `SYN-ACK` packets, recomputing TCP checksums in both directions.
+- **IPv4 fragmentation & ICMP Frag Needed:** Outbound non-TCP IPv4 packets exceeding `peerMTU` with `DF=0` are fragmented into `<= peerMTU` IPv4 fragments. Packets with `DF=1` (or oversized IPv6 packets) are dropped, counted in `exit_nat.dropped.mtu`, and (for IPv4) answered internally with ICMPv4 Type 3 Code 4 (`nextHopMTU = peerMTU`).
+- **Supported protocols:** TCP (IPv4 & IPv6), UDP (IPv4 & IPv6), ICMPv4 Echo (`ping`). Unsupported: SCTP, GRE, ESP, ICMPv6 Echo, raw broadcast/multicast.
+- **ICMP permissions:** Unprivileged `udp4` ping sockets require Linux `net.ipv4.ping_group_range` to include Nebula's GID; otherwise raw `ip4:icmp` requires `CAP_NET_RAW`. Denial degrades ICMP gracefully without affecting TCP/UDP.
+- **Resource bounds:** Active TCP connections capped by `max_tcp_conns` (excess SYNs receive `RST`, counted in `exit_nat.tcp.rejected`), active UDP sessions by `max_udp_sessions` (`exit_nat.udp.rejected`), and in-flight ICMP probes at `64` concurrent probes.
+- **Metrics:**
+  - `go-metrics`: `exit_nat.rx.packets`, `exit_nat.tx.packets`, `exit_nat.rx.bytes`, `exit_nat.tx.bytes`, `exit_nat.dropped.denied`, `exit_nat.dropped.mtu`, `exit_nat.tcp.active`, `exit_nat.tcp.rejected`, `exit_nat.tcp.dial_errors`, `exit_nat.udp.active`, `exit_nat.udp.rejected`.
+  - Per-client Prometheus collector: `nebula_host_exit_nat_client_rx_bytes_total`, `nebula_host_exit_nat_client_tx_bytes_total`, `nebula_host_exit_nat_client_rx_packets_total`, `nebula_host_exit_nat_client_tx_packets_total`, `nebula_host_exit_nat_client_tcp_active`, `nebula_host_exit_nat_client_udp_active`, `nebula_host_exit_nat_client_info` (labels `client_ip`, `client_kind` = `node`/`phone`, and `client_name`).
+  - `/status.json`: Includes `exitNat` object when enabled.
+
+---
+
+## 2. Client Active-Standby Routing (`exit_client:`)
+
+`exit_client` uses **strict single-exit Active-Standby**, never ECMP across multiple exit nodes (NATed client connections break if packets from one flow bounce across two egress public IPs). All keys are live-reloadable:
+
+```yaml
+exit_client:
+  default_enabled: true
+  exits:
+    - 10.100.0.1
+    - 10.100.0.2
+  pin_manual_exit: false        # When true, keeps a manual exit selection sticky even on transient blips
+  auto_failover: true           # Default true
+  auto_failback: false          # Default false (sticky standby prevents flapping)
+  failover_interval: 3s         # Default 3s
+  failover_threshold: 3         # Consecutive unhealthy/recovered ticks; default 3
+  standby_warmup_interval: 20s  # Keep standby tunnels warm (0 disables); default 20s
+  standby_warmup_count: 2       # Highest-priority standby exits to warm (default 2, max 3)
+  split_routes:
+    - cidr: 192.168.0.0/16
+      direct: true
+      comment: "keep local LAN direct"
+    - cidr: 203.0.113.0/24
+      via: 10.100.0.2
+      comment: "pin prefix to secondary exit"
+```
+
+### Failover, Hysteresis, Warm-Up & Split Routes
+
+- **Failover selection:** On `failover_threshold` consecutive unhealthy ticks (when `auto_failover: true`), switches to the healthy candidate with the lowest measured RTT (falling back to `exits` order on ties or when no candidate has a measured RTT).
+- **Auto-failback & hysteresis:** When `auto_failback: true`, automatic mode switches back after `failover_threshold` healthy ticks if a higher-priority exit has no worse RTT or any healthy measured exit beats the active exit beyond hysteresis:
+  $$\text{candRTT} + \max(10\,\text{ms},\; \text{activeRTT} / 5) < \text{activeRTT}$$
+  Explicit manual selections (`SelectActiveExit` / `pin_manual_exit`) stay active while healthy and recover back after outages.
+- **Standby warm-up & fast wake-up:** Periodically probes up to `standby_warmup_count` (default `2`, max `3`) standby exits every `standby_warmup_interval` (default `20s`) using lightweight 0-byte `TestRequest` packets to eliminate handshake RTT on failover. In addition, `connection_manager` wakes the monitor immediately via `NotifyPeerDegraded` whenever the active exit enters `pendingDeletion` or records a `bulk=cut`/`fail` result.
+- **Longest-prefix `split_routes`:** Overrides default exit routing by longest-prefix match (`via: <exit-ip>` pins to a specific exit; `direct: true` bypasses `exit_nat` via the physical gateway).
+
+---
+
+## 3. Isolated Exits (`isolated_exit_cidrs`) & Sub-CA Isolation
+
+When untrusted/personal exit clients (or provisioned phones) share an overlay network, isolate them from peer-to-peer access and host services:
+
+1. **Peer-isolation policy (`isolated_exit_cidrs` & `isolated_exit_allowed_targets`):**
+   - Configured at top level (reloadable; lock-free `bart.Lite` prefix table):
+     ```yaml
+     isolated_exit_cidrs:
+       - "10.100.200.0/24"       # Untrusted exit-only clients / phone pool
+     isolated_exit_allowed_targets:
+       - "10.100.0.1"            # Optional explicit targets (lighthouses & live exit_nat nodes are allowed automatically)
+     ```
+   - Peers in `isolated_exit_cidrs` can discover, query, handshake, and relay **only** to lighthouses, live `exit_nat` nodes (`linkFlagExitNat`), and explicit `isolated_exit_allowed_targets`. One isolated exit peer can **never** reach another isolated peer or internal mesh servers.
+2. **Exit-only firewall modifier (`firewall.inbound[].exit_nat_only: true`):**
+   - Valid only on `firewall.inbound` rules (non-boolean or outbound usage is rejected at config parse/reload).
+   - When `exit_nat_only: true`, the rule matches **only** when `exit_nat` is enabled and the packet is destined for an external `exit_nat` destination—never for the exit node's own overlay IP, broadcast, limited broadcast, or multicast (so SSH/API ports on the exit node remain unreachable to exit-only peers).
+3. **2-level Subordinate CA (`pki.issuer_cert` & `nebula-cert sign-subca`):**
+   - Keeps the Root CA key completely offline and constrains Sub-CA authority (`-networks`, `-unsafe-networks`, `-groups`, `-duration`):
+     ```sh
+     nebula-cert sign-subca \
+       -ca-crt ca.crt -ca-key ca.key \
+       -name "phone-subca" \
+       -networks "10.100.200.0/24" \
+       -groups "phones,isolated-exit" \
+       -out-crt subca.crt -out-key subca.key
+     ```
+   - Leaf nodes signed by a Sub-CA present their intermediate via `pki.issuer_cert: /etc/nebula/subca.crt` (reloadable, also supports inline PEM), which is sent in the handshake alongside the leaf cert so peers validate the full chain against `pki.ca`.
+
+---
+
+## 4. Local Web Control Panel (`vpn_panel:`)
+
+`vpn_panel` provides an opt-in, self-contained local web UI (`GET /`) and JSON API for `exit_client`, split routing, channel telemetry, load testing, phone provisioning, and macOS host routing / PF killswitch / DNS switching. Disabled by default (`vpn_panel.enabled: false`).
+
+![Local VPN Panel](../assets/vpn-panel-main.png)
+
+### Security Model
+
+1. **Loopback-only binding:** `vpn_panel.listen` (default `127.0.0.1:4288`) must resolve exclusively to loopback (`127.0.0.0/8`, `::1`, or `localhost` resolving only to loopback). Wildcard (`0.0.0.0`, `::`, `:4288`) and non-loopback addresses fail startup and `nebula -test`.
+2. **DNS-rebinding protection:** Every HTTP request must carry a loopback `Host` header matching the listener port (`403` otherwise).
+3. **CSRF & cross-origin protection:** Generates a per-process 32-byte `crypto/rand` hex token embedded in `GET /` (`<meta name="nebula-token">`). Every `POST` must send matching `X-Nebula-Token` (constant-time) and matching `Origin` host if present.
+4. **Hardened offline operation:** Sets `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Cache-Control: no-store`. Zero external CDN dependencies so the UI operates during a fail-closed killswitch.
+
+### Web UI Controls & Audit Logging
+
+- **Explicit fail-closed Killswitch vs VPN OFF:** Turning VPN OFF from the top bar (`#vpnToggleBtn`) sends only `{"defaultEnabled": false}` and **never** silently disables Killswitch (`#ksToggleBtn`); PF stays fail-closed until disabled explicitly via `#ksToggleBtn`, Card 2, or `nebula ctl vpn-off`.
+- **Audit logs:** Every state mutation (`apply_update`, `disable_vpn`, `select_exit`, `set_split_routes`, `upsert_split_route`, `delete_split_route`) emits an `Info` structured log with `defaultEnabled`, `killswitch`, `alwaysOn`, `blockIPv6`, `manageDNS`, `activeExit`, and `splitCount`.
+
+### HTTP JSON API (`vpn_panel.listen`)
+
+All `POST` endpoints require `X-Nebula-Token` and matching loopback `Host` / `Origin`:
+
+| Endpoint | Method | Purpose |
+| --- | --- | --- |
+| `/` | `GET` | Self-contained HTML/JS control panel UI with embedded CSRF token. |
+| `/api/state` | `GET` | Live `vpnPanelState` snapshot (exit client, OS status, protection flags, split routes, uplinks, lighthouses, direct/relayed peers, bypass routes, phone summary). |
+| `/api/vpn` | `POST` | Atomically updates `defaultEnabled`, `exits`, `activeExit`, `autoFailover`, `autoFailback`, `alwaysOn`, `killswitch`, `blockIPv6`, `manageDNS`, `dnsServers`, `bypassCIDRs` with rollback on OS failure. |
+| `/api/exit/select` | `POST` | Switches active exit (`{"exit": "<vpn_ip>"}`) in userspace without touching host routes, PF, or DNS. |
+| `/api/split` | `POST` | Replaces `splitRoutes` (`{"splitRoutes": [{"cidr", "via", "direct", "comment"}]}`), reconciling `exit_client`, OS routes, and `desired.json`. |
+| `/api/external-ip` | `POST` | Probes external egress IP & latency (4s timeout) -> `{"ip", "endpoint", "elapsedMs", "error"}`. |
+| `/api/load-test` | `POST` | Runs an exit throughput/latency load test (when configured). |
+| `/api/phones` | `GET` | Lists managed phone entries, pool CIDR, `canIssue`, and `revokeAllBefore`. |
+| `/api/phones/issue` | `POST` | Issues a new phone cert + QR `dabula1:`/`dabula://` payload (`{"name", "ttlHours"}`). |
+| `/api/phones/reissue` | `POST` | Reissues credentials for an existing phone entry. |
+| `/api/phones/rename` | `POST` | Renames a phone entry. |
+| `/api/phones/revoke` | `POST` | Revokes a phone certificate / entry. |
+| `/api/phones/sync` | `POST` | Triggers immediate phone registry sync across peers. |
+| `/api/desktop/import/inspect` | `POST` | Parses/inspects a `dabula1:` or `dabula://import?p=...` payload before saving. |
+| `/api/desktop/import/save` | `POST` | Validates and writes an imported `0600` desktop config. |
+
+### Configuration (`vpn_panel:`)
+
+```yaml
+vpn_panel:
+  enabled: true                          # Startup-only; default false
+  always_on: false                       # Reloadable; zero-leak killswitch across restarts
+  listen: 127.0.0.1:4288                 # Startup-only; loopback-only enforced
+  state_dir: /var/run/nebula-vpn-panel   # Startup-only; mode 0700
+  dns:                                   # Reloadable
+    - 1.1.1.1
+    - 8.8.8.8
+  bypass_cidrs:                          # Reloadable
+    - 192.168.0.0/24
+    - 172.20.0.0/16
+```
+
+### macOS PF Killswitch, Crash Recovery, Always-On & LaunchDaemon
+
+On macOS (`darwin`), changing system routes (`route`), loading PF rules (`pfctl`), and switching DNS (`networksetup`) require **root** (`sudo` or `LaunchDaemon`). On Linux and other OSes, OS PF/DNS reports `supported: false` while `exit_client` Active-Standby, split routing, telemetry, and external IP checks remain active.
+
+- **Crash recovery (`pf.token` & `os_state.json`):** Stored in `vpn_panel.state_dir` (default `/var/run/nebula-vpn-panel`, mode `0700`). Clean shutdown calls `Restore()` unless Always-On + Killswitch are active. After an unclean exit (`SIGKILL`/crash) when Always-On is off, startup `Recover()` restores `/etc/pf.conf`, releases `pfctl -X`, and reverts saved DNS/routes.
+- **Always-On zero-leak restart & `-vpn-restore`:** With `always_on: true`, mutations persist atomically (`0600`) to `<state_dir>/desired.json`. Shutdown with Killswitch active skips `Restore()` so PF remains fail-closed across restarts. On startup, Nebula adopts `<state_dir>/pf.token` in-place via `pfctl -f <pf.conf>` without flushing states or leaking packets. Escape hatch while stopped:
+  ```sh
+  sudo nebula -vpn-restore -config /etc/nebula/config.yml
+  ```
+- **Network-change auto-rebind & fail-closed switching:** Receives debounced (`1s`) `OnNetworkChange()` events plus a **2-second physical gateway watcher** (`pollPhysicalGateway`). If `route -n get default` temporarily reports no gateway, PF and tunnel routes remain active (fail-closed) until a gateway returns. Active `0.0.0.0/1`, `128.0.0.0/1`, and unchanged split-tunnel routes stay in-place without flapping, and narrow `via:` split routes override broader `bypass_cidrs` by longest-prefix match.
+- **macOS LaunchDaemon priority warning:** Install `/Library/LaunchDaemons/net.defined.nebula.plist` with `<key>ProcessType</key><string>Interactive</string>` and `<key>Nice</key><integer>-10</integer>` (matching `examples/service_scripts/nebula.plist` and `nebula.service`).
+  > **Warning:** Never set `ProcessType=Background` on macOS (especially Apple Silicon)—Background QoS (`PRI 4T`) pins Nebula to Efficiency cores, causing multi-second scheduler stalls, UDP drops, `path_probe`/`bulk_probe` timeouts, and false `exit_client` failovers.
+  Verify with: `ps -eo pid,ni,pri,comm | grep '[n]ebula'` (expect `NI -10` and non-4 `PRI`).
+
+### CLI Control (`nebula ctl vpn-*`)
+
+All VPN actions work over `/var/run/nebula/ctl.sock` (with `-json` / `-pretty` support). When `vpn_panel.enabled` is `false`, `nebula ctl vpn-*` falls back directly to userspace `exit_client` (without macOS PF/DNS or `desired.json`):
+
+```sh
+nebula ctl vpn-status -pretty
+nebula ctl vpn-on -exits 10.100.0.1,10.100.0.2 -exit 10.100.0.1 -killswitch -always-on -dns -dns-servers 1.1.1.1,8.8.8.8
+nebula ctl vpn-exit 10.100.0.2
+nebula ctl vpn-split-add -cidr 192.168.15.0/24 -via 10.100.0.30 -comment "Office LAN"
+nebula ctl vpn-split-del 192.168.15.0/24
+nebula ctl vpn-off -clear-split
+nebula ctl vpn-external-ip -json
+```
+
+---
+
+## 5. Phone VPN Registry (`phone_vpn:`) & Android (`dabula-android`)
+
+`phone_vpn:` enables managing and issuing isolated mobile client profiles (`dabula1:...` QR / `dabula://import?p=...` deep links) directly from an admin node or `vpn_panel`.
+
+![Phone QR Provisioning & Desktop Import](../assets/vpn-panel-phones-import.png)
+
+### Configuration Reference (`phone_vpn:`)
+
+```yaml
+phone_vpn:
+  enabled: true                          # Startup-only; default false
+  state_file: /var/lib/dabula/phones.json # Startup-only; persisted phone registry
+  pool_cidr: 10.100.200.0/24             # Reloadable; IPv4 <= /30 or IPv6 <= /126 (no /0)
+  default_ttl: 8760h                     # Reloadable; default 8760h (365d)
+  admin_groups: ["admins"]               # Reloadable; peers allowed to query/sync registry
+  exits: ["10.100.0.1", "10.100.0.2"]    # Reloadable; advertised exit VPN IPs in QR bundles
+  issuer_cert: /etc/nebula/phone-subca.crt # Optional Sub-CA issuer cert for phone leaf certs
+  issuer_key: /etc/nebula/phone-subca.key  # Optional Sub-CA issuer key
+  root_ca_cert: /etc/nebula/ca.crt         # Root CA embedded in generated mobile bundles
+  peer_ca_cert: /etc/nebula/ca.crt         # Optional peer CA trust anchor
+```
+
+All phone management operations (list, issue with optional custom TTL, reissue, rename, revoke, and peer sync) are exposed in `vpn_panel` under `/api/phones*`.
+
+### Companion Android Client (`dabula-android`)
+
+- **Repository:** [nikgrebnev/dabula-android](https://github.com/nikgrebnev/dabula-android)
+- **Core library (`mobile/` -> `dabula.aar`):** Built with `mobile/build-aar.sh` (`-trimpath -ldflags="-s -w"`, defaults `--target android/arm64 --api 26 --javapkg org.dabula.vpn.core`).
+- **Multi-Network Multiplexing (`MultiNode`):** Manages up to **8 concurrent Nebula networks** (`maxMuxNetworks = 8`) over a single Android `VpnService` TUN descriptor (`defaultMuxTunIP = 100.64.250.2`) with gVisor userspace NAT, socket protection (`PlatformCallback`), and live `ControlPlaneSync` integration (`ConfigureControlPlaneSync`, `TriggerSyncNow`, `SetSyncAutoApply`, `ApprovePendingSync`, `GetSyncStatusJSON`).
+- **Per-App UID Routing:** `SetAppRoutes` / `SetDefaultNetwork` / `SelectExit` / `SetExitPool` pin individual Android apps (by UID) to a specific Nebula network and exit pool.
+- **Embedded Mobile MeshDNS (`100.64.250.53:53`):** Intercepts DNS traffic addressed to `100.64.250.53:53` inside the mobile TUN, serves `*.mesh` records locally (`UpdateMeshHosts`, `SetDomainRoutes`, `UpdateExitGroups`), and injects TTL-bounded split routes into the active `exit_client`.
+
+
+=== FILE: docs/en/egress-proxy.md ===
+
+# Embedded Egress Proxy (`egress_proxy`) & Proxy Router (`proxy_router`)
+
+Dabula provides two complementary L4/L7 proxy components inside the `nebula` binary:
+- **`egress_proxy` (server-side):** An overlay-only SOCKS5 TCP CONNECT + HTTP CONNECT egress proxy running on exit nodes.
+- **`proxy_router` (client-side):** A local multi-pool and domain-suffix router that distributes host/container traffic across `egress_proxy` pools with zero external proxy daemons (`3proxy`, `gost`, `xray`, etc.).
+
+---
+
+## 1. Embedded Egress Proxy (`egress_proxy:`)
+
+`egress_proxy` speaks both **SOCKS5 TCP CONNECT** (RFC 1928, no-auth) and **HTTP CONNECT** (RFC 9110) on the **same TCP port**, auto-detecting the protocol from the first byte (`0x05` for SOCKS5, otherwise HTTP).
+
+Unlike L3 `exit_nat`, `egress_proxy` requires **no** certificate `unsafe_networks`, **no** `tun.unsafe_routes`, and **no** host kernel forwarding/NAT. Authorized peers connect directly to the exit node's overlay IP and port over Nebula's encrypted tunnel.
+
+### Security Guarantees
+
+1. **Overlay-only listener binding:** `egress_proxy.listen` is validated at startup and **must** match one of this node's own overlay VPN IPs from its Nebula certificate. Wildcards (`0.0.0.0`, `::`, `:port`), hostnames, and non-overlay WAN/LAN IPs are rejected.
+2. **Nebula firewall enforcement:** Standard `firewall.inbound` rules on the exit node control which peers or groups can reach the proxy TCP port.
+3. **SSRF & DNS-rebinding double-check:**
+   - Domain names are resolved on the exit node (`LookupNetIP`, bounded by `dial_timeout`) and every candidate IP is checked against `allow_cidrs`, `deny_cidrs`, and unconditional safety denials.
+   - If all resolved IPs are denied, the connection is rejected (`0x02 Connection not allowed by ruleset` for SOCKS5, `403 Forbidden` for HTTP CONNECT) and `egress_proxy.denied` increments.
+   - The exact same IP policy check runs a second time inside `net.Dialer.Control` immediately before `connect(2)` (alongside Linux `SO_MARK`), preventing DNS-rebinding TOCTOU bypasses.
+   - Loopback (`127.0.0.0/8`, `::1/128`), unspecified (`0.0.0.0/8`, `::/128`), multicast (`224.0.0.0/4`, `ff00::/8`), IPv4 limited broadcast (`255.255.255.255/32`), and this node's own overlay networks are **always unconditionally denied**, even when `deny_cidrs: []`.
+4. **TCP CONNECT only:** SOCKS5 `BIND` and `UDP ASSOCIATE` are rejected with `0x07 Command not supported`; non-`CONNECT` HTTP methods are rejected with `405 Method Not Allowed`.
+
+### Configuration Reference (`egress_proxy:`)
+
+```yaml
+egress_proxy:
+  # Startup-only (requires restart when changed). Default: false.
+  enabled: true
+
+  # Startup-only. Required when enabled. Must bind strictly to one of this
+  # node's own overlay VPN IPs from its Nebula certificate (not 0.0.0.0 or ::).
+  listen: "10.100.0.1:4289"
+
+  # Protocol toggles (reloadable). At least one must be true.
+  allow_socks5: true
+  allow_http_connect: true
+
+  # Optional destination allowlist (reloadable). Empty means all non-denied
+  # destinations are permitted.
+  allow_cidrs: []
+
+  # Destination denylist (reloadable). When omitted, defaults to RFC1918,
+  # CGNAT, link-local, and ULA ranges (10.0.0.0/8, 172.16.0.0/12,
+  # 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, fc00::/7, fe80::/10).
+  # Set explicitly to [] to allow RFC1918 LAN targets behind the exit node
+  # (loopback, unspecified, multicast, and own overlay networks remain denied).
+  #deny_cidrs: []
+
+  # Linux SO_MARK applied to outbound TCP sockets (decimal or 0x hex).
+  # Reloadable. Warning + no-op on non-Linux.
+  mark: 0
+
+  # Concurrency cap and timeouts (all reloadable).
+  max_conns: 4096
+  dial_timeout: 10s
+  idle_timeout: 5m
+```
+
+Pair with an explicit `firewall.inbound` rule on the exit node:
+
+```yaml
+firewall:
+  inbound:
+    - port: 4289
+      proto: tcp
+      group: proxy-clients
+```
+
+### Observability (`egress_proxy`)
+
+- **`/status.json`:** Exposes `egressProxy` with `enabled`, `listen`, `allowSocks5`, `allowHttpConnect`, `activeConns`, `totalConns`, `socks5Conns`, `httpConnectConns`, `denied`, `rejected`, `dialErrors`, and `protocolErrors`.
+- **Metrics (`go-metrics` / Prometheus):**
+  - `egress_proxy.conns.active` (gauge)
+  - `egress_proxy.conns.total` (counter)
+  - `egress_proxy.conns.socks5` (counter)
+  - `egress_proxy.conns.http_connect` (counter)
+  - `egress_proxy.denied` (counter)
+  - `egress_proxy.rejected` (counter)
+  - `egress_proxy.dial_errors` (counter)
+  - `egress_proxy.protocol_errors` (counter)
+
+---
+
+## 2. Embedded Client-Side Proxy Router (`proxy_router:`)
+
+`proxy_router` embeds a local SOCKS5 TCP CONNECT + HTTP CONNECT router inside Nebula so host processes and Docker containers can route outbound TCP connections through remote `egress_proxy` exit pools—either via dedicated per-pool local ports or by domain suffix rules—with zero external proxy processes.
+
+Every listener auto-detects both **SOCKS5 TCP CONNECT** (`0x05`) and **HTTP CONNECT** on the same port and forwards domain requests to remote `egress_proxy` upstreams using SOCKS5 `ATYP 0x03` so DNS always resolves on the exit node.
+
+### Routing, Self-Pool Short-Circuit & Failover
+
+1. **Private/local listener binding:** Each `listeners[].listen` address is validated at startup and **must** bind to loopback (`127.0.0.0/8`, `::1`), RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), ULA (`fc00::/7`), or one of this node's own overlay VPN IPs. Wildcards (`0.0.0.0`, `::`), public IPs, port `0`, and duplicate listen addresses are rejected.
+2. **Domain suffix rules:** Rules on a listener are evaluated in order for domain targets (case-insensitive, trailing dot stripped, strict DNS label boundary: `"example.org"` matches `"example.org"` and `"api.example.org"`, never `"badexample.org"`). Unmatched domains and literal IP targets fall through to `default_pool` or `default_action` (`"direct"` or `"deny"`, defaulting to `"deny"` when neither is set; setting both is rejected).
+3. **Automatic self-pool short-circuit:** If a request resolves to a pool containing any of this node's own overlay VPN IPs (for example, a container on `ru-msk-1` targeting pool `ru`), `proxy_router` immediately short-circuits to **`direct`** local egress without hairpinning over Nebula, enforcing `allow_cidrs`, `deny_cidrs`, unconditional SSRF denials, `net.Dialer.Control`, and `mark`.
+4. **Live peer health selection & failover:** Remote pool upstreams are ranked using Nebula's live peer health (`HostMap`, `path_probe` RTT/loss, `bulk_probe` state): healthy upstreams not in `failure_cooldown` are tried first, ordered by `RTTMs` (`strategy: lowest_rtt`, default) or config order (`strategy: ordered`), with unhealthy/cooled-down upstreams as last-resort fallback. On upstream TCP dial failure, SOCKS5 handshake/protocol failure, timeout, or upstream network/overload failure (never on explicit `0x02` policy denial), the failed upstream enters `failure_cooldown` and `proxy_router` immediately fails over to the next candidate (up to 3 attempts within `dial_timeout`).
+5. **Warm standby tunnels:** When `warm_standby: true` (default) is set on any remote pool, a background goroutine periodically warms up to 2 standby peer tunnels per pool so failover requires zero handshake RTT.
+6. **Live SIGHUP reload:** `pools`, listener `rules`/`default_pool`/`default_action`, `allow_cidrs`, `deny_cidrs`, `mark`, `max_conns`, `dial_timeout`, `idle_timeout`, and `failure_cooldown` reload atomically without dropping active tunnels. Changing `proxy_router.enabled` or adding/removing/changing listener `listen` addresses requires a restart.
+
+### Multi-Region Fleet Configuration Example
+
+```yaml
+proxy_router:
+  # Startup-only. Default: false.
+  enabled: true
+
+  # Direct-path policy & concurrency limits (all reloadable).
+  # Same SSRF defaults as egress_proxy when deny_cidrs is omitted.
+  #deny_cidrs: []
+  mark: 0
+  max_conns: 4096
+  dial_timeout: 10s
+  idle_timeout: 5m
+  failure_cooldown: 15s
+
+  # Reloadable upstream egress_proxy pools.
+  pools:
+    fi:
+      strategy: lowest_rtt
+      warm_standby: true
+      upstreams:
+        - "10.100.0.1:4289" # eu-fi-1
+        - "10.100.0.2:4289" # eu-fi-2
+    de:
+      strategy: lowest_rtt
+      warm_standby: true
+      upstreams:
+        - "10.100.0.3:4289" # de-fra-1
+        - "10.100.0.4:4289" # de-fra-2
+    ru:
+      strategy: ordered
+      warm_standby: true
+      upstreams:
+        - "10.100.0.5:4289" # ru-msk-1
+        - "10.100.0.6:4289" # ru-msk-2
+
+  # Listener bind addresses are startup-only; rules and defaults are reloadable.
+  listeners:
+    # Smart domain-routing listener for apps/containers on a local Docker bridge:
+    - listen: "172.18.0.1:4290"
+      default_action: direct
+      rules:
+        - pool: ru
+          domains: ["local-service.example.ru", "portal.example.ru"]
+        - pool: de
+          domains: ["eu-api.example.de"]
+        - pool: fi
+          domains: ["global.example.com"]
+
+    # Dedicated per-pool local ports:
+    - listen: "172.18.0.1:4291"
+      default_pool: fi
+    - listen: "172.18.0.1:4292"
+      default_pool: de
+    - listen: "172.18.0.1:4293"
+      default_pool: ru
+```
+
+### Control Plane Integration (`proxy_routers` in `topology.yaml`)
+
+When managing the fleet declaratively via `control_plane`, define reusable templates under `proxy_routers:` in `topology.yaml` and attach them to profiles or nodes via `proxy_router: <name>` (with optional `proxy_router_override:`):
+- Pools can list explicit `upstreams` (`["10.100.0.1:4289"]`) or resolve dynamically from topology nodes matching `dc`, `node_groups`, and `port` (defaulting to each matching node's active `egress_proxy` port).
+- Recompiling `topology.yaml` automatically updates pool membership across all nodes and pushes hot-reloadable changes via `sync_agent` without restarting tunnels.
+
+### Observability (`proxy_router`)
+
+- **`/status.json`:** Exposes `proxyRouter` with `enabled`, `listeners`, `pools` (including per-pool `selfLocal` and per-upstream `healthy`, `hasTunnel`, `inCooldown`, `rttMs`, `lossPct`, `bulkState`), `activeConns`, `totalConns`, `socks5Conns`, `httpConnectConns`, `directConns`, `poolConns`, `selfShortCircuits`, `failovers`, `denied`, `rejected`, `dialErrors`, and `protocolErrors`.
+- **Metrics (`go-metrics` / Prometheus):**
+  - `proxy_router.conns.active` (gauge)
+  - `proxy_router.conns.total` (counter)
+  - `proxy_router.conns.socks5` (counter)
+  - `proxy_router.conns.http_connect` (counter)
+  - `proxy_router.conns.direct` (counter)
+  - `proxy_router.conns.pool` (counter)
+  - `proxy_router.conns.self_short_circuit` (counter)
+  - `proxy_router.failovers` (counter)
+  - `proxy_router.denied` (counter)
+  - `proxy_router.rejected` (counter)
+  - `proxy_router.dial_errors` (counter)
+  - `proxy_router.protocol_errors` (counter)
+
+
+=== FILE: docs/en/transport-and-tuning.md ===
+
+# Transport, Multi-WAN, Relay Chains, Post-Quantum Handshakes & Linux Tuning
+
+Dabula extends Nebula's transport layer with multi-uplink failover, active path & 32 KB DPI/PMTUD bulk probing, lighthouse-coordinated 2-hop relay chains, Reed-Solomon GF(2^8) fragmented post-quantum handshakes, and Linux high-throughput offload/CPU-pinning tuning.
+
+![Mesh Map Graph](../assets/mesh-map-graph.png)
+
+---
+
+## 1. Multi-Port & Multi-WAN (`listen.uplinks`)
+
+Configure `listen.uplinks` (maximum **4** uplinks, `maxUplinks = 4`) to give a multi-homed host one UDP socket per ISP/provider or port:
+
+```yaml
+routines: 1                     # Hard constraint: listen.uplinks requires routines: 1
+listen:
+  batch: 64
+  read_buffer: 3412512
+  write_buffer: 3412512
+  so_mark: 0
+  uplinks:
+    - name: wan1
+      host: 0.0.0.0
+      port: 4242                # Required non-zero on lighthouses (uplinks[0].port != 0)
+      mark: 0                   # Inherits global listen.so_mark when 0
+    - name: wan2
+      host: 0.0.0.0
+      port: 0                   # Ephemeral port OK on non-primary / roaming uplinks
+      mark: "0x5b"              # Linux SO_MARK (decimal or 0x hex; needs CAP_NET_ADMIN)
+```
+
+### Constraints & Behavior
+
+- **Hard constraint (`routines: 1`):** `listen.uplinks` is rejected unless `routines: 1` (not reloadable).
+- **Lighthouse primary port:** On a lighthouse (`lighthouse.am_lighthouse: true`), `listen.uplinks[0].port` **must be non-zero**; secondary uplinks (`u1..u3`) may use `port: 0`. When `listen.uplinks` is set, top-level `listen.host` and `listen.port` are ignored.
+- **`SO_MARK` & policy routing:** Each uplink binds its own socket and sets its own Linux `SO_MARK` so `ip rule fwmark ... lookup <table>` routes each uplink cleanly through its ISP gateway.
+- **`HostWhoami` NAT discovery:** Secondary uplinks discover and advertise their NAT-mapped public `ip:port` via lighthouse `HostWhoami`.
+- **Early migration off `:4242` (`u0`):** On multi-uplink lighthouses, new tunnels may start on primary uplink `u0` (`:4242`), then `connection_manager` probes non-primary uplinks (`u1..u3`) and migrates data traffic onto a healthy secondary uplink so `:4242` stays uncluttered and unaffected by single-port throttling.
+- **Active-single failover vs per-packet spraying:** Nebula always pins a peer tunnel to **one active uplink** at a time (switching only on health/RTT failover), rather than spraying packets of a single TCP flow across multiple UDP ports/uplinks. Per-packet multi-port spraying causes severe out-of-order delivery across heterogeneous ISP RTTs, triggering duplicate ACKs, spurious TCP fast retransmits, cwnd collapse, and GRO/GSO coalescing breakdown.
+
+---
+
+## 2. Active Path Probing & 32 KB DPI/PMTUD Bulk Probing
+
+```yaml
+timers:
+  connection_alive_interval: 5
+  pending_deletion_interval: 10
+  path_probe_interval: 60s          # Probe direct + relay legs; pin lowest rolling median RTT
+  path_probe_margin: 10ms           # Minimum RTT advantage before switching paths
+  path_probe_spread: 0              # % behind fastest path to spread relayed pairs by hash (e.g. 15)
+  bulk_probe_interval: 5m           # Defaults to 5m when path_probe_interval > 0
+  bulk_probe_gate: false            # When true, excludes cut/fail legs from selection & promotion
+  relay_direct_retry_interval: 3m   # Defaults to 3m when path_probe_interval > 0 (0s disables)
+  rehandshake_interval: 0s          # Optional periodic re-handshake (only lower VPN IP initiates)
+```
+
+![Mesh Map Matrix & Bulk Probe Telemetry](../assets/mesh-map-matrix-bulk.png)
+
+### How 32 KB Bulk Probing Works
+
+Tiny 16-byte keepalive/path probes pass through DPI shapers that drop connections after ~16–24 KB, and pass through low-MTU links where larger packets blackhole. Dabula runs staggered background bulk probes (at most one peer every `15s`, ~2.3 KB/s average across the node):
+
+- **Wire burst:** Sends **30 × 1152-byte** `TestRequest` packets (`34,560 bytes`, ~33.75 KB) carrying `[4B magic "BPRB"][8B round][2B seq][2B total][4B reserved]` (`1152B` payload + up to `64B` AEAD/relay overhead = `1216B`, safely inside `1300B` and IPv6/PPPoE `1280B` while catching lower MTU blackholes).
+- **Pacing & timeout:** Packets are paced at `1500µs` (~45 ms burst) with `1200ms` wait for echoed replies.
+- **State classification:**
+  - **`"ok"`:** `>= 26` echoed packets (~30 KB, `86.7%`).
+  - **`"cut"`:** `3..25` echoed packets (head packets pass, tail drops — classic stateful DPI cutoff).
+  - **`"fail"`:** `< 3` echoed packets (MTU blackhole or dead leg).
+- **Gating (`timers.bulk_probe_gate: true`):** Excludes `"cut"` / `"fail"` legs from `path_probe` selection for `15m` (`bulkProbeBlockTTL`) and holds direct-path promotion over a working relay until the direct path passes a 32 KB check. On `exit_client`, a `"cut"`/`"fail"` result on the active exit immediately calls `NotifyPeerDegraded` to trigger fast failover.
+- **On-demand probe:** Trigger an immediate sweep via `POST /bulk-test` (or read cached results via `GET /bulk-test`) on `status.listen`.
+
+---
+
+## 3. Relay Networks & 2-Hop Chains
+
+```yaml
+lighthouse:
+  link_report_interval: 30s         # Report measured path-probe RTT/loss to lighthouses
+  sync_with:                        # Lighthouses only: exchange LinkReport rows across lighthouses
+    - "10.100.0.2"
+  map_push_interval: 5m             # Lighthouses only: re-push unchanged link-map rows (changes push within 1s)
+
+relay:
+  am_relay: true                    # Permit peers to relay through this node
+  low_mtu: false                    # Mark relay as narrow-MTU so automatic map detours skip it
+  use_relays: true                  # Allow relaying through configured/discovered relays
+  use_map: true                     # Try single-relay detours from lighthouse-pushed link map
+  chain_peers:                      # Peer relays permitted for 2-hop chains (both must list each other & am_relay: true)
+    - "10.100.0.2"
+  use_chains: true                  # Allow 2-hop relay chains as last resort when direct & 1-hop fail
+```
+
+- **Coordinated hole punching (`"PNCH"`) & direct recovery:** When `timers.relay_direct_retry_interval` is active (default `3m` when `path_probe_interval > 0`, ignored if `rehandshake_interval > 0`), relay-only tunnels use exponential backoff (`1x, 2x, 5x, 10x`, capped at `30m`), coordinate `"PNCH"` UDP hole punching over the live relayed tunnel, and run a direct-only handshake so the working relayed tunnel is never disrupted if direct remains unreachable.
+- **`path_probe_spread`:** Setting e.g. `path_probe_spread: 15` distributes relayed pairs across equivalent relays within 15% of the fastest RTT using a stable per-pair hash while still preferring direct paths within the cutoff.
+
+---
+
+## 4. Linux Throughput Tuning
+
+### TCP Congestion Control: BBR + `fq` vs CUBIC Under Loss
+
+On lossy WAN/VPN links (e.g. `p ≈ 0.1% = 0.001`), loss-based **CUBIC** cuts its congestion window on every loss event, bounding throughput by the Mathis/CUBIC loss limit even when bandwidth is available:
+- At `RTT = 50 ms`, `MSS = 1360 B`, and `p = 0.001`, classic AIMD/Reno yields roughly:
+  $$\text{BW} \approx \frac{\text{MSS}}{\text{RTT}} \cdot \frac{1.22}{\sqrt{p}} \approx \frac{1360 \times 8}{0.05} \cdot \frac{1.22}{\sqrt{0.001}} \approx 8.4\text{ Mbps}$$
+  (CUBIC does better than Reno on long pipes via cubic window growth, yet still throttles sharply on random 0.1% packet loss or jitter).
+- **BBR + `fq`** models bottleneck bandwidth and minimum RTT rather than treating isolated packet drops as congestion, maintaining near-line-rate throughput under `0.1%` loss while avoiding bufferbloat:
+  ```sh
+  sysctl -w net.core.default_qdisc=fq
+  sysctl -w net.ipv4.tcp_congestion_control=bbr
+  ```
+
+### Socket Buffers, Batching, MTU & Offloads
+
+- **Socket buffers (`listen.read_buffer` / `write_buffer`):** Raising buffers (e.g. `3412512` bytes or higher; kernel doubles `SO_RCVBUF`/`SO_SNDBUF`) prevents UDP receive drops during bursts. Nebula uses `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` (requires `CAP_NET_ADMIN`) to bypass `net.core.rmem_max`/`wmem_max`, or raise sysctls directly:
+  ```sh
+  sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
+  ```
+- **Syscall batching (`listen.batch`):** Default `64` packets per `recvmmsg` / `sendmmsg` syscall (startup-only). With Linux UDP GRO (kernel 5.10+), each receive slot reserves `64 KiB` (`batch * 64 KiB ≈ 4 MiB` per listening socket at default `64`).
+- **TUN TX queue & MTU (`tun.tx_queue`, `tun.mtu`, `advmss`):** Default `tx_queue: 5000`, default `mtu: 1300` (capped at `8937`). Raise `tun.mtu` / `tun.routes[].mtu` on jumbo-capable paths, or lower on PPPoE/mobile paths; on Linux `ip route ... advmss <mtu - 40>` caps TCP MSS directly on kernel routes when not using `exit_nat`.
+- **UDP GSO/GRO (`listen.udp_offloads: true`):** Linux-only, startup-only. Enables kernel UDP segmentation offload (TX) and generic receive offload (RX) on Nebula's outer UDP sockets.
+- **TUN virtio offloads (`tun.use_offloads: true`) & `MultiCoalescer`:** Linux-only, startup-only. Enables `IFF_VNET_HDR` / virtio GSO+GRO on the TUN device and routes outbound TUN writes through `batch.MultiCoalescer` (`UDPCoalescer` + `TCPCoalescer`), which coalesces adjacent in-flow packets into up to 64-segment / 65,535-byte superpackets and repairs per-batch packet reordering before passing frames to the kernel TUN.
+- **CPU pinning (`tun.pin_threads`, `pin_threads_key`, `cpu_affinity`):** Linux-only, startup-only (requires `routines > 1`; coerced to `false` when `routines <= 1`). Pins each TUN reader/encrypt OS thread to one CPU so batched sends stay on a single XPS-selected NIC TX ring without out-of-order spraying. When `cpu_affinity` is unset, auto-placement prefers performance cores on hybrid CPUs, stays on one NUMA node and distinct physical cores (SMT siblings last), avoids CPU 0 last-resort, and rotates starting core by `pid` or bound UDP `port` (`pin_threads_key: "port"` for deterministic benchmarks).
+
+---
+
+## 5. Post-Quantum Hybrid Curves & Fragmented Handshakes
+
+### Supported Curves (`nebula-cert` & `nebula -keygen`)
+
+Classical curves: `25519` (default), `P256`.  
+Post-quantum / hybrid curves (v2 certificates only):
+- `Ed25519-MLKEM768-MLDSA65` (CA key `32 + 32` B)
+- `P384-MLKEM1024-MLDSA87` (CA key `32 + 48` B)
+- `MLKEM1024-MLDSA87` (pure PQ, CA key `32` B)
+
+### Why Handshakes Are Fragmented
+
+A handshake message carries the sender's certificate; certificates with many groups/names/subnets—and all post-quantum hybrid KEM handshakes—exceed one UDP datagram. Relying on IP fragmentation causes silent handshake timeouts because firewalls drop IP fragments, NATs fail to map them, and IPv6 forbids mid-path fragmentation.
+
+Nebula encodes oversized or hybrid KEM handshake messages into **Reed-Solomon coded symbols**, each fitting safely inside the IPv6 minimum MTU even when relayed (`<= 1200 B` direct, `<= 1232 B` relayed). The receiver reassembles any `K` distinct symbols and hands `[header | message]` to the handshake `Machine`.
+
+### When Messages Fragment & `handshakes:` Tuning
+
+- Hybrid KEM handshakes (`header.HandshakeIX1MLKEM` = `3`, `ix1_mlkem`) **always** send `msg1`, `msg2`, and `msg3` as fragments regardless of size, and send the fixed `32 B` `msg4` confirmation as a single unframed packet. Classical `HandshakeIXPSK0` remains single-packet.
+- `handshakes.repair_delay` (reloadable; defaults to `try_interval / 10` = `10ms` when unset): delay before sending trailing repair symbols after data symbols so a tail drop on the data burst does not also drop the repairs.
+- `handshakes.max_pending_responders` (default `1024`, startup-only): bounds total concurrent inbound KEM handshakes awaiting `msg3`.
+- `handshakes.max_responders_per_peer` (default `8`, startup-only): bounds concurrent inbound KEM handshakes awaiting `msg3` per CA-verified peer.
+- With `stats.message_metrics: true`, packets count under `messages.{tx,rx}.handshake_ix1mlkem` and `messages.{tx,rx}.handshake_ixpsk0`.
+
+### Wire Format (`HandshakeIX1MLKEM`)
+
+- `Counter = 0`: bare `32 B` cookie reply (`Nebula header (16 B, RemoteIndex=FragID, Counter=0)` + `Cookie (16 B)`).
+- `Counter = 1..3`: fragment packet (`Counter` = handshake message number; `RemoteIndex = 0` for `msg1`):
+  ```text
+  Nebula header (16)   Version | Type=Handshake | Subtype=HandshakeIX1MLKEM | Reserved=0 | RemoteIndex | Counter
+  Fragment header (8)  FragID u32 | MsgLen u16 | Index u8 | Flags u8
+  Cookie (16)          only when Flags & 0x01 != 0
+  Symbol               SymbolSize bytes
+  ```
+- **Deterministic layout:** `FragID` is the sender's non-zero local index. `MsgLen` (`u16`, max `65535 B`) fixes `K = ceil(MsgLen / 1160)` and `SymbolSize = ceil(MsgLen / K)`. Room for a 16 B cookie is always reserved (`16 + 8 + 16 + 1160 = 1200 B`, `1232 B` relayed with `16 B` header + `16 B` AEAD tag). `Index < K` is a data symbol (last padded with zeros); `Index >= K` is a repair symbol.
+
+### Reed-Solomon GF(2^8) Cauchy FEC
+
+Implemented in `handshake/fec`:
+- Repair rows use a **Cauchy matrix** `coefficient(row, col) = 1 / (row XOR col)` (`row >= K > col`), guaranteeing MDS reconstruction from **any `K` distinct symbols** (avoiding the non-MDS Vandermonde flaw) with up to 256 symbols per message.
+- Repair count per attempt: `m = max(2, ceil(K / 3))`. Attempt `0` sends indexes `0 .. K+m-1`; each retry sends the next `K+m` unused indexes. The receiver merges distinct symbols across attempts so no received fragment is wasted, and the responder caches `msg2` to regenerate fresh symbols idempotently.
+
+### Receiver Caps, Amplification Budget & Cookie-Under-Load DoS Defense
+
+- **Zero pre-allocation & strict limits (`handshake/fragment`):** Nothing is allocated from claimed `MsgLen`; a `MsgLen` mismatch drops the entry; at most `K` symbols are stored per entry.
+- **`msg1` table bounds:** Keyed by `(source addr or relay index, FragID)`, capped at **4 MiB** and **1024 entries**, per-source quota **32** (`/32` IPv4, `/64` IPv6, or 1 relay channel; cookie-validated senders move to their own `(ip, port)` quota), sliding **3s TTL**, random eviction under pressure. `msg2` attaches to the pending handshake via two slots keyed by responder `FragID` so stale-address races do not wipe each other out.
+- **Per-path copy retransmission & 3x amplification guard:** Once `msg1` completes, its tunnel keeps `msg1` by `FragID`; every `K` duplicate fragments arriving on a path trigger a fresh `msg2` symbol batch on that path. Before an address is validated, a responder never sends more than **3x** the bytes received from it as fragments—holding oversized `msg2` behind a 32 B cookie reply (`HMAC-SHA-512(secret, srcAddrPort, relayChannel, FragID)` truncated to 16 B; secret rotates every `2m`, previous accepted for `2..4m`).
+- **Cookie-under-load triggers:** Enforced when the `msg1` table reaches half capacity (by bytes or entries) or when a source prefix's quota is full. Cookie replies are <= 32 B (anti-amplification against 1200 B fragments) and are never rate-limited. Note: an on-path attacker who can race a forged symbol into every attempt's first `K` symbols can spoil decode; setting `send_recv_error` or avoiding fragmentation (`25519` classical handshakes) applies where active on-path injection is the threat model.
+
+
+=== FILE: docs/en/config-reference.md ===
+
+# Exhaustive Configuration Reference
+
+This reference covers every top-level YAML stanza and key supported by Dabula (`nebula`), including reloadability on `SIGHUP` / `nebula ctl reload` and hard validation constraints.
+
+> **Legend:** **Reloadable = Yes** applies live via `SIGHUP` / `nebula ctl reload` / `sync_agent` hot-apply without dropping tunnels. **Reloadable = Restart** flags `RestartRequired` and requires restarting the `nebula` process.
+
+---
+
+## 1. `pki:`
+
+```yaml
+pki:
+  ca: /etc/nebula/ca.crt
+  cert: /etc/nebula/host.crt
+  key: /etc/nebula/host.key
+  issuer_cert: /etc/nebula/subca.crt
+  disconnect_invalid: true
+  initiating_version: 2
+  blocklist:
+    - c99d4e650533b92061b09918e838a5a0a6aaee21eed1d12fd937682865936c72
+```
+
+| Key | Default | Reloadable | Notes / Constraints |
+| --- | --- | --- | --- |
+| `ca` | — | Yes | File path or inline PEM of trusted root CA(s). |
+| `cert` | — | Yes | File path or inline PEM of this node's certificate. |
+| `key` | — | Yes | File path or inline PEM of this node's private key. |
+| `issuer_cert` | `""` | Yes | Optional Sub-CA certificate (path or inline PEM) sent alongside `cert` to validate 2-level chains against `ca`. |
+| `blocklist` | `[]` | Yes | Hex certificate fingerprints (from `nebula-cert print`) rejected on handshake; invalid hex fails startup/reload. |
+| `disconnect_invalid` | `false` | Yes | Disconnects active tunnels if peer cert expires or becomes blocklisted. |
+| `initiating_version` | `1` | Yes | Cert version (`1` or `2`) used when both v1 and v2 certs are configured. |
+
+---
+
+## 2. `static_host_map:` & `static_map:`
+
+```yaml
+static_host_map:
+  "10.100.0.1": ["198.51.100.10:4242"]
+static_map:
+  cadence: 30s
+  network: ip4
+  lookup_timeout: 5s
+```
+
+| Key | Default | Reloadable | Notes / Constraints |
+| --- | --- | --- | --- |
+| `static_host_map` | `{}` | Yes | Map of `<nebula_ip>: ["<host_or_ip>:<port>", ...]`. |
+| `static_map.cadence` | `30s` | Restart | DNS re-query interval for DNS hostnames in `static_host_map`. |
+| `static_map.network` | `ip4` | Restart | Address family (`ip4`, `ip6`, `ip`). |
+| `static_map.lookup_timeout` | `5s` | Restart | DNS query timeout; failed lookups preserve last known good IPs. |
+
+---
+
+## 3. `lighthouse:`
+
+```yaml
+lighthouse:
+  am_lighthouse: false
+  interval: 60
+  hosts:
+    - "10.100.0.1"
+  serve_dns: false
+  dns:
+    host: 0.0.0.0
+    port: 53
+  roster:
+    - vpn: "10.100.0.1"
+      addrs: ["198.51.100.10:4242"]
+  roster_group: lh
+  roster_cache: /etc/nebula/lighthouses.json
+  link_report_interval: 30s
+  sync_with: ["10.100.0.2"]
+  map_push_interval: 5m
+  serve_allow_list:
+    "0.0.0.0/0": true
+```
+
+| Key | Default | Reloadable | Notes / Constraints |
+| --- | --- | --- | --- |
+| `am_lighthouse` | `false` | Restart | Enables lighthouse server mode; `hosts` must be empty when `true`. |
+| `interval` | `10` (example `60`) | Restart | Seconds between node updates to lighthouses. |
+| `hosts` | `[]` | Yes | Overlay VPN IPs of lighthouses (must be empty on lighthouses). |
+| `serve_dns` | `false` | Restart | Optional lighthouse DNS responder. |
+| `dns.host` / `dns.port` | `0.0.0.0` / `53` | Restart | Listener for `serve_dns`. |
+| `roster` | `[]` | Yes | Lighthouses only: list of `{vpn, addrs}` advertised in `HostUpdateNotificationAck`. |
+| `roster_group` | `""` | Yes | Required cert group to promote learned roster lighthouses; clearing forgets learned lighthouses. |
+| `roster_cache` | `""` | Restart | Atomic JSON cache path for learned lighthouses (requires `roster_group`). |
+| `link_report_interval` | `0s` | Yes | How often nodes report path-probe RTT/loss to lighthouses (`0` disables). |
+| `sync_with` | `[]` | Yes | Lighthouses only: peer lighthouse VPN IPs to exchange `LinkReport` rows with. |
+| `map_push_interval` | `0s` | Yes | Lighthouses only: cadence to re-push unchanged link-map rows (`0` disables; changes push within 1s). |
+| `remote_allow_list` | `{}` | Yes | CIDR allow/deny map for direct peer handshakes. |
+| `remote_allow_ranges` | `{}` | Yes | Per-overlay-CIDR `remote_allow_list` overrides. |
+| `serve_allow_list` | `""` | Yes | Lighthouses only: separate CIDR allow/deny map for storing/serving peer addresses (falls back to `remote_allow_list` when unset). |
+| `local_allow_list` | `{}` | Yes | Filters local interfaces (`interfaces` regexes) and CIDRs advertised to lighthouses. |
+| `advertise_addrs` | `[]` | Yes | Explicit `"ip:port"` entries (`port: 0` substitutes bound port). |
+| `calculated_remotes` | `{}` | Yes | Deterministic underlay IP mapping hints by overlay CIDR. |
+
+---
+
+## 4. `listen:`, `routines:`, `punchy:`, `cipher:`, `preferred_ranges:`
+
+| Key | Default | Reloadable | Notes / Constraints |
+| --- | --- | --- | --- |
+| `listen.host` | `0.0.0.0` | Restart | Bind address (`"::"` for dual-stack); ignored when `listen.uplinks` is set. |
+| `listen.port` | `4242` | Restart | UDP port (`0` for ephemeral on roaming clients); ignored when `listen.uplinks` is set. |
+| `listen.uplinks` | `[]` | Restart | List of `{name, host, port, mark}` (max **4**). **Requires `routines: 1`**; disallowed or requires fixed `uplinks[0].port != 0` on lighthouses (`uplinks[0].port` non-zero on lighthouses). |
+| `listen.batch` | `64` | Restart | Max packets per `recvmmsg`/`sendmmsg` syscall (each GRO slot is `64 KiB`). |
+| `listen.read_buffer` / `write_buffer` | OS default | Yes | Socket buffers (`SO_RCVBUFFORCE` / `SO_SNDBUFFORCE` on Linux; removing leaves old size until restart). |
+| `listen.so_mark` | `0` | Yes | Linux `SO_MARK` for outer Nebula UDP packets. |
+| `listen.udp_offloads` | `false` | Restart | Linux-only UDP GSO/GRO on outside UDP sockets. |
+| `listen.send_recv_error` / `accept_recv_error` | `always` | Yes | `always`, `never`, or `private`. |
+| `listen.windows_bypass_wdf` | `true` | Restart | Windows WFP permit filter on outside UDP port. |
+| `listen.rebind_on_network_change` | `true` | Restart | macOS routing-socket auto-rebind. |
+| `routines` | `1` | Restart | Linux TUN/UDP multi-queue pairs (`IFF_MULTI_QUEUE` + `SO_REUSEPORT`). **Must be `1`** if `listen.uplinks` is set. |
+| `punchy.punch` / `respond` | `true` / `false` | Yes | Periodic NAT keepalive punching and symmetric-NAT reverse punching. |
+| `punchy.delay` / `respond_delay` | `1s` / `5s` | Yes | Delays before outbound punch / reverse punch. |
+| `cipher` | `aes` | Restart | `aes` or `chachapoly`. Must match on **all** nodes/lighthouses in the mesh. |
+| `preferred_ranges` | `[]` | Yes | Underlay CIDR hints prioritized during path selection. |
+
+---
+
+## 5. `relay:`
+
+| Key | Default | Reloadable | Notes / Constraints |
+| --- | --- | --- | --- |
+| `relay.relays` | `[]` | Yes | Overlay VPN IPs of relays peers may use to reach this node. |
+| `relay.am_relay` | `false` | Restart | Permits this node to forward relay traffic for peers. |
+| `relay.low_mtu` | `false` | Yes | Marks this relay as narrow-MTU so automatic `use_map` detours skip it. |
+| `relay.use_relays` | `true` | Yes | Allows initiating/accepting relayed connections. |
+| `relay.use_map` | `false` | Yes | Enables single-relay detours computed from lighthouse-pushed link maps. |
+| `relay.chain_peers` | `[]` | Yes | Peer relay VPN IPs permitted for 2-hop chains (requires mutual `am_relay: true`). |
+| `relay.use_chains` | `false` | Yes | Allows requesting 2-hop relay chains as last resort. |
+
+---
+
+## 6. `tun:`
+
+| Key | Default | Reloadable | Notes / Constraints |
+| --- | --- | --- | --- |
+| `tun.disabled` | `false` | Restart | Disables TUN creation (for unprivileged lighthouses). |
+| `tun.dev` | OS-chosen | Restart | Device name (`utun[0-9]+` on macOS, `tun[0-9]+` on OpenBSD/NetBSD). |
+| `tun.drop_local_broadcast` / `drop_multicast` | `false` | Restart | Drops broadcast / multicast overlay packets. |
+| `tun.tx_queue` | `5000` | Restart | TUN transmit queue length. |
+| `tun.mtu` | `1300` | Linux: Yes / Others: Restart | Overlay MTU (capped at `8937`). |
+| `tun.use_offloads` | `false` | Restart | Linux-only virtio GSO/GRO + `MultiCoalescer` batch repair. |
+| `tun.pin_threads` | `true` | Restart | Linux-only; pins TUN reader threads to CPUs (coerced to `false` if `routines <= 1`). |
+| `tun.pin_threads_key` | `pid` | Restart | Auto-pin shuffle seed: `pid` or `port`. |
+| `tun.cpu_affinity` | `[]` | Restart | Explicit CPU ID list per routine (must fall within allowed cpuset). |
+| `tun.routes` | `[]` | Yes | Per-CIDR overlay `mtu` overrides (`{mtu, route}`). |
+| `tun.unsafe_routes` | `[]` | Yes | `{route, via, mtu, metric, install}` (weighted ECMP supported on Linux). |
+| `tun.network_category` | `private` | Restart | Windows interface category (`private`, `public`, `domain`, `unset`). |
+| `tun.windows_bypass_wdf` | `true` | Restart | Windows WFP permit filter on TUN adapter LUID. |
+| `tun.use_system_route_table` / `_buffer_size` | `false` / `0` | Restart | Linux system routing table integration. |
+
+---
+
+## 7. `handshakes:`, `tunnels:`, `timers:`
+
+| Key | Default | Reloadable | Notes / Constraints |
+| --- | --- | --- | --- |
+| `handshakes.try_interval` | `100ms` | Restart | Base linear-backoff interval between handshake attempts. |
+| `handshakes.retries` | `10` (example `20`) | Restart | Max retry attempts. |
+| `handshakes.query_buffer` / `trigger_buffer` | `1024` / `64` | Restart | Channel sizes for lighthouse queries and handshake triggers. |
+| `handshakes.cached_packets` | `100` | Restart | Outbound packets buffered per pending tunnel (`<= 0` falls back to `100`). |
+| `handshakes.repair_delay` | `try_interval / 10` (`10ms`) | Yes | Delay before trailing Reed-Solomon repair symbols are sent. |
+| `handshakes.max_pending_responders` | `1024` | Restart | Cap on concurrent inbound KEM handshakes awaiting `msg3`. |
+| `handshakes.max_responders_per_peer` | `8` | Restart | Per-verified-peer cap on concurrent inbound KEM handshakes awaiting `msg3`. |
+| `tunnels.drop_inactive` / `inactivity_timeout` | `false` / `10m` | Yes | Drops idle tunnels after `inactivity_timeout`. |
+| `timers.connection_alive_interval` | `5` (sec) | Yes | Keepalive check cadence in seconds. |
+| `timers.pending_deletion_interval` | `10` (sec) | Yes | Wait before deleting unresponsive tunnels. |
+| `timers.rehandshake_interval` | `0s` | Yes | Go duration string; only lower VPN IP initiates periodic re-handshakes. |
+| `timers.path_probe_interval` | `0s` | Yes | Active probing cadence across direct + relay legs. |
+| `timers.path_probe_margin` | `10ms` | Yes | Minimum RTT gain before switching legs. |
+| `timers.path_probe_spread` | `0` | Yes | Percentage tolerance for hash-spreading across near-equal relays. |
+| `timers.relay_direct_retry_interval` | `3m` (if path probe on) | Yes | Base backoff for `"PNCH"` direct-path recovery (`0s` disables; ignored if `rehandshake_interval > 0`). |
+| `timers.bulk_probe_interval` | `5m` (if path probe on) | Yes | Staggered 32 KB bulk transfer check cadence (`0s` disables). |
+| `timers.bulk_probe_gate` | `false` | Yes | Excludes `cut`/`fail` legs and holds direct promotion until bulk passes. |
+
+---
+
+## 8. `local_api:`, `sshd:`, `status:`, `logging:`, `stats:`, `dns:`, `mesh_dns:`
+
+| Key | Default | Reloadable | Notes / Constraints |
+| --- | --- | --- | --- |
+| `local_api.control.{enabled,socket,group}` | `true`, `/var/run/nebula/ctl.sock` | `enabled`: Yes / socket,group: Restart (Windows group add requires restart) | Control socket for `nebula ctl`. |
+| `local_api.info.{enabled,socket,group,socket_mode}` | `false`, `/var/run/nebula/info.sock`, `"0600"` | Socket/mode: Restart | Read-only `/v1/identity` HTTP Unix socket / named pipe. |
+| `sshd.{enabled,listen,host_key,authorized_users,trusted_cas}` | `false` | Restart (`listen` cannot be port `22`) | Built-in debug SSH console. |
+| `status.listen` | `""` | Restart | HTTP diagnostics (`/status`, `/status.json`, `/map`, `/map.json`, `/bulk-test`). Bind loopback or overlay IP. |
+| `logging.{level,format,disable_timestamp}` | `info`, `text`, `false` | Yes | Levels: `trace`, `debug`, `info`, `warn`, `error`; formats: `text`, `json`. |
+| `stats.{type,listen,path,namespace,subsystem,interval,host,protocol,prefix}` | disabled | Yes (except `message_metrics` / `lighthouse_metrics`: Restart) | `type: prometheus` or `type: graphite`. |
+| `dns.{enabled,nameservers,match_domains,search_domains,identity}` | `false` | Restart | OS host resolver config (macOS/Windows elevated). |
+| `mesh_dns.{enabled,listen,domain,upstreams,hosts,exit_groups,domain_routes,min_ttl,max_ttl,host_ttl}` | `false`, `127.0.0.1:5353`, `mesh`, `["1.1.1.1:53","8.8.8.8:53"]`, `60s`, `1h`, `30s` | Yes (runtime via `ReloadConfig` / `sync_agent`; `listen`/`enabled` changes apply on restart or reload depending on runtime wiring) | Embedded `miekg/dns` split-DNS; never modifies `/etc/resolv.conf`. |
+
+---
+
+## 9. Exit, Proxy, Panel, Control Plane & Firewall Extensions
+
+| Stanza | Restart-Required Keys | Reloadable Keys | Hard Validation Constraints |
+| --- | --- | --- | --- |
+| `exit_nat` | `enabled` | `mtu`, `mark`, `allow_cidrs`, `deny_cidrs`, `max_tcp_conns`, `max_udp_sessions`, `tcp_dial_timeout`, `tcp_idle_timeout`, `udp_idle_timeout`, `icmp_enabled` | Effective MTU clamped `>= 576` (IPv4) / `>= 1280` (IPv6); loopback/unspecified/multicast/own-overlay always denied. |
+| `exit_client` | — (all reloadable) | `default_enabled`, `exits`, `pin_manual_exit`, `auto_failover`, `auto_failback`, `failover_interval`, `failover_threshold`, `standby_warmup_interval`, `standby_warmup_count`, `split_routes` | `standby_warmup_count` default `2`, max `3`; each `split_routes[]` requires `cidr` + (`direct: true` OR `via`). |
+| `isolated_exit_cidrs` / `isolated_exit_allowed_targets` | — (all reloadable) | Both slices | Valid CIDR prefixes (`isolated_exit_cidrs`) / IPs or CIDRs (`allowed_targets`); IPv4-mapped IPv6 rejected. |
+| `egress_proxy` | `enabled`, `listen` | `allow_socks5`, `allow_http_connect`, `allow_cidrs`, `deny_cidrs`, `mark`, `max_conns`, `dial_timeout`, `idle_timeout` | `listen` **must** be one of this node's own overlay cert IPs; at least one protocol toggle must be `true`. |
+| `proxy_router` | `enabled`, `listeners[].listen` | `pools`, `listeners[].{rules,default_pool,default_action}`, `allow_cidrs`, `deny_cidrs`, `mark`, `max_conns`, `dial_timeout`, `idle_timeout`, `failure_cooldown` | `listeners[].listen` must be loopback, RFC1918, ULA, or own overlay IP (no `0.0.0.0`/port `0`/duplicates); cannot set both `default_pool` and `default_action`. |
+| `vpn_panel` | `enabled`, `listen`, `state_dir` | `always_on`, `dns`, `bypass_cidrs` | `listen` **must** resolve strictly to loopback (`127.0.0.0/8`, `::1`, or loopback `localhost`). |
+| `phone_vpn` | `enabled`, `state_file` | `pool_cidr`, `default_ttl`, `admin_groups`, `exits`, `issuer_cert`, `issuer_key`, `root_ca_cert`, `peer_ca_cert` | `pool_cidr` must be `<= /30` (IPv4) or `<= /126` (IPv6), never `/0`; `default_ttl > 0`. |
+| `control_plane` | All (`enabled`, `listen`, `bootstrap_listen`, `public_base_url`, `topology_path`, `signing_key_path`, `admin_token`, `allow_non_loopback_admin`, `releases_dir`, `upstream_releases_url`, `ca_cert`, `ca_key`, `root_ca_cert`) | — | `listen` must be loopback or inside mesh CIDR unless `allow_non_loopback_admin: true`; `public_base_url` requires `bootstrap_listen`; `ca_cert` & `ca_key` must pair; `root_ca_cert` requires both. |
+| `sync_agent` | All (`enabled`, `control_plane_url`, `network_id`, `node_id`, `control_plane_public_key`, `config_path`, `state_dir`, `poll_interval`, `rollback_timeout`, `auto_apply`, `auto_renew`, `renew_before`, `renew_check_interval`) | — | `control_plane_url` must be `http`/`https`; `control_plane_public_key` valid Ed25519 key; `poll_interval > 0`; `rollback_timeout > 0`; `renew_before > 0` & `renew_check_interval > 0` when `auto_renew: true`. |
+| `firewall` | `conntrack.*` (example defaults: `12m`/`3m`/`10m`) | `outbound_action`, `inbound_action`, `default_local_cidr_any`, `inbound`, `outbound` | `inbound[].exit_nat_only` must be boolean and is **only** valid on `firewall.inbound` rules (never `outbound`). |
+
+
+=== FILE: docs/en/cli-and-api.md ===
+
+# CLI & HTTP / Metrics API Reference
+
+Complete reference for `nebula`, `nebula ctl`, `nebula-cert`, `nebula-service`, embedded HTTP endpoints, and Prometheus metrics.
+
+---
+
+## 1. `nebula` Daemon & Utility Flags
+
+```text
+nebula [flags]
+nebula ctl <subcommand> [args...]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-config <path>` | OS default | Path to a YAML config file or directory of config files. |
+| `-test` | `false` | Validate config and exit (`0` = valid, non-zero = error). |
+| `-version` | `false` | Print build version and exit. |
+| `-help` | `false` | Print CLI usage and exit. |
+| `-keygen` | `false` | Generate a Nebula keypair locally (without `nebula-cert`) and exit. |
+| `-out-key <path>` | `""` | Private key output path (required with `-keygen`). |
+| `-out-pub <path>` | `""` | Public key output path (with `-keygen`). |
+| `-curve <name>` | `25519` | Curve for `-keygen` (`25519`, `P256`, or enabled PQ/hybrid curves). |
+| `-enroll-apply <file\|->` | `""` | Atomically apply an `EnrollResponse` JSON file (or `-` for stdin) into `-config-dir`, validate config, and exit. |
+| `-config-dir <dir>` | `/etc/nebula` | Target config directory for `-enroll-apply` (alias `-out-dir`, input alias `-in` when `-enroll-apply=true`). |
+| `-vpn-restore` | `false` | Release macOS PF killswitch, revert saved routes/DNS, clear `desired.json`, and exit. |
+
+On normal startup (without `-test`), `nebula` runs `recoverPendingRollbackIfBootFails` before loading config so a crash during a `sync_agent` structural update automatically restores `last_known_good.yml`.
+
+---
+
+## 2. `nebula ctl` Subcommands
+
+Communicates with the running daemon over `local_api.control.socket` (default `/var/run/nebula/ctl.sock`, or Windows named pipe). Most commands support `-json` and `-pretty` (defined in `commands/names.go`).
+
+### Core & Diagnostics
+
+| Subcommand | Description |
+| --- | --- |
+| `help` | List registered control commands. |
+| `version` | Print running daemon version. |
+| `identity` | Print this node's identity and certificate info. |
+| `device-info` | Print TUN device and network details. |
+| `reload` | Trigger live configuration reload (equivalent to `SIGHUP`). |
+| `log-level` / `log-format` | Inspect or dynamically change logging level / format. |
+| `list-hostmap` | List active established peer tunnels in `HostMap`. |
+| `list-pending-hostmap` | List pending handshakes. |
+| `list-lighthouse-addrmap` | List lighthouse address mappings. |
+| `query-lighthouse` | Query a lighthouse for a peer VPN IP. |
+| `print-cert` | Print certificate details for a peer tunnel. |
+| `print-tunnel` | Print detailed tunnel state for a peer VPN IP. |
+| `print-relays` | Print active relay mappings and peers relayed through this node. |
+| `create-tunnel` | Proactively initiate a tunnel to a peer VPN IP. |
+| `close-tunnel` | Close an active tunnel to a peer VPN IP. |
+| `change-remote` | Override the active remote underlay address for a peer tunnel. |
+| `logout` | Close the control session. |
+
+### VPN & Exit Client (`vpn_panel_ctl.go`)
+
+Falls back directly to userspace `exit_client` when `vpn_panel.enabled: false` (macOS PF/DNS flags require `vpn_panel.enabled: true`):
+
+| Subcommand | Flags / Arguments |
+| --- | --- |
+| `vpn-status` | No args. Shows VPN state, active exit, exit queue, protection flags, DNS, physical gateway, split routes, `exit_nat`, and available exits. |
+| `vpn-on` | `-exit`, `-exits`, `-killswitch`, `-always-on`, `-ipv6-block`, `-dns`, `-dns-servers`, `-bypass`, `-auto-failover`, `-auto-failback`. Only passed flags overwrite existing settings. |
+| `vpn-off` | `[-clear-split]`. Disables default VPN, killswitch, always-on, IPv6 block, and managed DNS; keeps split routes unless `-clear-split` is passed. |
+| `vpn-exit` | `<vpn_ip>`. Switches active exit in userspace without disturbing OS routes/PF/DNS. |
+| `vpn-split-add` | `-cidr <cidr> [-via <vpn_ip> \| -direct] [-comment <text>]`. Upserts a split-route rule. |
+| `vpn-split-del` | `<cidr>`. Removes a split-route rule. |
+| `vpn-external-ip` | Probes external egress IP and latency (4s timeout). |
+
+---
+
+## 3. `nebula-cert` & `nebula-service`
+
+### `nebula-cert`
+
+```text
+nebula-cert [-version] [-h|-help] <mode> [flags]
+```
+
+| Mode | Purpose |
+| --- | --- |
+| `ca` | Create a root CA certificate and key (`-name`, `-curve`, `-duration`, `-groups`, `-ips`, `-subnets`, `-out-crt`, `-out-key`, `-encrypt`). |
+| `keygen` | Generate a host public/private keypair (`-curve`, `-out-key`, `-out-pub`). |
+| `sign` | Sign a host certificate (`-ca-crt`, `-ca-key`, `-name`, `-ip`, `-networks`, `-groups`, `-subnets`, `-duration`, `-in-pub`, `-out-crt`, `-out-key`, `-out-qr`, `-version`). |
+| `sign-subca` | Sign a subordinate CA (`-ca-crt`, `-ca-key`, `-name`, `-networks`, `-unsafe-networks`, `-groups`, `-duration`, `-out-crt`, `-out-key`, `-out-qr`, `-version`). Cannot sign a Sub-CA with another Sub-CA. |
+| `print` | Print certificate fields and SHA-256 fingerprint (`-path`, `-json`, `-out-qr`). |
+| `verify` | Verify a certificate chain against a CA (`-ca`, `-crt`). |
+
+**Supported `-curve` values:** `25519` (default), `P256`, and v2-only PQ/hybrid curves `Ed25519-MLKEM768-MLDSA65`, `P384-MLKEM1024-MLDSA87`, `MLKEM1024-MLDSA87`.
+
+### `nebula-service`
+
+Runs Nebula as a native OS system service (`kardianos/service`):
+```sh
+nebula-service -config /etc/nebula/config.yml -service <install|uninstall|start|stop|restart>
+```
+(`-test` cannot be combined with `-service`.)
+
+---
+
+## 4. Diagnostic Status & Map HTTP API (`status.listen`)
+
+| Endpoint | Method | Response |
+| --- | --- | --- |
+| `/` | `GET` | Redirects `302` to `/status`. |
+| `/status` | `GET` | HTML peer table, path (`direct` vs `relayed`, active uplink), RTT, loss, and relay counts. |
+| `/status.json` | `GET` | JSON `statusReport` including `peers`, `counts`, `uplinks`, `exitNat` (when enabled), `egressProxy` (when enabled), and `proxyRouter` (when enabled). |
+| `/map` | `GET` | Interactive mesh topology & link-matrix HTML UI. |
+| `/map.json` | `GET` | JSON link-map graph and per-pair RTT/loss/bulk-probe matrix. |
+| `/bulk-test` | `GET`, `HEAD`, `POST` | `GET` returns last 32 KB bulk test report; `POST` triggers an immediate bulk-probe sweep (`409` if already running, `429` with `Retry-After` during cooldown). |
+
+---
+
+## 5. Control Plane & Bootstrap HTTP API
+
+### Admin & Mesh Sync Contour (`control_plane.listen`, default `127.0.0.1:4299`)
+
+Admin endpoints require `X-Dabula-Admin-Token` (and matching `Origin`/`Host` when `Origin` is sent):
+
+| Endpoint | Method | Auth / Scope | Purpose |
+| --- | --- | --- | --- |
+| `/` | `GET` | Admin UI | 4-tab Constructor Web UI. |
+| `/api/cp/topology` | `GET` | Admin token | Returns `rev`, `topology`, `raw_yaml`, and `public_key`. |
+| `/api/cp/topology/validate` | `POST` | Admin token | Validates candidate YAML/JSON and returns structural diff + `affected_nodes`. |
+| `/api/cp/topology` | `PUT` | Admin token | Optimistically saves (`expected_rev`), compiles all nodes, and archives `history/rev-NNNN.yaml`. |
+| `/api/cp/history` | `GET` | Admin token | Lists saved revision history entries. |
+| `/api/cp/history/{rev}` | `GET` | Admin token | Fetches a historical revision YAML. |
+| `/api/cp/rollback/{rev}` | `POST` | Admin token | Re-validates and commits a historical revision as the new head. |
+| `/api/cp/nodes/{id}/compile` | `GET` | Admin token | Compiles and returns a node's YAML, signed bundle, and metadata. |
+| `/api/cp/fleet` | `GET` | Admin token | Merges `topology.yaml` nodes with live `last_seen`, `rev`, `cert_not_after`, `rollback_reason`, and `force_rotate`. |
+| `/api/cp/nodes/{id}/force-rotate` | `POST` | Admin token | Flags a node for immediate certificate rotation on next sync ack. |
+| `/api/cp/bootstrap/token` | `POST` | Admin token | Creates a short-lived one-time enrollment token (`node_id`, `platform`, `ttl`/`ttl_seconds`). |
+| `/api/cp/bootstrap/tokens` | `GET` | Admin token | Lists active non-expired token summaries (secrets omitted). |
+| `/api/cp/bootstrap/tokens/{id}` | `DELETE` | Admin token | Revokes a pending bootstrap token. |
+| `/api/cp/sync/bundle` | `GET` | Mesh peer IP | `?node_id=<id>&current_rev=<rev>` -> `200` signed bundle or `304 Not Modified`. |
+| `/api/cp/sync/ack` | `POST` | Mesh peer IP | Reports applied `rev`, `binary_version`, `cert_not_after`, `rollback_reason`; returns `current_rev` and `force_rotate`. |
+| `/api/cp/renew/key` | `GET`, `HEAD` | Mesh sync | Returns Ed25519-signed Control Plane X25519 DH public key (`dh_public_key`, `signature`). |
+| `/api/cp/renew` | `POST` | Mesh sync | Verifies PoP (`X25519+HMAC-SHA256` or `P-256` ECDSA), nonce, and clock skew; mints renewed leaf cert. |
+
+### External Bootstrap Contour (`control_plane.bootstrap_listen`)
+
+Admin routes are **never** mounted on this listener:
+
+| Endpoint | Method | Purpose |
+| --- | --- | --- |
+| `/api/cp/enroll` | `POST` | Consumes one-time token + node's `public_key_pem`; returns signed cert, CA/Sub-CA PEMs, initial YAML, and signed bundle. |
+| `/bootstrap/install.sh` | `GET` | Linux/macOS 1-command installer script. |
+| `/bootstrap/install.ps1` | `GET` | Windows PowerShell installer script. |
+| `/bootstrap/docker-compose.yml` | `GET` | Docker Compose enrollment template. |
+| `/bootstrap/bin/SHA256SUMS` | `GET`, `HEAD` | SHA-256 checksum manifest for cached/mirrored binaries. |
+| `/bootstrap/bin/{os}/{arch}` | `GET`, `HEAD` | Verified binary download (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`). |
+
+---
+
+## 6. Local VPN Panel HTTP API (`vpn_panel.listen`, default `127.0.0.1:4288`)
+
+Enforces loopback-only binding, loopback `Host` validation, and `X-Nebula-Token` + matching `Origin` on all `POST` requests:
+
+| Endpoint | Method | Purpose |
+| --- | --- | --- |
+| `/` | `GET` | Embedded offline-capable Web UI. |
+| `/api/state` | `GET` | Full live `vpnPanelState` snapshot. |
+| `/api/vpn` | `POST` | Atomic update of `defaultEnabled`, `exits`, `activeExit`, `autoFailover`, `autoFailback`, `alwaysOn`, `killswitch`, `blockIPv6`, `manageDNS`, `dnsServers`, `bypassCIDRs`. |
+| `/api/exit/select` | `POST` | Instant userspace exit switch (`{"exit": "<vpn_ip>"}`). |
+| `/api/split` | `POST` | Replaces `splitRoutes` (`[{"cidr", "via", "direct", "comment"}]`). |
+| `/api/external-ip` | `POST` | Probes external egress IP and latency (`4s` timeout). |
+| `/api/load-test` | `POST` | Triggers an exit throughput/latency load test. |
+| `/api/phones` | `GET` | Lists phone registry entries, `poolCIDR`, `canIssue`, `revokeAllBefore`. |
+| `/api/phones/issue` | `POST` | Issues a phone certificate and QR `dabula1:`/`dabula://` payload. |
+| `/api/phones/reissue` | `POST` | Reissues credentials for an existing phone. |
+| `/api/phones/rename` | `POST` | Renames a phone entry. |
+| `/api/phones/revoke` | `POST` | Revokes a phone certificate / entry. |
+| `/api/phones/sync` | `POST` | Triggers peer phone-registry sync. |
+| `/api/desktop/import/inspect` | `POST` | Parses and previews a `dabula1:` or `dabula://import?p=...` payload. |
+| `/api/desktop/import/save` | `POST` | Validates and writes an imported `0600` desktop configuration. |
+
+---
+
+## 7. Key Prometheus & `go-metrics` Metrics (`stats.type: prometheus`)
+
+When `stats.type: prometheus` is enabled (with `namespace` and `subsystem`, e.g. `nebula` / `host` -> `nebula_host_*`):
+
+- **Packet window & replay counters (`bits.go`):**
+  - `network.packets.lost`, `network.packets.duplicate`, `network.packets.out_of_window` (with `prometheus` export under `<namespace>_<subsystem>_network_packets_lost`, etc.)
+- **Handshake message counters (when `stats.message_metrics: true`):**
+  - `messages.tx.handshake_ix1mlkem`, `messages.rx.handshake_ix1mlkem`
+  - `messages.tx.handshake_ixpsk0`, `messages.rx.handshake_ixpsk0`
+- **Firewall gauges/counters (`firewall.go`):**
+  - `firewall.conntrack.count`, `firewall.rules.version`, `firewall.rules.hash`, `firewall.outgoing.dropped.{local_addr,remote_addr,no_rule}`
+- **`exit_nat` counters/gauges + per-client Prometheus collector:**
+  - `exit_nat.rx.packets`, `exit_nat.tx.packets`, `exit_nat.rx.bytes`, `exit_nat.tx.bytes`, `exit_nat.dropped.denied`, `exit_nat.dropped.mtu`, `exit_nat.tcp.active`, `exit_nat.tcp.rejected`, `exit_nat.tcp.dial_errors`, `exit_nat.udp.active`, `exit_nat.udp.rejected`
+  - Per-client (`client_ip`, `client_kind`, `client_name`): `nebula_host_exit_nat_client_rx_bytes_total`, `nebula_host_exit_nat_client_tx_bytes_total`, `nebula_host_exit_nat_client_rx_packets_total`, `nebula_host_exit_nat_client_tx_packets_total`, `nebula_host_exit_nat_client_tcp_active`, `nebula_host_exit_nat_client_udp_active`, `nebula_host_exit_nat_client_info`
+- **`egress_proxy` & `proxy_router` counters/gauges:**
+  - `egress_proxy.conns.{active,total,socks5,http_connect}`, `egress_proxy.{denied,rejected,dial_errors,protocol_errors}`
+  - `proxy_router.conns.{active,total,socks5,http_connect,direct,pool,self_short_circuit}`, `proxy_router.{failovers,denied,rejected,dial_errors,protocol_errors}`
+
+
+=== FILE: docs/en/troubleshooting.md ===
+
+# Troubleshooting & Field Diagnostics
+
+This guide covers Dabula's built-in diagnostic endpoints, step-by-step throughput debugging (especially single-stream vs multi-stream BBR differences), and the most common deployment pitfalls with exact fixes.
+
+---
+
+## 1. Built-In Diagnostics
+
+### Web Status & Mesh Map (`status.listen`)
+
+Enable `status.listen: 127.0.0.1:4280` (never bind publicly):
+
+- **`GET /status` & `GET /status.json`:** Live view of `self`, `uplinks` (including NAT-observed endpoints), `peers` (`path`, `rttMs`, `lossPct`, `bulk`, `pinnedRelay`, `pinnedChainNext`), `lighthouses`, `detours`, `exitNat`, `egressProxy`, `proxyRouter`, and `exitClient`.
+- **`GET /map` & `GET /map.json`:** Interactive mesh graph + path matrix built from `lighthouse.link_report_interval` and `map_push_interval`.
+- **`POST /bulk-test`:** Triggers an immediate 32 KB `TestRequest` sweep across active peers (30s cooldown) to catch mid-stream DPI drops right away.
+
+![Dabula /status overview](../assets/status-overview.png)
+
+![Dabula /map matrix with 32 KB bulk probe results](../assets/mesh-map-matrix-bulk.png)
+
+### CLI Validation & Live Inspection
+
+```sh
+# Validate syntax, PKI, uplinks, and loopback/overlay bind invariants without starting:
+sudo nebula -test -config /etc/nebula/config.yml
+
+# Inspect live daemon state via local control socket (/var/run/nebula/ctl.sock):
+sudo nebula ctl list-hostmap
+sudo nebula ctl list-pending-hostmap
+sudo nebula ctl print-tunnel -vpn-ip 10.100.0.12
+sudo nebula ctl print-relays
+sudo nebula ctl vpn-status -pretty
+```
+
+### Prometheus Metrics (`stats:`)
+
+Enable `stats: { type: prometheus, listen: 127.0.0.1:9100, path: /metrics, message_metrics: true }` to observe `exit_nat.*`, `egress_proxy.*`, `proxy_router.*`, `hostinfo.cached_packets.dropped`, and `messages.{tx,rx}.handshake_ix1mlkem`.
+
+---
+
+## 2. Throughput & Asymmetric Speed Diagnosis
+
+### Symptom: Single-stream `iperf3` gets ~20–30 Mbit/s while `iperf3 -P 5` gets 100–150+ Mbit/s
+
+This is one of the most frequently misdiagnosed behaviors on cross-border WAN links (and often blamed on "per-flow ISP UDP shaping").
+
+#### Root Cause
+
+Inside a single encrypted Nebula UDP tunnel, **all inner TCP flows share the exact same outer UDP 5-tuple**. An ISP or middlebox cannot tell one inner TCP stream from `-P 5` streams—so per-flow UDP shaping is physically impossible inside one encrypted tunnel!
+
+Instead, the real culprit is **~0.1% background packet loss + RTT under Linux's default TCP `CUBIC`** (Mathis / CUBIC throughput equation):
+- On a 30–60 ms RTT path, **even 0.1% packet loss** causes CUBIC to slash `cwnd` repeatedly on every single packet drop, capping a single TCP stream around ~20–30 Mbit/s.
+- With `-P 5`, five independent TCP state machines each sustain ~25–30 Mbit/s, summing to 125–150 Mbit/s.
+
+#### Why Naive Per-Packet Multi-Port UDP Striping Hurts TCP
+
+Splitting packets of one tunnel round-robin across multiple UDP ports (`port_a`, `port_b`, `port_c`) destroys single-stream TCP throughput even further:
+1. Different paths/queues introduce jitter and **packet reordering**; TCP interprets 3 out-of-order packets as loss and triggers false **Fast Retransmit**, collapsing `cwnd`.
+2. Head-of-line blocking and **anti-replay window** pressure increase drops.
+3. Dabula's `listen.uplinks` intentionally **pins each peer to one winning uplink** via `path_probe` + `bulk_probe_gate` rather than striping packets across ports.
+
+#### Step-by-Step Proof (`iperf3 -C bbr` & `iperf3 -u`)
+
+Run these three checks across the tunnel (`10.100.0.11` -> `10.100.0.12`):
+
+```sh
+# 1. Baseline single-stream (typically CUBIC): ~20-30 Mbit/s
+iperf3 -c 10.100.0.12 -t 10
+
+# 2. Multi-stream CUBIC: jumps to ~100-150+ Mbit/s (proves tunnel capacity exists)
+iperf3 -c 10.100.0.12 -t 10 -P 5
+
+# 3. Single-stream with BBR + UDP test:
+iperf3 -c 10.100.0.12 -t 10 -C bbr
+iperf3 -c 10.100.0.12 -u -b 150M -t 10
+```
+
+If `iperf3 -C bbr` jumps single-stream speed close to `-P 5` / UDP throughput, ~0.1% loss + CUBIC was the sole cause.
+
+#### Permanent Fix
+
+Enable **`bbr` + `fq`** on both endpoints, raise kernel/Nebula UDP buffers, and ensure MTU isn't fragmenting:
+
+```sh
+sudo sysctl -w net.core.default_qdisc=fq
+sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
+sudo sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216
+```
+
+In `config.yml`:
+
+```yaml
+listen:
+  read_buffer: 4194304
+  write_buffer: 4194304
+tun:
+  tx_queue: 5000
+  mtu: 1380   # lower to 1280–1300 if underlay is PPPoE/LTE or relayed
+```
+
+---
+
+## 3. Common Failure Modes & Exact Fixes
+
+| Symptom / Error | Root Cause | Exact Fix |
+| --- | --- | --- |
+| Small pings work, SSH/HTTP hangs after ~16 KB (`bulk=cut` in `/status`) | Stateful DPI/TSPU cuts UDP 5-tuples after ~16 KB. | Move lighthouse off `:4242`, configure `listen.uplinks` with 2–4 `port: 0` sockets (`routines: 1`), set `timers.bulk_probe_gate: true`, and verify with `POST /bulk-test`. See [Scenario 2](scenarios.md#2-bypassing-per-5-tuple-16-kb-dpitspu-udp-cuts). |
+| Tunnel stays on relay even after direct UDP recovers | Standard re-handshake absent or blocked; stale relay stickiness. | Enable `timers.path_probe_interval: 20s` and `timers.relay_direct_retry_interval: 3m` (coordinated `"PNCH"` without dropping the relay). Ensure `rehandshake_interval` is unset unless needed. |
+| Peers behind symmetric NAT never establish direct P2P | Hole punching one-sided or relay/chain not enabled. | Set `punchy.punch: true` and `punchy.respond: true`; configure `relay.relays`, `relay.use_map: true`, and symmetric `chain_peers` + `use_chains: true` on fallback paths. |
+| `listen.uplinks needs routines: 1, got N` | Multi-uplink per-socket send batches require single-routine TUN mode. | Set top-level `routines: 1` whenever `listen.uplinks` is non-empty. |
+| `listen.uplinks[0] "...": primary uplink must set a fixed port on a lighthouse` | `uplinks[0].port: 0` configured on `am_lighthouse: true`. | Set an explicit non-zero port on `listen.uplinks[0].port` (for example `51821`) on lighthouses. |
+| `vpn_panel.listen "..." must be loopback-only` | `vpn_panel.listen` set to `0.0.0.0`, `::`, or LAN/mesh IP. | Bind strictly to `127.0.0.1:4288`, `[::1]:4288`, or `localhost:4288`. |
+| `egress_proxy.listen` rejected at startup | Wildcard (`0.0.0.0`) or non-overlay IP configured. | Bind strictly to one of the node's own certificate overlay VPN IPs (e.g. `10.100.0.21:4289`). |
+| macOS multi-second stalls, UDP drops, false `exit_client` failovers | LaunchDaemon running under `ProcessType=Background` (`PRI 4T` on Apple Silicon E-cores). | Set `<key>ProcessType</key><string>Interactive</string>` and `<key>Nice</key><integer>-10</integer>` in `/Library/LaunchDaemons/net.defined.nebula.plist`, `bootout`/`bootstrap`, and verify with `ps -eo pid,ni,pri,comm \| grep '[n]ebula'`. |
+| macOS stuck with no internet after `SIGKILL`/crash with PF Killswitch on | Leftover `<state_dir>/pf.token` / `desired.json` / modified DNS. | Start Nebula normally (auto-recovers if `always_on: false`), or release manually while stopped: `sudo nebula -vpn-restore -config /etc/nebula/config.yml`. |
+| Control Plane update reverted after ~45 seconds | `sync_agent` Dead Man's Switch rolled back to `last_known_good.yml` because node lost reachability to `control_plane_url` or crashed on startup. | Check `nebula -config ... -test`, verify `sync_agent.control_plane_url` matches the mesh/admin listener and `firewall.inbound` allows TCP `4299`, and inspect logs around `pending_rollback.json`. |
+| Sub-CA / phone cert rejected (`certificate signature` or `ca` mismatch) | Peers/lighthouses only have `ca.crt` in `pki.ca`, missing the Sub-CA cert, or Sub-CA constraints (`-networks`, `-groups`, `-unsafe-networks`) were exceeded. | Concatenate root CA + Sub-CA into `pki.ca` (`cat ca.crt subca.crt > ca-bundle.crt`) on all verifying peers, and inspect certs with `nebula-cert verify -ca ca-bundle.crt -crt node.crt` and `nebula-cert print -path subca.crt`. |
+
+

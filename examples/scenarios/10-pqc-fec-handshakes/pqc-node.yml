@@ -1,0 +1,78 @@
+# Scenario 10: Post-Quantum Hybrid Certificates & Loss-Resilient FEC Handshakes
+# Overlay IP: 10.100.0.11/24
+# Uses v2 certificates signed with Ed25519-MLKEM768-MLDSA65 (hybrid X25519 + ML-KEM-768,
+# Ed25519 + ML-DSA-65 composite CA signatures).
+# Handshake messages automatically fragment into <=1200 B Reed-Solomon FEC symbols
+# (1232 B when relayed) with trailing repair fragments after handshakes.repair_delay.
+
+pki:
+  ca: /etc/nebula/pqc-ca.crt
+  cert: /etc/nebula/pqc-node.crt
+  key: /etc/nebula/pqc-node.key
+
+static_host_map:
+  "10.100.0.1": ["198.51.100.10:4242"]
+
+lighthouse:
+  am_lighthouse: false
+  interval: 60
+  hosts:
+    - "10.100.0.1"
+
+listen:
+  host: 0.0.0.0
+  port: 4242
+  read_buffer: 4194304
+  write_buffer: 4194304
+
+punchy:
+  punch: true
+  respond: true
+
+handshakes:
+  try_interval: 150ms
+  retries: 20
+  # Trail Reed-Solomon repair symbols slightly behind data symbols so bursty
+  # queue tail drops do not wipe out both data and repair fragments.
+  repair_delay: 15ms
+  cached_packets: 256
+  max_pending_responders: 1024
+  max_responders_per_peer: 8
+
+tun:
+  disabled: false
+  dev: nebula0
+  mtu: 1380
+  tx_queue: 5000
+
+timers:
+  path_probe_interval: 20s
+
+stats:
+  type: prometheus
+  listen: 127.0.0.1:9100
+  path: /metrics
+  interval: 10s
+  message_metrics: true
+
+status:
+  listen: 127.0.0.1:4280
+
+logging:
+  level: info
+  format: text
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any
+    - port: any
+      proto: tcp
+      group: mesh

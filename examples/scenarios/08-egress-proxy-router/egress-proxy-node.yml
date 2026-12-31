@@ -1,0 +1,75 @@
+# Scenario 08: Application-Level Egress Proxy — Remote Exit Proxy Node (de-fra-1)
+# Overlay IP: 10.100.0.21/24
+# Serves both SOCKS5 TCP CONNECT and HTTP CONNECT on overlay-only 10.100.0.21:4289.
+# Requires NO unsafe_networks in cert, NO tun.unsafe_routes, and NO host NAT.
+
+pki:
+  ca: /etc/nebula/ca.crt
+  cert: /etc/nebula/de-fra-1.crt
+  key: /etc/nebula/de-fra-1.key
+
+static_host_map:
+  "10.100.0.1": ["198.51.100.10:4242"]
+
+lighthouse:
+  am_lighthouse: false
+  interval: 60
+  hosts:
+    - "10.100.0.1"
+  link_report_interval: 15s
+
+listen:
+  host: 0.0.0.0
+  port: 4242
+  read_buffer: 4194304
+  write_buffer: 4194304
+
+punchy:
+  punch: true
+  respond: true
+
+tun:
+  disabled: false
+  dev: nebula0
+  mtu: 1380
+
+timers:
+  path_probe_interval: 20s
+  path_probe_margin: 10ms
+  bulk_probe_interval: 5m
+  bulk_probe_gate: true
+
+egress_proxy:
+  enabled: true
+  # MUST match this node's own overlay VPN IP (0.0.0.0 / :: / host IPs are rejected).
+  listen: "10.100.0.21:4289"
+  allow_socks5: true
+  allow_http_connect: true
+  allow_cidrs: []
+  # Omitting deny_cidrs blocks RFC1918/CGNAT/link-local/ULA behind this exit node.
+  mark: 0
+  max_conns: 4096
+  dial_timeout: 10s
+  idle_timeout: 5m
+
+status:
+  listen: 127.0.0.1:4280
+
+logging:
+  level: info
+  format: text
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any
+    - port: 4289
+      proto: tcp
+      group: proxy-clients

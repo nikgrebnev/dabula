@@ -1,0 +1,1064 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/llm/config-schema.json",
+  "title": "Dabula Configuration Schema (config.yml & topology.yaml)",
+  "description": "Draft 2020-12 JSON Schema covering every top-level Dabula node config.yml block and $defs.TopologyYaml for Control Plane topology.yaml.",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "pki": {
+      "type": "object",
+      "description": "Certificate authority, node cert/key, optional Sub-CA issuer_cert, and blocklist.",
+      "properties": {
+        "ca": { "type": "string", "description": "File path or inline PEM of trusted root/bundle CA(s)." },
+        "cert": { "type": "string", "description": "File path or inline PEM of node certificate." },
+        "key": { "type": "string", "description": "File path or inline PEM of node private key." },
+        "issuer_cert": { "type": "string", "description": "Optional Sub-CA certificate (path or inline PEM) sent with cert for 2-level chains." },
+        "blocklist": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+          "description": "SHA-256 hex certificate fingerprints rejected on handshake."
+        },
+        "disconnect_invalid": { "type": "boolean", "default": false },
+        "initiating_version": { "type": "integer", "enum": [1, 2], "default": 1 }
+      }
+    },
+    "static_host_map": {
+      "type": "object",
+      "description": "Map of overlay VPN IP to list of underlay host:port endpoints.",
+      "additionalProperties": {
+        "type": "array",
+        "items": { "type": "string" }
+      }
+    },
+    "static_map": {
+      "type": "object",
+      "properties": {
+        "cadence": { "$ref": "#/$defs/Duration" },
+        "network": { "type": "string", "enum": ["ip4", "ip6", "ip"], "default": "ip4" },
+        "lookup_timeout": { "$ref": "#/$defs/Duration" }
+      }
+    },
+    "lighthouse": {
+      "type": "object",
+      "properties": {
+        "am_lighthouse": { "type": "boolean", "default": false },
+        "interval": { "type": "integer", "minimum": 1, "default": 10 },
+        "hosts": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Overlay VPN IPs of lighthouses; must be empty when am_lighthouse is true."
+        },
+        "serve_dns": { "type": "boolean", "default": false },
+        "dns": {
+          "type": "object",
+          "properties": {
+            "host": { "type": "string", "default": "0.0.0.0" },
+            "port": { "$ref": "#/$defs/Port" }
+          }
+        },
+        "roster": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["vpn", "addrs"],
+            "properties": {
+              "vpn": { "type": "string" },
+              "addrs": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        },
+        "roster_group": { "type": "string" },
+        "roster_cache": { "type": "string" },
+        "link_report_interval": { "$ref": "#/$defs/Duration" },
+        "sync_with": { "type": "array", "items": { "type": "string" } },
+        "map_push_interval": { "$ref": "#/$defs/Duration" },
+        "remote_allow_list": { "type": "object" },
+        "remote_allow_ranges": { "type": "object" },
+        "serve_allow_list": { "type": "object" },
+        "local_allow_list": { "type": "object" },
+        "advertise_addrs": { "type": "array", "items": { "type": "string" } },
+        "calculated_remotes": { "type": "object" }
+      }
+    },
+    "listen": {
+      "type": "object",
+      "description": "UDP socket listener configuration. If uplinks is non-empty, top-level routines MUST be 1 and host/port are ignored.",
+      "properties": {
+        "host": { "type": "string", "default": "0.0.0.0" },
+        "port": { "$ref": "#/$defs/Port" },
+        "uplinks": {
+          "type": "array",
+          "maxItems": 4,
+          "description": "Up to 4 independent UDP uplink sockets. Requires routines: 1. On lighthouses, uplinks[0].port must be > 0.",
+          "items": { "$ref": "#/$defs/Uplink" }
+        },
+        "batch": { "type": "integer", "minimum": 1, "default": 64 },
+        "read_buffer": { "type": "integer", "minimum": 0 },
+        "write_buffer": { "type": "integer", "minimum": 0 },
+        "so_mark": { "$ref": "#/$defs/Mark" },
+        "udp_offloads": { "type": "boolean", "default": false },
+        "send_recv_error": { "type": "string", "enum": ["always", "never", "private"], "default": "always" },
+        "accept_recv_error": { "type": "string", "enum": ["always", "never", "private"], "default": "always" },
+        "windows_bypass_wdf": { "type": "boolean", "default": true },
+        "rebind_on_network_change": { "type": "boolean", "default": true }
+      }
+    },
+    "routines": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 1,
+      "description": "TUN/UDP worker routine count. MUST be 1 whenever listen.uplinks is set."
+    },
+    "punchy": {
+      "type": "object",
+      "properties": {
+        "punch": { "type": "boolean", "default": true },
+        "respond": { "type": "boolean", "default": false },
+        "delay": { "$ref": "#/$defs/Duration" },
+        "respond_delay": { "$ref": "#/$defs/Duration" }
+      }
+    },
+    "cipher": {
+      "type": "string",
+      "enum": ["aes", "chachapoly"],
+      "default": "aes",
+      "description": "Tunnel AEAD cipher. Must match across every node and lighthouse in the mesh."
+    },
+    "preferred_ranges": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "local_api": {
+      "type": "object",
+      "properties": {
+        "control": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "socket": { "type": "string", "default": "/var/run/nebula/ctl.sock" },
+            "group": { "type": "string" }
+          }
+        },
+        "info": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "socket": { "type": "string", "default": "/var/run/nebula/info.sock" },
+            "group": { "type": "string" },
+            "socket_mode": { "type": "string", "default": "0600" }
+          }
+        }
+      }
+    },
+    "sshd": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "listen": { "type": "string", "description": "Host:port (port 22 forbidden)." },
+        "host_key": { "type": "string" },
+        "authorized_users": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["user", "keys"],
+            "properties": {
+              "user": { "type": "string" },
+              "keys": {
+                "oneOf": [
+                  { "type": "string" },
+                  { "type": "array", "items": { "type": "string" } }
+                ]
+              }
+            }
+          }
+        },
+        "trusted_cas": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "logging": {
+      "type": "object",
+      "properties": {
+        "level": { "type": "string", "enum": ["trace", "debug", "info", "warn", "error", "fatal", "panic"], "default": "info" },
+        "format": { "type": "string", "enum": ["text", "json"], "default": "text" },
+        "disable_timestamp": { "type": "boolean", "default": false }
+      }
+    },
+    "stats": {
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["prometheus", "graphite"] },
+        "listen": { "type": "string" },
+        "path": { "type": "string", "default": "/metrics" },
+        "namespace": { "type": "string" },
+        "subsystem": { "type": "string" },
+        "interval": { "$ref": "#/$defs/Duration" },
+        "host": { "type": "string" },
+        "protocol": { "type": "string", "enum": ["tcp", "udp"] },
+        "prefix": { "type": "string" },
+        "message_metrics": { "type": "boolean", "default": false },
+        "lighthouse_metrics": { "type": "boolean", "default": false }
+      }
+    },
+    "status": {
+      "type": "object",
+      "properties": {
+        "listen": { "type": "string", "description": "HTTP diagnostics listener (/status, /status.json, /map, /map.json, /bulk-test)." }
+      }
+    },
+    "relay": {
+      "type": "object",
+      "properties": {
+        "relays": { "type": "array", "items": { "type": "string" } },
+        "am_relay": { "type": "boolean", "default": false },
+        "low_mtu": { "type": "boolean", "default": false },
+        "use_relays": { "type": "boolean", "default": true },
+        "use_map": { "type": "boolean", "default": false },
+        "chain_peers": { "type": "array", "items": { "type": "string" } },
+        "use_chains": { "type": "boolean", "default": false }
+      }
+    },
+    "tun": {
+      "type": "object",
+      "properties": {
+        "disabled": { "type": "boolean", "default": false },
+        "dev": { "type": "string" },
+        "drop_local_broadcast": { "type": "boolean", "default": false },
+        "drop_multicast": { "type": "boolean", "default": false },
+        "tx_queue": { "type": "integer", "minimum": 0, "default": 5000 },
+        "mtu": { "type": "integer", "minimum": 500, "maximum": 8937, "default": 1300 },
+        "use_offloads": { "type": "boolean", "default": false },
+        "pin_threads": { "type": "boolean", "default": true },
+        "pin_threads_key": { "type": "string", "enum": ["pid", "port"], "default": "pid" },
+        "cpu_affinity": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "routes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["mtu", "route"],
+            "properties": {
+              "mtu": { "type": "integer", "minimum": 500, "maximum": 8937 },
+              "route": { "type": "string" }
+            }
+          }
+        },
+        "unsafe_routes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["route", "via"],
+            "properties": {
+              "route": { "type": "string" },
+              "via": { "type": "string" },
+              "mtu": { "type": "integer", "minimum": 500, "maximum": 8937 },
+              "metric": { "type": "integer", "minimum": 0 },
+              "install": { "type": "boolean", "default": true }
+            }
+          }
+        },
+        "network_category": { "type": "string", "enum": ["private", "public", "domain", "unset"], "default": "private" },
+        "windows_bypass_wdf": { "type": "boolean", "default": true },
+        "use_system_route_table": { "type": "boolean", "default": false },
+        "use_system_route_table_buffer_size": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "dns": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "nameservers": { "type": "array", "items": { "type": "string" } },
+        "match_domains": { "type": "array", "items": { "type": "string" } },
+        "search_domains": { "type": "array", "items": { "type": "string" } },
+        "identity": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$" }
+      }
+    },
+    "mesh_dns": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "listen": { "type": "string", "default": "127.0.0.1:5353" },
+        "domain": { "type": "string", "default": "mesh" },
+        "upstreams": { "type": "array", "items": { "type": "string" } },
+        "hosts": {
+          "type": "object",
+          "additionalProperties": { "type": "array", "items": { "type": "string" } }
+        },
+        "exit_groups": {
+          "type": "object",
+          "additionalProperties": { "type": "array", "items": { "type": "string" } }
+        },
+        "domain_routes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DomainRoute" }
+        },
+        "min_ttl": { "$ref": "#/$defs/Duration" },
+        "max_ttl": { "$ref": "#/$defs/Duration" },
+        "host_ttl": { "$ref": "#/$defs/Duration" }
+      }
+    },
+    "handshakes": {
+      "type": "object",
+      "properties": {
+        "try_interval": { "$ref": "#/$defs/Duration" },
+        "retries": { "type": "integer", "minimum": 1, "default": 10 },
+        "query_buffer": { "type": "integer", "minimum": 1, "default": 1024 },
+        "trigger_buffer": { "type": "integer", "minimum": 1, "default": 64 },
+        "cached_packets": { "type": "integer", "default": 100 },
+        "repair_delay": { "$ref": "#/$defs/Duration" },
+        "max_pending_responders": { "type": "integer", "minimum": 1, "default": 1024 },
+        "max_responders_per_peer": { "type": "integer", "minimum": 1, "default": 8 }
+      }
+    },
+    "tunnels": {
+      "type": "object",
+      "properties": {
+        "drop_inactive": { "type": "boolean", "default": false },
+        "inactivity_timeout": { "$ref": "#/$defs/Duration" }
+      }
+    },
+    "timers": {
+      "type": "object",
+      "properties": {
+        "connection_alive_interval": { "type": "integer", "minimum": 1, "default": 5 },
+        "pending_deletion_interval": { "type": "integer", "minimum": 1, "default": 10 },
+        "rehandshake_interval": { "$ref": "#/$defs/Duration" },
+        "path_probe_interval": { "$ref": "#/$defs/Duration" },
+        "path_probe_margin": { "$ref": "#/$defs/Duration" },
+        "path_probe_spread": { "type": "integer", "minimum": 0, "default": 0 },
+        "relay_direct_retry_interval": { "$ref": "#/$defs/Duration" },
+        "bulk_probe_interval": { "$ref": "#/$defs/Duration" },
+        "bulk_probe_gate": { "type": "boolean", "default": false }
+      }
+    },
+    "exit_nat": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "mtu": { "type": "integer", "minimum": 0, "maximum": 8937, "default": 0 },
+        "mark": { "$ref": "#/$defs/Mark" },
+        "allow_cidrs": { "type": "array", "items": { "type": "string" } },
+        "deny_cidrs": { "type": "array", "items": { "type": "string" } },
+        "max_tcp_conns": { "type": "integer", "minimum": 0, "default": 4096 },
+        "max_udp_sessions": { "type": "integer", "minimum": 0, "default": 4096 },
+        "tcp_dial_timeout": { "$ref": "#/$defs/Duration" },
+        "tcp_idle_timeout": { "$ref": "#/$defs/Duration" },
+        "udp_idle_timeout": { "$ref": "#/$defs/Duration" },
+        "icmp_enabled": { "type": "boolean", "default": true }
+      }
+    },
+    "exit_client": {
+      "type": "object",
+      "properties": {
+        "default_enabled": { "type": "boolean", "default": false },
+        "exits": { "type": "array", "items": { "type": "string" } },
+        "pin_manual_exit": { "type": "boolean", "default": false },
+        "auto_failover": { "type": "boolean", "default": true },
+        "auto_failback": { "type": "boolean", "default": false },
+        "failover_interval": { "$ref": "#/$defs/Duration" },
+        "failover_threshold": { "type": "integer", "minimum": 1, "default": 3 },
+        "standby_warmup_interval": { "$ref": "#/$defs/Duration" },
+        "standby_warmup_count": { "type": "integer", "minimum": 0, "maximum": 3, "default": 2 },
+        "split_routes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SplitRoute" }
+        }
+      }
+    },
+    "isolated_exit_cidrs": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Overlay CIDRs restricted to communicating only with lighthouses, live exit_nat nodes, and isolated_exit_allowed_targets."
+    },
+    "isolated_exit_allowed_targets": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "egress_proxy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "listen": { "type": "string", "description": "Must match one of this node's own overlay cert IPs." },
+        "allow_socks5": { "type": "boolean", "default": true },
+        "allow_http_connect": { "type": "boolean", "default": true },
+        "allow_cidrs": { "type": "array", "items": { "type": "string" } },
+        "deny_cidrs": { "type": "array", "items": { "type": "string" } },
+        "mark": { "$ref": "#/$defs/Mark" },
+        "max_conns": { "type": "integer", "minimum": 0, "default": 4096 },
+        "dial_timeout": { "$ref": "#/$defs/Duration" },
+        "idle_timeout": { "$ref": "#/$defs/Duration" }
+      }
+    },
+    "proxy_router": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "allow_cidrs": { "type": "array", "items": { "type": "string" } },
+        "deny_cidrs": { "type": "array", "items": { "type": "string" } },
+        "mark": { "$ref": "#/$defs/Mark" },
+        "max_conns": { "type": "integer", "minimum": 0, "default": 4096 },
+        "dial_timeout": { "$ref": "#/$defs/Duration" },
+        "idle_timeout": { "$ref": "#/$defs/Duration" },
+        "failure_cooldown": { "$ref": "#/$defs/Duration" },
+        "pools": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/ProxyPool" }
+        },
+        "listeners": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ProxyListener" }
+        }
+      }
+    },
+    "vpn_panel": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "listen": { "type": "string", "default": "127.0.0.1:4288", "description": "MUST resolve strictly to loopback (127.0.0.0/8, ::1, or loopback localhost)." },
+        "state_dir": { "type": "string", "default": "/var/run/nebula-vpn-panel" },
+        "always_on": { "type": "boolean", "default": false },
+        "dns": { "type": "array", "items": { "type": "string" } },
+        "bypass_cidrs": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "phone_vpn": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "state_file": { "type": "string" },
+        "pool_cidr": { "type": "string", "description": "IPv4 <= /30 or IPv6 <= /126, never /0." },
+        "default_ttl": { "$ref": "#/$defs/Duration" },
+        "admin_groups": { "type": "array", "items": { "type": "string" } },
+        "exits": { "type": "array", "items": { "type": "string" } },
+        "issuer_cert": { "type": "string" },
+        "issuer_key": { "type": "string" },
+        "root_ca_cert": { "type": "string" },
+        "peer_ca_cert": { "type": "string" }
+      }
+    },
+    "control_plane": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "listen": { "type": "string", "default": "127.0.0.1:4299", "description": "Must be loopback or inside mesh CIDR unless allow_non_loopback_admin is true." },
+        "bootstrap_listen": { "type": "string", "description": "Isolated external enrollment contour." },
+        "public_base_url": { "type": "string", "description": "Requires bootstrap_listen." },
+        "topology_path": { "type": "string", "default": "/etc/dabula/topology.yaml" },
+        "signing_key_path": { "type": "string", "default": "/etc/dabula/cp-ed25519.key" },
+        "admin_token": { "type": "string" },
+        "allow_non_loopback_admin": { "type": "boolean", "default": false },
+        "releases_dir": { "type": "string" },
+        "upstream_releases_url": { "type": "string", "pattern": "^https://" },
+        "ca_cert": { "type": "string" },
+        "ca_key": { "type": "string" },
+        "root_ca_cert": { "type": "string" }
+      }
+    },
+    "sync_agent": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "control_plane_url": { "type": "string", "pattern": "^https?://" },
+        "network_id": { "type": "string" },
+        "node_id": { "type": "string" },
+        "control_plane_public_key": { "type": "string" },
+        "config_path": { "type": "string" },
+        "state_dir": { "type": "string" },
+        "poll_interval": { "$ref": "#/$defs/Duration" },
+        "rollback_timeout": { "$ref": "#/$defs/Duration" },
+        "auto_apply": { "type": "boolean", "default": true },
+        "auto_renew": { "type": "boolean", "default": false },
+        "renew_before": { "$ref": "#/$defs/Duration" },
+        "renew_check_interval": { "$ref": "#/$defs/Duration" }
+      }
+    },
+    "firewall": {
+      "type": "object",
+      "properties": {
+        "outbound_action": { "type": "string", "enum": ["drop", "reject"], "default": "drop" },
+        "inbound_action": { "type": "string", "enum": ["drop", "reject"], "default": "drop" },
+        "default_local_cidr_any": { "type": "boolean", "default": false },
+        "conntrack": {
+          "type": "object",
+          "properties": {
+            "tcp_timeout": { "$ref": "#/$defs/Duration" },
+            "udp_timeout": { "$ref": "#/$defs/Duration" },
+            "default_timeout": { "$ref": "#/$defs/Duration" }
+          }
+        },
+        "inbound": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FirewallInboundRule" }
+        },
+        "outbound": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FirewallOutboundRule" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "Duration": {
+      "type": "string",
+      "description": "Go duration string (e.g. 10ms, 30s, 5m, 336h)."
+    },
+    "Port": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "Mark": {
+      "oneOf": [
+        { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+        { "type": "string", "pattern": "^(0x[0-9a-fA-F]+|[0-9]+)$" }
+      ]
+    },
+    "Curve": {
+      "type": "string",
+      "enum": [
+        "25519",
+        "P256",
+        "Ed25519-MLKEM768-MLDSA65",
+        "P384-MLKEM1024-MLDSA87",
+        "MLKEM1024-MLDSA87"
+      ]
+    },
+    "Uplink": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "host": { "type": "string", "default": "0.0.0.0" },
+        "port": { "$ref": "#/$defs/Port" },
+        "mark": { "$ref": "#/$defs/Mark" }
+      }
+    },
+    "SplitRoute": {
+      "type": "object",
+      "required": ["cidr"],
+      "properties": {
+        "cidr": { "type": "string" },
+        "via": { "type": "string" },
+        "direct": { "type": "boolean" },
+        "comment": { "type": "string" }
+      }
+    },
+    "DomainRoute": {
+      "type": "object",
+      "required": ["pattern"],
+      "properties": {
+        "pattern": { "type": "string", "minLength": 1 },
+        "exit_group": { "type": "string" },
+        "exit_ip": { "type": "string" },
+        "action": { "type": "string", "enum": ["direct"] }
+      }
+    },
+    "ProxyPool": {
+      "type": "object",
+      "properties": {
+        "upstreams": { "type": "array", "items": { "type": "string" } },
+        "node_groups": { "type": "array", "items": { "type": "string" } },
+        "dc": { "type": "string" },
+        "port": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "strategy": { "type": "string", "enum": ["lowest_rtt", "ordered"], "default": "lowest_rtt" },
+        "warm_standby": { "type": "boolean", "default": true }
+      }
+    },
+    "ProxyListener": {
+      "type": "object",
+      "required": ["listen"],
+      "not": { "required": ["default_pool", "default_action"] },
+      "properties": {
+        "listen": { "type": "string", "minLength": 1 },
+        "default_pool": { "type": "string" },
+        "default_action": { "type": "string", "enum": ["direct", "deny"] },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["domains"],
+            "properties": {
+              "pool": { "type": "string" },
+              "action": { "type": "string", "enum": ["direct", "deny"] },
+              "domains": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    "FirewallRuleBase": {
+      "type": "object",
+      "required": ["proto"],
+      "properties": {
+        "port": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "integer", "minimum": 0, "maximum": 65535 }
+          ]
+        },
+        "code": { "type": "string" },
+        "proto": { "type": "string", "enum": ["any", "tcp", "udp", "icmp"] },
+        "host": { "type": "string" },
+        "group": { "type": "string" },
+        "groups": { "type": "array", "items": { "type": "string" } },
+        "cidr": { "type": "string" },
+        "local_cidr": { "type": "string" },
+        "ca_name": { "type": "string" },
+        "ca_sha": { "type": "string" }
+      }
+    },
+    "FirewallInboundRule": {
+      "allOf": [
+        { "$ref": "#/$defs/FirewallRuleBase" },
+        {
+          "properties": {
+            "exit_nat_only": { "type": "boolean" }
+          }
+        }
+      ]
+    },
+    "FirewallOutboundRule": {
+      "allOf": [
+        { "$ref": "#/$defs/FirewallRuleBase" },
+        {
+          "not": { "required": ["exit_nat_only"] }
+        }
+      ]
+    },
+    "TopologyYaml": {
+      "type": "object",
+      "description": "Declarative Control Plane topology.yaml schema (controlplane/schema.go).",
+      "required": ["version", "network", "nodes"],
+      "properties": {
+        "version": { "type": "integer", "const": 1 },
+        "rev": { "type": "integer", "minimum": 0 },
+        "network": {
+          "type": "object",
+          "required": ["name", "cidr"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "cidr": { "type": "string", "minLength": 1 },
+            "dns_domain": { "type": "string", "default": "mesh" },
+            "default_mtu": { "type": "integer", "minimum": 500, "maximum": 8937 },
+            "low_mtu": { "type": "integer", "minimum": 500, "maximum": 8937 },
+            "mobile_mtu": { "type": "integer", "minimum": 500, "maximum": 8937 },
+            "cipher": { "type": "string", "enum": ["aes", "chachapoly"] },
+            "cert_duration": { "$ref": "#/$defs/Duration" },
+            "ca_cert": { "type": "string" },
+            "extra_ca_certs": { "type": "array", "items": { "type": "string" } },
+            "sub_ca_cert": { "type": "string" },
+            "sub_ca_key": { "type": "string" },
+            "signing_key": { "type": "string" },
+            "revoked_fingerprints": { "type": "array", "items": { "type": "string" } },
+            "ipv6_disabled": { "type": "boolean" },
+            "preferred_ranges": { "type": "array", "items": { "type": "string" } },
+            "serve_deny_cidrs": { "type": "array", "items": { "type": "string" } },
+            "isolated_exit_cidrs": { "type": "array", "items": { "type": "string" } },
+            "isolated_exit_allowed_targets": { "type": "array", "items": { "type": "string" } },
+            "isolated_exit_deny_cidrs": { "type": "array", "items": { "type": "string" } },
+            "phone_vpn": {
+              "type": "object",
+              "properties": {
+                "pool_cidr": { "type": "string" },
+                "admin_groups": { "type": "array", "items": { "type": "string" } },
+                "default_ttl": { "$ref": "#/$defs/Duration" },
+                "state_file": { "type": "string" },
+                "exit_group": { "type": "string" },
+                "exits": { "type": "array", "items": { "type": "string" } },
+                "issuer_cert": { "type": "string" },
+                "issuer_key": { "type": "string" },
+                "root_ca_cert": { "type": "string" },
+                "peer_ca_cert": { "type": "string" }
+              }
+            },
+            "control_plane": {
+              "type": "object",
+              "properties": {
+                "mesh_url": { "type": "string" },
+                "bootstrap_url": { "type": "string" },
+                "public_key": { "type": "string" }
+              }
+            }
+          }
+        },
+        "defaults": {
+          "type": "object",
+          "properties": {
+            "pki_layout": { "type": "string", "enum": ["", "docker", "linux", "macos", "windows"] },
+            "pki_dir": { "type": "string" },
+            "tun_dev": { "type": "string" },
+            "tx_queue": { "type": "integer", "minimum": 0 },
+            "drop_local_broadcast": { "type": "boolean" },
+            "drop_multicast": { "type": "boolean" },
+            "listen": {
+              "type": "object",
+              "properties": {
+                "read_buffer": { "type": "integer", "minimum": 0 },
+                "write_buffer": { "type": "integer", "minimum": 0 },
+                "routines": { "type": "integer", "minimum": 0 }
+              }
+            },
+            "lighthouse": { "$ref": "#/$defs/TopologyLighthouse" },
+            "relay": {
+              "type": "object",
+              "properties": {
+                "use_relays": { "type": "boolean" },
+                "use_map": { "type": "boolean" },
+                "use_chains": { "type": "boolean" }
+              }
+            },
+            "punchy": {
+              "type": "object",
+              "properties": {
+                "punch": { "type": "boolean" },
+                "respond": { "type": "boolean" },
+                "delay": { "$ref": "#/$defs/Duration" },
+                "respond_delay": { "$ref": "#/$defs/Duration" }
+              }
+            },
+            "handshakes": {
+              "type": "object",
+              "properties": {
+                "try_interval": { "$ref": "#/$defs/Duration" },
+                "retries": { "type": "integer", "minimum": 1 },
+                "cached_packets": { "type": "integer" }
+              }
+            },
+            "timers": { "$ref": "#/$defs/TopologyTimers" },
+            "firewall_conntrack": {
+              "type": "object",
+              "properties": {
+                "tcp_timeout": { "$ref": "#/$defs/Duration" },
+                "udp_timeout": { "$ref": "#/$defs/Duration" },
+                "default_timeout": { "$ref": "#/$defs/Duration" }
+              }
+            },
+            "status_port": { "$ref": "#/$defs/Port" },
+            "stats": { "$ref": "#/$defs/TopologyStats" },
+            "logging": {
+              "type": "object",
+              "properties": {
+                "level": { "type": "string", "enum": ["trace", "debug", "info", "warn", "error", "fatal", "panic"] },
+                "format": { "type": "string", "enum": ["text", "json"] }
+              }
+            },
+            "mesh_dns": { "$ref": "#/$defs/TopologyMeshDNS" },
+            "raw_overrides": { "type": "object" }
+          }
+        },
+        "profiles": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/TopologyNodeOrProfile" }
+        },
+        "exit_groups": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["exits"],
+            "properties": {
+              "label": { "type": "string" },
+              "exits": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+            }
+          }
+        },
+        "domain_routes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DomainRoute" }
+        },
+        "firewall_policies": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "outbound_action": { "type": "string", "enum": ["drop", "reject"] },
+              "inbound_action": { "type": "string", "enum": ["drop", "reject"] },
+              "exit_nat_only_default": { "type": "boolean" },
+              "inbound": { "type": "array", "items": { "$ref": "#/$defs/FirewallInboundRule" } },
+              "outbound": { "type": "array", "items": { "$ref": "#/$defs/FirewallOutboundRule" } }
+            }
+          }
+        },
+        "proxy_routers": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/TopologyProxyRouter" }
+        },
+        "pair_mtu": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["nodes", "mtu"],
+            "properties": {
+              "nodes": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "string" } },
+              "mtu": { "type": "integer", "minimum": 500, "maximum": 65535 }
+            }
+          }
+        },
+        "relay_chains": {
+          "type": "array",
+          "items": { "type": "array", "minItems": 2, "items": { "type": "string" } }
+        },
+        "nodes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "allOf": [
+              { "$ref": "#/$defs/TopologyNodeOrProfile" },
+              {
+                "required": ["id", "name", "vpn_ip"],
+                "properties": {
+                  "id": { "type": "string", "minLength": 1 },
+                  "name": { "type": "string", "minLength": 1 },
+                  "vpn_ip": { "type": "string", "minLength": 1 },
+                  "profile": { "type": "string" },
+                  "profiles": { "type": "array", "items": { "type": "string" } },
+                  "offline": { "type": "boolean" },
+                  "revoked": { "type": "boolean" },
+                  "revoked_cert_sha": { "type": "array", "items": { "type": "string" } },
+                  "public_endpoints": { "type": "array", "items": { "type": "string" } },
+                  "lan_endpoints": { "type": "array", "items": { "type": "string" } },
+                  "advertise_addrs": { "type": "array", "items": { "type": "string" } },
+                  "sync_with": { "type": "array", "items": { "type": "string" } }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "TopologyLighthouse": {
+      "type": "object",
+      "properties": {
+        "interval": { "type": "integer", "minimum": 0 },
+        "roster_group": { "type": "string" },
+        "roster_cache": { "type": "string" },
+        "link_report_interval": { "$ref": "#/$defs/Duration" },
+        "map_push_interval": { "$ref": "#/$defs/Duration" }
+      }
+    },
+    "TopologyTimers": {
+      "type": "object",
+      "properties": {
+        "path_probe_interval": { "$ref": "#/$defs/Duration" },
+        "path_probe_margin": { "$ref": "#/$defs/Duration" },
+        "path_probe_spread": { "type": "integer", "minimum": 0 },
+        "bulk_probe_gate": { "type": "boolean" },
+        "bulk_probe_interval": { "$ref": "#/$defs/Duration" },
+        "relay_direct_retry_interval": { "$ref": "#/$defs/Duration" },
+        "rehandshake_interval": { "$ref": "#/$defs/Duration" }
+      }
+    },
+    "TopologyStats": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "port": { "$ref": "#/$defs/Port" },
+        "path": { "type": "string" },
+        "namespace": { "type": "string" },
+        "subsystem": { "type": "string" },
+        "interval": { "$ref": "#/$defs/Duration" }
+      }
+    },
+    "TopologyMeshDNS": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "listen": { "type": "string" },
+        "domain": { "type": "string" },
+        "upstreams": { "type": "array", "items": { "type": "string" } },
+        "min_ttl": { "$ref": "#/$defs/Duration" },
+        "max_ttl": { "$ref": "#/$defs/Duration" },
+        "host_ttl": { "$ref": "#/$defs/Duration" }
+      }
+    },
+    "TopologyProxyRouter": {
+      "type": "object",
+      "properties": {
+        "mark": { "$ref": "#/$defs/Mark" },
+        "max_conns": { "type": "integer", "minimum": 0 },
+        "dial_timeout": { "$ref": "#/$defs/Duration" },
+        "idle_timeout": { "$ref": "#/$defs/Duration" },
+        "failure_cooldown": { "$ref": "#/$defs/Duration" },
+        "allow_cidrs": { "type": "array", "items": { "type": "string" } },
+        "deny_cidrs": { "type": "array", "items": { "type": "string" } },
+        "pools": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/ProxyPool" }
+        },
+        "listeners": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/ProxyListener" }
+        }
+      }
+    },
+    "TopologyNodeOrProfile": {
+      "type": "object",
+      "not": { "required": ["port", "uplinks"] },
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["lighthouse", "front", "relay", "exit", "server", "desktop", "phone", "container", "worker"]
+        },
+        "platform": { "type": "string" },
+        "dc": { "type": "string" },
+        "groups": { "type": "array", "items": { "type": "string" } },
+        "cert_subnets": { "type": "array", "items": { "type": "string" } },
+        "pki_layout": { "type": "string", "enum": ["", "docker", "linux", "macos", "windows"] },
+        "pki_dir": { "type": "string" },
+        "cert_file_prefix": { "type": "string" },
+        "use_extra_cas": { "type": "boolean" },
+        "issuer_cert": { "type": "string" },
+        "tun_dev": { "type": "string" },
+        "mtu": { "type": "integer", "minimum": 500, "maximum": 8937 },
+        "low_mtu": { "type": "boolean" },
+        "tx_queue": { "type": "integer", "minimum": 0 },
+        "drop_local_broadcast": { "type": "boolean" },
+        "drop_multicast": { "type": "boolean" },
+        "listen": {
+          "type": "object",
+          "properties": {
+            "read_buffer": { "type": "integer", "minimum": 0 },
+            "write_buffer": { "type": "integer", "minimum": 0 },
+            "routines": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "bind_host": { "type": "string" },
+        "port": { "$ref": "#/$defs/Port" },
+        "uplinks": {
+          "type": "array",
+          "maxItems": 4,
+          "items": { "$ref": "#/$defs/Uplink" }
+        },
+        "hide_private": { "type": "boolean" },
+        "nodirect_cidrs": { "type": "array", "items": { "type": "string" } },
+        "nodirect_hide_local": { "type": "boolean" },
+        "am_lighthouse": { "type": "boolean" },
+        "nobootstrap": { "type": "boolean" },
+        "lighthouse": { "$ref": "#/$defs/TopologyLighthouse" },
+        "am_relay": { "type": "boolean" },
+        "use_relays": { "type": "boolean" },
+        "relays": { "type": "array", "items": { "type": "string" } },
+        "use_map": { "type": "boolean" },
+        "use_chains": { "type": "boolean" },
+        "timers": { "$ref": "#/$defs/TopologyTimers" },
+        "handshakes": {
+          "type": "object",
+          "properties": {
+            "try_interval": { "$ref": "#/$defs/Duration" },
+            "retries": { "type": "integer", "minimum": 1 },
+            "cached_packets": { "type": "integer" }
+          }
+        },
+        "punchy": {
+          "type": "object",
+          "properties": {
+            "punch": { "type": "boolean" },
+            "respond": { "type": "boolean" },
+            "delay": { "$ref": "#/$defs/Duration" },
+            "respond_delay": { "$ref": "#/$defs/Duration" }
+          }
+        },
+        "firewall_conntrack": {
+          "type": "object",
+          "properties": {
+            "tcp_timeout": { "$ref": "#/$defs/Duration" },
+            "udp_timeout": { "$ref": "#/$defs/Duration" },
+            "default_timeout": { "$ref": "#/$defs/Duration" }
+          }
+        },
+        "exit_nat": {
+          "type": "object",
+          "properties": {
+            "mode": { "type": "string", "enum": ["internet", "lan"] },
+            "mark": { "$ref": "#/$defs/Mark" },
+            "mtu": { "type": "integer", "minimum": 0, "maximum": 8937 },
+            "allow_cidrs": { "type": "array", "items": { "type": "string" } },
+            "deny_cidrs": { "type": "array", "items": { "type": "string" } },
+            "isolated_deny_cidrs": { "type": "array", "items": { "type": "string" } },
+            "max_tcp_conns": { "type": "integer", "minimum": 0 },
+            "max_udp_sessions": { "type": "integer", "minimum": 0 },
+            "tcp_dial_timeout": { "$ref": "#/$defs/Duration" },
+            "tcp_idle_timeout": { "$ref": "#/$defs/Duration" },
+            "udp_idle_timeout": { "$ref": "#/$defs/Duration" },
+            "icmp_enabled": { "type": "boolean" }
+          }
+        },
+        "egress_proxy": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "port": { "$ref": "#/$defs/Port" },
+            "allow_socks5": { "type": "boolean" },
+            "allow_http_connect": { "type": "boolean" },
+            "mark": { "$ref": "#/$defs/Mark" },
+            "allow_cidrs": { "type": "array", "items": { "type": "string" } },
+            "deny_cidrs": { "type": "array", "items": { "type": "string" } },
+            "max_conns": { "type": "integer", "minimum": 0 },
+            "dial_timeout": { "$ref": "#/$defs/Duration" },
+            "idle_timeout": { "$ref": "#/$defs/Duration" }
+          }
+        },
+        "proxy_router": { "type": "string" },
+        "proxy_router_override": { "$ref": "#/$defs/TopologyProxyRouter" },
+        "exit_client": {
+          "type": "object",
+          "properties": {
+            "default_enabled": { "type": "boolean" },
+            "exit_group": { "type": "string" },
+            "exits": { "type": "array", "items": { "type": "string" } },
+            "pin_manual_exit": { "type": "boolean" },
+            "auto_failover": { "type": "boolean" },
+            "auto_failback": { "type": "boolean" },
+            "failover_interval": { "$ref": "#/$defs/Duration" },
+            "failover_threshold": { "type": "integer", "minimum": 1 },
+            "standby_warmup_interval": { "$ref": "#/$defs/Duration" },
+            "standby_warmup_count": { "type": "integer", "minimum": 0, "maximum": 3 },
+            "split_routes": { "type": "array", "items": { "$ref": "#/$defs/SplitRoute" } }
+          }
+        },
+        "vpn_panel": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "listen": { "type": "string" },
+            "state_dir": { "type": "string" },
+            "always_on": { "type": "boolean" },
+            "dns": { "type": "array", "items": { "type": "string" } },
+            "bypass_cidrs": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "phone_issuer": { "type": "boolean" },
+        "phone_vpn": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "pool_cidr": { "type": "string" },
+            "admin_groups": { "type": "array", "items": { "type": "string" } },
+            "default_ttl": { "$ref": "#/$defs/Duration" },
+            "state_file": { "type": "string" },
+            "exit_group": { "type": "string" },
+            "exits": { "type": "array", "items": { "type": "string" } },
+            "issuer_cert": { "type": "string" },
+            "issuer_key": { "type": "string" },
+            "root_ca_cert": { "type": "string" },
+            "peer_ca_cert": { "type": "string" }
+          }
+        },
+        "mesh_dns": { "$ref": "#/$defs/TopologyMeshDNS" },
+        "firewall_policies": { "type": "array", "items": { "type": "string" } },
+        "firewall_inbound": { "type": "array", "items": { "$ref": "#/$defs/FirewallInboundRule" } },
+        "firewall_outbound": { "type": "array", "items": { "$ref": "#/$defs/FirewallOutboundRule" } },
+        "firewall_replace_outbound": { "type": "boolean" },
+        "status_port": { "$ref": "#/$defs/Port" },
+        "stats": { "$ref": "#/$defs/TopologyStats" },
+        "logging": {
+          "type": "object",
+          "properties": {
+            "level": { "type": "string", "enum": ["trace", "debug", "info", "warn", "error", "fatal", "panic"] },
+            "format": { "type": "string", "enum": ["text", "json"] }
+          }
+        },
+        "raw_overrides": { "type": "object" }
+      }
+    }
+  }
+}

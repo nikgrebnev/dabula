@@ -1,0 +1,69 @@
+# Scenario 01: Minimal Cross-Region Mesh — Node B (de-fra-1)
+# Overlay IP: 10.100.0.12/24
+
+pki:
+  ca: /etc/nebula/ca.crt
+  cert: /etc/nebula/de-fra-1.crt
+  key: /etc/nebula/de-fra-1.key
+
+static_host_map:
+  "10.100.0.1": ["198.51.100.10:4242"]
+
+lighthouse:
+  am_lighthouse: false
+  interval: 60
+  hosts:
+    - "10.100.0.1"
+  link_report_interval: 15s
+
+listen:
+  host: 0.0.0.0
+  port: 4242
+  read_buffer: 4194304
+  write_buffer: 4194304
+
+punchy:
+  punch: true
+  respond: true
+
+tun:
+  disabled: false
+  dev: nebula0
+  mtu: 1380
+  tx_queue: 5000
+
+timers:
+  path_probe_interval: 30s
+  path_probe_margin: 10ms
+
+status:
+  listen: 127.0.0.1:4280
+
+logging:
+  level: info
+  format: text
+
+firewall:
+  outbound_action: drop
+  inbound_action: drop
+  conntrack:
+    tcp_timeout: 12m
+    udp_timeout: 3m
+    default_timeout: 10m
+  outbound:
+    - port: any
+      proto: any
+      host: any
+  inbound:
+    - port: any
+      proto: icmp
+      host: any
+    - port: 22
+      proto: tcp
+      group: ops
+    - port: 5201
+      proto: tcp
+      group: mesh
+    - port: 5201
+      proto: udp
+      group: mesh

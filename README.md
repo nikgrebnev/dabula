@@ -1,189 +1,112 @@
-## What is Nebula?
-Nebula is a scalable overlay networking tool with a focus on performance, simplicity and security.
-It lets you seamlessly connect computers anywhere in the world. Nebula is portable, and runs on Linux, OSX, Windows, iOS, and Android.
-It can be used to connect a small number of computers, but is also able to connect tens of thousands of computers.
+**English** | **[Русский](README.ru.md)** | **[Docs Portal](https://nikgrebnev.github.io/dabula/)** | **[Interactive Constructor](https://nikgrebnev.github.io/dabula/constructor/)** | **[For LLMs (`llms.txt`)](llms.txt)**
 
-Nebula incorporates a number of existing concepts like encryption, security groups, certificates,
-and tunneling.
-What makes Nebula different to existing offerings is that it brings all of these ideas together,
-resulting in a sum that is greater than its individual parts.
+# Dabula
 
-Further documentation can be found [here](https://nebula.defined.net/docs/).
+**Dabula** is a production-hardened, high-resilience fork of [Slack Nebula](https://github.com/slackhq/nebula) (`github.com/nikgrebnev/dabula`, branch `main` == `dabula/v1.12` tracking upstream `slackhq/nebula`). It keeps Nebula's zero-trust PKI identity, Noise `IX` encryption, and identity-based firewall inside a single zero-C static `nebula` binary—while adding everything needed to survive DPI/TSPU cuts, multi-WAN links, zero-root container exits, desktop killswitches, mobile fleets, and post-quantum migration.
 
-You can read more about Nebula [here](https://medium.com/p/884110a5579).
+---
 
-You can also join the NebulaOSS Slack group [here](https://join.slack.com/t/nebulaoss/shared_invite/zt-39pk4xopc-CUKlGcb5Z39dQ0cK1v7ehA).
+## Why Dabula (Additions Over Upstream Nebula)
 
-## Documentation
+- **Embedded Zero-DB Control Plane & 4-Tab Web Constructor (`control_plane:`):** Manages fleet topology in `topology.yaml` (`defaults -> profiles -> nodes`) with pre-save `nebula -test` validation, structural YAML diff, atomic `history/rev-NNNN.yaml` rollback, loopback/mesh-isolated Admin API (`X-Dabula-Admin-Token`), and a separate token-gated `bootstrap_listen` enrollment contour (`install.sh` / `install.ps1` / `docker-compose.yml`).
+- **45s Dead Man's Switch Live Sync (`sync_agent:`):** Polls `Ed25519`-signed config bundles and guards structural updates with `last_known_good.yml` + `pending_rollback.json`—automatically rolling back if Control Plane reachability fails within 45 seconds or on crash-restart across Docker, `systemd`, and `launchd`.
+- **In-Mesh Sub-CA Auto-Renewal:** Rotates node keys locally and renews certificates in-mesh via `X25519` or `ECDSA P-256` Proof-of-Possession, keeping Root CA private keys completely offline.
+- **Multi-Uplink Failover & 32 KB Anti-DPI Probing (`listen.uplinks`, `bulk_probe_gate`):** Opens up to 4 independent UDP sockets (`port: 0` anti-DPI 5-tuples or Linux `SO_MARK` multi-WAN routing), discovers external NAT mappings via `HostWhoami`, measures RTT/loss continuously, and runs staggered 32 KB `TestRequest` bursts (`30 x 1152B`) to exclude 5-tuples cut at ~16 KB by DPI/TSPU.
+- **2-Hop Relay Chains & `"PNCH"` Direct Recovery:** Lighthouses collect `link_report_interval` metrics and push compact link maps (`map_push_interval`) for 1-hop (`use_map`) and 2-hop (`chain_peers` + `use_chains`) detours, while `relay_direct_retry_interval` coordinates non-disruptive `"PNCH"` hole punching back to direct UDP.
+- **Embedded gVisor Exit NAT & Peer Isolation (`exit_nat`, `exit_client`, `isolated_exit_cidrs`):** Userspace L3/L4 NAT inside unprivileged/distroless containers (zero `ip_forward` or `iptables`), bidirectional MSS clamping, honest TCP `RST`, strict Active-Standby `exit_client` failover with standby tunnel warm-up, `isolated_exit_cidrs` lateral isolation, and `exit_nat_only` inbound rules.
+- **Desktop VPN Panel & macOS Killswitch (`vpn_panel`, `phone_vpn`):** Loopback-hardened UI + `nebula ctl vpn-*` CLI with CSRF protection, fail-closed macOS PF killswitch (`ProcessType=Interactive`, `Nice=-10`), Always-On zero-leak restart, `-vpn-restore` recovery, split routing, Sub-CA phone QR issuance, and `dabula1:` / `dabula://` profile import.
+- **Egress Proxy & Proxy Router (`egress_proxy`, `proxy_router`):** Overlay-bound SOCKS5 TCP CONNECT + HTTP CONNECT server with double SSRF protection paired with a local domain-suffix router supporting `lowest_rtt`/`ordered` pools and `warm_standby`.
+- **Opt-in Split-DNS (`mesh_dns:`):** Local `*.mesh` resolver that never edits `/etc/resolv.conf` and injects TTL-bounded `/32`/`/128` dynamic `domain_routes` into `exit_client`.
+- **Post-Quantum Hybrid KEM & FEC Handshakes:** v2 hybrid and pure-PQ suites (`Ed25519-MLKEM768-MLDSA65`, `P384-MLKEM1024-MLDSA87`, `MLKEM1024-MLDSA87`) fragmented into `<= 1200 B` packets protected by systematic Cauchy Reed-Solomon FEC over `GF(2^8)`.
+- **Bilingual Web UIs (EN / RU):** Built-in Control Plane, `vpn_panel`, `/map`, `/status`, and the standalone constructor include an **EN / RU** language switcher in the header (`?lang=ru|en`, persisted in `localStorage`).
+- **Companion Android Client:** Multi-network mobile VPN client at **[nikgrebnev/dabula-android](https://github.com/nikgrebnev/dabula-android)** ([Latest Releases](https://github.com/nikgrebnev/dabula-android/releases/latest)) with `dabula1:` QR onboarding.
 
-In-tree guides for additional features in this branch:
+---
 
-- [Declarative Control Plane, Live Sync & Split-DNS](docs/control-plane.md) — single-binary YAML Control Plane, `Ed25519`-signed config sync with 45s Dead Man's Switch rollback, in-mesh certificate renewal, `*.mesh` split-DNS, and 1-command bootstrap.
-- [Userspace Exit NAT (`exit_nat`)](docs/exit-nat.md) — embedded gVisor L3/L4 NAT exit gateway, default-exit vs LAN-only gateway modes, MTU/MSS handling, and observability.
-- [Local Web Control Panel (`vpn_panel`) & CLI (`nebula ctl vpn-*`)](docs/vpn-panel.md) — Active-Standby `exit_client` control, split routing, fail-closed macOS PF killswitch & interface switching, Always-On restart, and HTTP JSON API.
-- [Fragmented Handshakes](docs/fragmented-handshakes.md) — wire format and operational guide for fragmented Nebula handshakes over constrained-MTU paths.
+## Visual Preview
 
-### Dabula Control Plane & Node Capabilities
+| Control Plane — Topology & Fleet | Interactive Mesh Map (`/map`) |
+| --- | --- |
+| [![Control Plane Topology & Fleet](docs/assets/cp-topology-fleet.png)](docs/en/control-plane.md) | [![Mesh Map Graph](docs/assets/mesh-map-graph.png)](docs/en/transport-and-tuning.md) |
+| **Desktop VPN Panel (`vpn_panel`)** | **Standalone Config Constructor (EN)** |
+| [![Desktop VPN Panel](docs/assets/vpn-panel-main.png)](docs/en/exit-and-vpn-panel.md) | [![Standalone Interactive Config Constructor](docs/assets/constructor-en.png)](docs/en/constructor.md) |
 
-- **Single-binary YAML Control Plane (`control_plane:`):** manages fleet topology in `topology.yaml` with atomic `history/rev-NNNN.yaml` snapshots and zero external database, embeds a 4-tab Web Constructor UI, and enforces a loopback/mesh-only Admin API alongside an optional token-gated Bootstrap & Binary Mirror contour.
-- **Live Config Sync (`sync_agent:`):** polls `Ed25519`-signed config bundles and guards structural updates with a crash-safe 45s Dead Man's Switch rollback (`last_known_good.yml` / `pending_rollback.json`) across Docker, `systemd`, and `launchd`.
-- **In-Mesh Certificate Auto-Renewal:** rotates node keys locally and renews certificates in-mesh using X25519 or ECDSA P-256 Proof-of-Possession, with Sub-CA support so root CA keys can stay offline.
-- **Opt-in Split-DNS (`mesh_dns:`):** local `*.mesh` resolver that never modifies host `/etc/resolv.conf` and drives dynamic TTL-bounded domain routes (`direct`, `exit_group`, or `exit_ip`).
-- **1-Command Bootstrap & Desktop Import:** local `-keygen` keypair generation, atomic `-enroll-apply` provisioning, SHA-256 verified one-command host enrollment, and `dabula1:` / `dabula://` profile import in `vpn_panel`.
+---
 
-### Dabula Android Client
-
-Looking for the companion multi-network Android VPN client built on [`mobile/`](mobile/README.md)?
-
-- Source & setup: **[nikgrebnev/dabula-android](https://github.com/nikgrebnev/dabula-android)**
-- APK downloads: **[Latest Releases](https://github.com/nikgrebnev/dabula-android/releases/latest)**
-
-## Supported Platforms
-
-#### Desktop and Server
-
-Check the [releases](https://github.com/slackhq/nebula/releases/latest) page for downloads or see the [Distribution Packages](https://github.com/slackhq/nebula#distribution-packages) section.
-
-- Linux - 64 and 32 bit, arm, and others
-- Windows
-- MacOS
-- Freebsd
-
-#### Distribution Packages
-
-- [Arch Linux](https://archlinux.org/packages/extra/x86_64/nebula/)
-    ```sh
-    sudo pacman -S nebula
-    ```
-
-- [Fedora Linux](https://src.fedoraproject.org/rpms/nebula)
-    ```sh
-    sudo dnf install nebula
-    ```
-
-- [Debian Linux](https://packages.debian.org/source/stable/nebula)
-    ```sh
-    sudo apt install nebula
-    ```
-
-- [Alpine Linux](https://pkgs.alpinelinux.org/packages?name=nebula)
-    ```sh
-    sudo apk add nebula
-    ```
-
-- [macOS Homebrew](https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/n/nebula.rb)
-    ```sh
-    brew install nebula
-    ```
-
-- [Docker](https://hub.docker.com/r/nebulaoss/nebula)
-    ```sh
-    docker pull nebulaoss/nebula
-    ```
-
-#### Mobile ([source code](https://github.com/DefinedNet/mobile_nebula))
-
-- [iOS](https://apps.apple.com/us/app/mobile-nebula/id1509587936?itsct=apps_box&amp;itscg=30200)
-- [Android](https://play.google.com/store/apps/details?id=net.defined.mobile_nebula&pcampaignid=pcampaignidMKT-Other-global-all-co-prtnr-py-PartBadge-Mar2515-1)
-
-## Technical Overview
-
-Nebula is a mutually authenticated peer-to-peer software-defined network based on the [Noise Protocol Framework](https://noiseprotocol.org/).
-Nebula uses certificates to assert a node's IP address, name, and membership within user-defined groups.
-Nebula's user-defined groups allow for provider agnostic traffic filtering between nodes.
-Discovery nodes (aka lighthouses) allow individual peers to find each other and optionally use UDP hole punching to establish connections from behind most firewalls or NATs.
-Users can move data between nodes in any number of cloud service providers, datacenters, and endpoints, without needing to maintain a particular addressing scheme.
-
-Nebula uses Elliptic-curve Diffie-Hellman (`ECDH`) key exchange and `AES-256-GCM` in its default configuration.
-
-Nebula was created to provide a mechanism for groups of hosts to communicate securely, even across the internet, while enabling expressive firewall definitions similar in style to cloud security groups.
-
-## Getting started (quickly)
-
-**Don't want to manage your own PKI and lighthouses?** [Managed Nebula](https://www.defined.net/) from Defined Networking handles all of this for you.
-
-To set up a Nebula network, you'll need:
-
-#### 1. The [Nebula binaries](https://github.com/slackhq/nebula/releases) or [Distribution Packages](https://github.com/slackhq/nebula#distribution-packages) for your specific platform. Specifically you'll need `nebula-cert` and the specific nebula binary for each platform you use.
-
-#### 2. (Optional, but you really should..) At least one discovery node with a routable IP address, which we call a lighthouse.
-
-Nebula lighthouses allow nodes to find each other, anywhere in the world. A lighthouse is the only node in a Nebula network whose IP should not change. Running a lighthouse requires very few compute resources, and you can easily use the least expensive option from a cloud hosting provider. If you're not sure which provider to use, a number of us have used $6/mo [DigitalOcean](https://digitalocean.com) droplets as lighthouses.
-
-Once you have launched an instance, ensure that Nebula udp traffic (default port udp/4242) can reach it over the internet.
-
-#### 3. A Nebula certificate authority, which will be the root of trust for a particular Nebula network.
+## 60-Second Quickstart
 
 ```sh
-./nebula-cert ca -name "Myorganization, Inc"
+# 1. Build statically (Go, CGO_ENABLED=0) or download from GitHub Releases
+git clone https://github.com/nikgrebnev/dabula.git && cd dabula
+CGO_ENABLED=0 make bin
+
+# 2. Generate offline Root CA + node certificates (never copy ca.key to nodes)
+./nebula-cert ca -name "example-mesh" -out-crt ca.crt -out-key ca.key
+./nebula-cert sign -ca-crt ca.crt -ca-key ca.key -name "eu-fi-1" -ip "10.100.0.1/24" -groups "mesh,lighthouses"
+./nebula-cert sign -ca-crt ca.crt -ca-key ca.key -name "ru-msk-1" -ip "10.100.0.11/24" -groups "mesh,ops"
+
+# 3. Validate and run using a scenario config (see examples/scenarios/01-minimal-mesh/)
+sudo ./nebula -test -config examples/scenarios/01-minimal-mesh/node-a.yml
+sudo ./nebula -config examples/scenarios/01-minimal-mesh/node-a.yml
 ```
 
-This will create files named `ca.key` and `ca.cert` in the current directory. The `ca.key` file is the most sensitive file you'll create, because it is the key used to sign the certificates for individual nebula nodes/hosts. Please store this file somewhere safe, preferably with strong encryption.
+For full step-by-step setup, `systemd`/`LaunchDaemon` units, and diagnostics, read the **[5-Minute Quickstart](docs/en/quickstart.md)**.
 
-**Be aware!** By default, certificate authorities have a 1-year lifetime before expiration. See [this guide](https://nebula.defined.net/docs/guides/rotating-certificate-authority/) for details on rotating a CA.
+---
 
-#### 4. Nebula host keys and certificates generated from that certificate authority
+## Documentation Map
 
-This assumes you have four nodes, named lighthouse1, laptop, server1, host3. You can name the nodes any way you'd like, including FQDN. You'll also need to choose IP addresses and the associated subnet. In this example, we are creating a nebula network that will use 192.168.100.x/24 as its network range. This example also demonstrates nebula groups, which can later be used to define traffic rules in a nebula network.
-```sh
-./nebula-cert sign -name "lighthouse1" -ip "192.168.100.1/24"
-./nebula-cert sign -name "laptop" -ip "192.168.100.2/24" -groups "laptop,home,ssh"
-./nebula-cert sign -name "server1" -ip "192.168.100.9/24" -groups "servers"
-./nebula-cert sign -name "host3" -ip "192.168.100.10/24"
-```
+### Core & Feature Guides (`docs/en/`)
 
-By default, host certificates will expire 1 second before the CA expires. Use the `-duration` flag to specify a shorter lifetime.
+| Guide | Covers |
+| --- | --- |
+| [5-Minute Quickstart](docs/en/quickstart.md) | Install/build, PKI, 3-node mesh, `/status` & `/map`, `systemd` & macOS `LaunchDaemon` (`ProcessType=Interactive`). |
+| [Architecture Overview](docs/en/architecture.md) | `listen.uplinks`, 32 KB `bulk_probe_gate`, 2-hop relay chains, gVisor `exit_nat`, dual-contour Control Plane, PQC FEC. |
+| [10 Real-World Scenarios](docs/en/scenarios.md) | Complete copy-paste architectures from minimal BBR mesh to Control Plane fleets and PQC. |
+| [Config Constructors](docs/en/constructor.md) | Embedded 4-tab Control Plane Web UI + offline browser generator ([`docs/constructor/index.html`](docs/constructor/index.html)). |
+| [Control Plane, Live Sync & Split-DNS](docs/en/control-plane.md) | `topology.yaml` 3-layer inheritance, 45s Dead Man's Switch, Sub-CA in-mesh renewal, `mesh_dns`, 1-command bootstrap. |
+| [Exit NAT, Isolated Exits & VPN Panel](docs/en/exit-and-vpn-panel.md) | gVisor `exit_nat`, `exit_client`, `isolated_exit_cidrs`, `vpn_panel`, macOS PF killswitch, `phone_vpn` QR + `dabula-android`. |
+| [Egress Proxy & Proxy Router](docs/en/egress-proxy.md) | Overlay-only SOCKS5/HTTP CONNECT `egress_proxy` + local domain-suffix `proxy_router` with standby pools. |
+| [Transport, Multi-WAN, PQC & Tuning](docs/en/transport-and-tuning.md) | Multi-uplink failover, `HostWhoami`, 2-hop `chain_peers`, Reed-Solomon `GF(2^8)` FEC, Linux BBR/offload tuning. |
+| [Configuration Reference](docs/en/config-reference.md) | Exhaustive YAML stanza reference, `SIGHUP` hot-reload matrix, and startup validation invariants (also see [`examples/config.yml`](examples/config.yml)). |
+| [CLI & HTTP / Metrics API](docs/en/cli-and-api.md) | `nebula`, `nebula ctl`, `nebula-cert`, `nebula-service`, `/status`, `/map`, `/api/cp/*`, `/api/vpn/*`, Prometheus metrics. |
+| [Troubleshooting & Diagnostics](docs/en/troubleshooting.md) | Single-stream CUBIC vs `-P 5`/BBR diagnosis, 16 KB DPI cutoffs, relay stickiness, macOS PF `-vpn-restore`. |
 
-#### 5. Configuration files for each host
+### Copy-Paste Scenarios (`examples/scenarios/`) & Tools
 
-Download a copy of the nebula [example configuration](https://github.com/slackhq/nebula/blob/master/examples/config.yml).
+| Resource | Purpose |
+| --- | --- |
+| [`01-minimal-mesh`](examples/scenarios/01-minimal-mesh/) | 3-node cross-region mesh with BBR + `fq` and socket buffer tuning |
+| [`02-anti-dpi-multiport`](examples/scenarios/02-anti-dpi-multiport/) | Multi-port lighthouse + 3x `port: 0` uplinks + 32 KB `bulk_probe_gate` |
+| [`03-multi-wan-linux`](examples/scenarios/03-multi-wan-linux/) | Dual-ISP Linux gateway using `SO_MARK` + `ip rule fwmark` policy routing |
+| [`04-relays-and-chains`](examples/scenarios/04-relays-and-chains/) | Mutual 2-hop `chain_peers`, link maps, `nodirect`, and `"PNCH"` direct recovery |
+| [`05-exit-vpn-gateway`](examples/scenarios/05-exit-vpn-gateway/) | gVisor `exit_nat` gateway + `isolated_exit_cidrs` + `exit_nat_only` + Active-Standby client |
+| [`06-desktop-vpn-panel`](examples/scenarios/06-desktop-vpn-panel/) | macOS/Linux workstation with `vpn_panel`, PF killswitch, Always-On, and split routes |
+| [`07-phone-vpn-subca`](examples/scenarios/07-phone-vpn-subca/) | Constrained Sub-CA (`sign-subca`) + `phone_vpn` QR issuance for `dabula-android` |
+| [`08-egress-proxy-router`](examples/scenarios/08-egress-proxy-router/) | Overlay SOCKS5/HTTP `egress_proxy` + local domain-suffix `proxy_router` |
+| [`09-control-plane-cluster`](examples/scenarios/09-control-plane-cluster/) | Embedded `control_plane`, `topology.yaml` inheritance, `sync_agent`, `mesh_dns` |
+| [`10-pqc-fec-handshakes`](examples/scenarios/10-pqc-fec-handshakes/) | `Ed25519-MLKEM768-MLDSA65` hybrid certs + Cauchy Reed-Solomon FEC handshakes |
+| [`examples/config.yml`](examples/config.yml) | Annotated full reference configuration file |
+| [`docs/constructor/index.html`](docs/constructor/index.html) | Standalone offline/online interactive Config & Topology Constructor |
 
-* On the lighthouse node, you'll need to ensure `am_lighthouse: true` is set.
+### For LLM Agents & Automation
 
-* On the individual hosts, ensure the lighthouse is defined properly in the `static_host_map` section, and is added to the lighthouse `hosts` section.
+- [`llms.txt`](llms.txt) — Concise machine-readable index of Dabula capabilities, invariants, and docs.
+- [`llms-full.txt`](llms-full.txt) — Full-context specification bundle for coding and ops agents.
+- [`docs/llm/cluster-deployment.md`](docs/llm/cluster-deployment.md) — Step-by-step LLM deployment playbook (Russian mirror: [`docs/llm/cluster-deployment.ru.md`](docs/llm/cluster-deployment.ru.md)).
+- [`docs/llm/config-schema.json`](docs/llm/config-schema.json) — Machine-readable JSON schema for Dabula configuration validation.
 
+---
 
-#### 6. Copy nebula credentials, configuration, and binaries to each host
+## Supported Platforms & Build Targets
 
-For each host, copy the nebula binary to the host, along with `config.yml` from step 5, and the files `ca.crt`, `{host}.crt`, and `{host}.key` from step 4.
+- **Desktop & Server:** Linux (x86_64, arm64, arm, 32-bit), macOS (Apple Silicon & Intel), Windows (`nebula-service` via `make service`), FreeBSD.
+- **Build targets:** `CGO_ENABLED=0 make bin` (current host), `make all` (all platforms), `make bin-darwin`, `make bin-windows`, `make fips140` / `make fips140 test` (Go FIPS 140-3 mode with `P256`).
+- **Mobile:** [nikgrebnev/dabula-android](https://github.com/nikgrebnev/dabula-android) (based on `mobile/`).
 
-**DO NOT COPY `ca.key` TO INDIVIDUAL NODES.**
+---
 
-#### 7. Run nebula on each host
+## Repository Layout, Upstream Sync & License Heritage
 
-```sh
-./nebula -config /path/to/config.yml
-```
-
-For more detailed instructions, [find the full documentation here](https://nebula.defined.net/docs/).
-
-## Building Nebula from source
-
-Make sure you have [go](https://go.dev/doc/install) installed and clone this repo. Change to the nebula directory.
-
-To build nebula for all platforms:
-`make all`
-
-To build nebula for a specific platform (ex, Windows):
-`make bin-windows`
-
-See the [Makefile](Makefile) for more details on build targets
-
-## Curve P256 and FIPS 140-3 mode
-
-The default curve used for cryptographic handshakes and signatures is Curve25519. This is the recommended setting for most users. If your deployment has certain compliance requirements, you have the option of creating your CA using `nebula-cert ca -curve P256` to use NIST Curve P256. The CA will then sign certificates using ECDSA P256, and any hosts using these certificates will use P256 for ECDH handshakes.
-
-Nebula can be built to support the [FIPS 140-3](https://go.dev/doc/security/fips140) mode of Go by running either of the following make targets. (This sets GOFIPS140=v1.26.0, which must be done at compile time so that the correct AES-GCM can be used for FIPS 140-3 enforcement mode).
-
-```sh
-make fips140
-make fips140 test
-make release-fips140
-```
-
-This is not the recommended default deployment, but may be useful based on your compliance requirements.
-
-## Credits
-
-Nebula was created at Slack Technologies, Inc by Nate Brown and Ryan Huber, with contributions from Oliver Fross, Alan Lam, Wade Simmons, and Lining Wang.
-
+- **Repository layout:** Primary repository at `https://github.com/nikgrebnev/dabula` (`main` branch), synced with the `dabula/v1.12` fork branch tracking upstream [`slackhq/nebula`](https://github.com/slackhq/nebula).
+- **Credits & License Heritage:** Dabula builds directly on [Slack Nebula](https://github.com/slackhq/nebula) (originally created at Slack Technologies, Inc. by Nate Brown, Ryan Huber, and contributors) under the [MIT License](LICENSE), alongside MIT/Apache-2.0/MPL-heritage Go networking components (including gVisor netstack).

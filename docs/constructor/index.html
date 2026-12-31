@@ -1,0 +1,1962 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dabula Config &amp; Topology Constructor</title>
+<style>
+  :root {
+    --bg: #090d14;
+    --bg-elev: #101723;
+    --bg-card: #141d2c;
+    --bg-input: #0b111c;
+    --bg-code: #070b12;
+    --border: #233046;
+    --border-strong: #324461;
+    --text: #e6edf7;
+    --text-muted: #94a3b8;
+    --text-dim: #64748b;
+    --accent: #38bdf8;
+    --accent-soft: rgba(56, 189, 248, 0.14);
+    --accent-strong: #0ea5e9;
+    --green: #34d399;
+    --green-soft: rgba(52, 211, 153, 0.14);
+    --amber: #fbbf24;
+    --amber-soft: rgba(251, 191, 36, 0.14);
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, 0.16);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Helvetica Neue", Arial, sans-serif;
+  }
+  [data-theme="light"] {
+    --bg: #f4f7fb;
+    --bg-elev: #ffffff;
+    --bg-card: #ffffff;
+    --bg-input: #f8fafc;
+    --bg-code: #0f172a;
+    --border: #dce4ef;
+    --border-strong: #c2cfe0;
+    --text: #0f172a;
+    --text-muted: #475569;
+    --text-dim: #64748b;
+    --accent: #0284c7;
+    --accent-soft: rgba(2, 132, 199, 0.11);
+    --accent-strong: #0369a1;
+    --green: #059669;
+    --green-soft: rgba(5, 150, 105, 0.12);
+    --amber: #b45309;
+    --amber-soft: rgba(217, 119, 6, 0.14);
+    --red: #dc2626;
+    --red-soft: rgba(220, 38, 38, 0.12);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13.5px; line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input, select { font-family: inherit; }
+  button { cursor: pointer; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  /* Header */
+  .topbar {
+    position: sticky; top: 0; z-index: 40;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    min-height: 56px; padding: 8px 18px;
+    background: var(--bg-elev); border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .brand-group { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .brand-mark {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 28px; height: 28px; border-radius: 7px; flex-shrink: 0;
+    background: linear-gradient(135deg, #0284c7, #22d3ee); color: #04101d;
+    font-weight: 800; font-size: 14px; font-family: var(--mono);
+  }
+  .brand-title { font-weight: 700; font-size: 15px; letter-spacing: -0.01em; white-space: nowrap; }
+  .brand-sub { font-size: 12px; color: var(--text-dim); white-space: nowrap; }
+  .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill-btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 11px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
+    background: var(--bg-card); color: var(--text); border: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  .pill-btn:hover { border-color: var(--accent); text-decoration: none; }
+  .seg {
+    display: inline-flex; border-radius: 8px; overflow: hidden;
+    border: 1px solid var(--border); background: var(--bg-input);
+  }
+  .seg button {
+    border: 0; background: transparent; color: var(--text-muted);
+    padding: 5px 10px; font-size: 12px; font-weight: 700;
+  }
+  .seg button.active { background: var(--accent); color: #04101d; }
+  [data-theme="light"] .seg button.active { color: #ffffff; }
+
+  .status-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    border: 1px solid transparent;
+  }
+  .status-pill.valid { background: var(--green-soft); color: var(--green); border-color: rgba(52, 211, 153, 0.35); }
+  .status-pill.warn { background: var(--amber-soft); color: var(--amber); border-color: rgba(251, 191, 36, 0.35); }
+  .status-pill.error { background: var(--red-soft); color: var(--red); border-color: rgba(248, 113, 113, 0.4); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+  /* Preset strip */
+  .presets-section {
+    max-width: 1600px; margin: 0 auto; padding: 12px 18px 4px;
+  }
+  .presets-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    margin-bottom: 8px; flex-wrap: wrap;
+  }
+  .presets-label {
+    font-size: 11px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.08em; color: var(--text-dim);
+  }
+  .presets-grid {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+  }
+  .preset-card {
+    text-align: left; padding: 9px 11px; border-radius: 9px;
+    background: var(--bg-elev); border: 1px solid var(--border); color: var(--text);
+    transition: border-color .14s, background .14s;
+    display: flex; flex-direction: column; gap: 2px; min-width: 0;
+  }
+  .preset-card:hover { border-color: var(--accent); }
+  .preset-card.active {
+    border-color: var(--accent); background: var(--accent-soft);
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+  .preset-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .preset-title { font-weight: 700; font-size: 12.5px; color: var(--text); }
+  .preset-tag {
+    font-family: var(--mono); font-size: 10.5px; padding: 1px 5px; border-radius: 4px;
+    background: var(--bg-input); color: var(--accent); border: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .preset-desc { font-size: 11.5px; color: var(--text-muted); line-height: 1.35; }
+
+  /* Workspace */
+  .workspace {
+    max-width: 1600px; margin: 0 auto; padding: 12px 18px 28px;
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: 14px;
+    align-items: start;
+  }
+  .col-left, .col-right { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .card {
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 10px;
+    padding: 13px 14px; min-width: 0;
+  }
+  .card-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 10px; padding-bottom: 8px; border-bottom: 1px solid var(--border);
+  }
+  .card-title { font-weight: 700; font-size: 13.5px; letter-spacing: -0.01em; }
+  .card-hint { font-size: 11.5px; color: var(--text-dim); }
+
+  /* Form controls */
+  .form-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
+  .form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+  .field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .field label { font-size: 11.5px; font-weight: 600; color: var(--text-muted); }
+  .field input[type="text"],
+  .field input[type="number"],
+  .field select {
+    width: 100%; padding: 6px 8px; border-radius: 6px; font-size: 12.5px;
+    background: var(--bg-input); color: var(--text); border: 1px solid var(--border);
+    outline: none;
+  }
+  .field input:focus, .field select:focus { border-color: var(--accent); }
+  .mono-in { font-family: var(--mono); }
+
+  .toggles-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .chk-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 9px; border-radius: 7px; font-size: 12px; font-weight: 500;
+    background: var(--bg-input); border: 1px solid var(--border); color: var(--text);
+    user-select: none; cursor: pointer;
+  }
+  .chk-pill input { accent-color: var(--accent); margin: 0; }
+
+  /* Node strip */
+  .nodes-toolbar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .btn-sm {
+    padding: 4px 9px; border-radius: 6px; font-size: 11.5px; font-weight: 600;
+    background: var(--bg-input); color: var(--text); border: 1px solid var(--border);
+  }
+  .btn-sm:hover { border-color: var(--accent); }
+  .btn-sm.primary { background: var(--accent); color: #04101d; border-color: transparent; }
+  [data-theme="light"] .btn-sm.primary { color: #ffffff; }
+  .btn-sm.danger { color: var(--red); }
+  .btn-sm.danger:hover { border-color: var(--red); background: var(--red-soft); }
+
+  .node-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .node-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 6px 10px; border-radius: 8px; font-size: 12px;
+    background: var(--bg-input); border: 1px solid var(--border); color: var(--text-muted);
+  }
+  .node-pill:hover { border-color: var(--accent); color: var(--text); }
+  .node-pill.active {
+    background: var(--accent-soft); border-color: var(--accent); color: var(--text);
+    font-weight: 600;
+  }
+  .role-badge {
+    font-family: var(--mono); font-size: 10px; font-weight: 700; text-transform: uppercase;
+    padding: 1px 5px; border-radius: 4px; background: var(--bg-card); color: var(--accent);
+    border: 1px solid var(--border);
+  }
+  .node-ip { font-family: var(--mono); font-size: 11px; color: var(--text-dim); }
+  .node-flag { width: 7px; height: 7px; border-radius: 50%; background: var(--red); }
+
+  /* Feature sub-panels inside node editor */
+  .sub-panel {
+    margin-top: 10px; padding: 10px 11px; border-radius: 8px;
+    background: var(--bg-card); border: 1px solid var(--border);
+  }
+  .sub-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-bottom: 8px;
+  }
+  .sub-title { font-size: 12px; font-weight: 700; color: var(--text); }
+  .uplink-row {
+    display: grid; grid-template-columns: 1fr 82px 92px 1fr 28px; gap: 6px;
+    align-items: center; margin-bottom: 6px;
+  }
+  .uplink-row input {
+    width: 100%; padding: 5px 7px; border-radius: 5px; font-size: 12px;
+    font-family: var(--mono); background: var(--bg-input); color: var(--text);
+    border: 1px solid var(--border);
+  }
+
+  /* Validator list */
+  .val-list { display: flex; flex-direction: column; gap: 6px; }
+  .val-item {
+    display: flex; align-items: flex-start; gap: 8px;
+    padding: 7px 10px; border-radius: 7px; font-size: 12px;
+  }
+  .val-item.error { background: var(--red-soft); color: var(--red); border: 1px solid rgba(248, 113, 113, 0.3); }
+  .val-item.warn { background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.3); }
+  .val-item.ok { background: var(--green-soft); color: var(--green); border: 1px solid rgba(52, 211, 153, 0.3); }
+
+  /* Output panel */
+  .output-card {
+    position: sticky; top: 68px;
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 10px;
+    overflow: hidden; display: flex; flex-direction: column;
+  }
+  .tabs-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 10px; border-bottom: 1px solid var(--border); background: var(--bg-card);
+    flex-wrap: wrap;
+  }
+  .tabs-group { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tab-btn {
+    padding: 6px 10px; border-radius: 6px; font-size: 12px; font-weight: 600;
+    background: transparent; border: 1px solid transparent; color: var(--text-muted);
+  }
+  .tab-btn:hover { color: var(--text); background: var(--bg-input); }
+  .tab-btn.active {
+    background: var(--accent-soft); color: var(--accent); border-color: rgba(56, 189, 248, 0.35);
+  }
+  .out-toolbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--bg-elev);
+    flex-wrap: wrap;
+  }
+  .out-select-wrap { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-muted); }
+  .out-select-wrap select {
+    padding: 4px 8px; border-radius: 6px; font-size: 12px; font-family: var(--mono);
+    background: var(--bg-input); color: var(--text); border: 1px solid var(--border);
+  }
+  .out-actions { display: flex; align-items: center; gap: 6px; }
+  .code-viewer {
+    margin: 0; padding: 14px 16px; background: var(--bg-code); color: #e2e8f0;
+    font-family: var(--mono); font-size: 12.5px; line-height: 1.55;
+    overflow: auto; max-height: calc(100vh - 205px); min-height: 460px;
+    white-space: pre; tab-size: 2;
+  }
+  .yk { color: #7dd3fc; }
+  .ys { color: #86efac; }
+  .yc { color: #64748b; }
+  .yn { color: #fbbf24; }
+
+  @media (max-width: 1180px) {
+    .presets-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .workspace { grid-template-columns: minmax(0, 1fr); }
+    .output-card { position: static; }
+    .code-viewer { max-height: 540px; min-height: 360px; }
+  }
+  @media (max-width: 720px) {
+    .presets-grid { grid-template-columns: minmax(0, 1fr); }
+    .form-grid, .form-grid-2 { grid-template-columns: minmax(0, 1fr); }
+    .uplink-row { grid-template-columns: 1fr 70px 80px 1fr 28px; }
+    .brand-sub { display: none; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand-group">
+    <span class="brand-mark">D</span>
+    <div>
+      <div class="brand-title" id="uiTitle">Dabula Config &amp; Topology Constructor</div>
+      <div class="brand-sub" id="uiSubtitle">Zero-dependency generator for Dabula YAML, Control Plane, PKI &amp; OS Tuning</div>
+    </div>
+  </div>
+  <div class="top-actions">
+    <span class="status-pill valid" id="validatorPill"><span class="dot"></span><span id="validatorPillText">Valid</span></span>
+    <a class="pill-btn" href="../" id="backDocsLink">&larr; Docs</a>
+    <div class="seg" role="group" aria-label="Language">
+      <button type="button" data-lang="en" class="active">EN</button>
+      <button type="button" data-lang="ru">RU</button>
+    </div>
+    <button type="button" class="pill-btn" id="themeBtn">Light</button>
+  </div>
+</header>
+
+<section class="presets-section">
+  <div class="presets-head">
+    <span class="presets-label" id="presetsHeading">One-Click Scenario Presets (8 Dabula Topologies)</span>
+    <span class="card-hint" id="presetsHint">Synthetic documentation IPs: 10.100.0.0/24, 198.51.100.x, 203.0.113.x</span>
+  </div>
+  <div class="presets-grid" id="presetsGrid"></div>
+</section>
+
+<main class="workspace">
+  <section class="col-left">
+    <!-- Network Settings -->
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title" id="netCardTitle">Network &amp; Transport Defaults</span>
+        <span class="card-hint" id="netCardHint">Applies to all compiled nodes &amp; topology.yaml</span>
+      </div>
+      <div class="form-grid">
+        <div class="field">
+          <label for="netName" id="lblNetName">Network Name</label>
+          <input id="netName" type="text" class="mono-in">
+        </div>
+        <div class="field">
+          <label for="netCidr" id="lblNetCidr">Mesh CIDR</label>
+          <input id="netCidr" type="text" class="mono-in">
+        </div>
+        <div class="field">
+          <label for="netDns" id="lblNetDns">DNS Domain</label>
+          <input id="netDns" type="text" class="mono-in">
+        </div>
+        <div class="field">
+          <label for="netCipher" id="lblNetCipher">Cipher</label>
+          <select id="netCipher" class="mono-in">
+            <option value="aes">aes</option>
+            <option value="chachapoly">chachapoly</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="netCurve" id="lblNetCurve">PKI Curve</label>
+          <select id="netCurve" class="mono-in">
+            <option value="25519">25519</option>
+            <option value="P256">P256</option>
+            <option value="Ed25519-MLKEM768-MLDSA65">Ed25519-MLKEM768-MLDSA65</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="netMtu" id="lblNetMtu">Global MTU</label>
+          <input id="netMtu" type="number" min="576" max="9000" class="mono-in">
+        </div>
+      </div>
+      <div class="toggles-row">
+        <label class="chk-pill"><input id="chkBulkProbe" type="checkbox"><span id="lblBulkProbe">timers.bulk_probe_gate</span></label>
+        <label class="chk-pill"><input id="chkPathProbe" type="checkbox"><span id="lblPathProbe">timers.path_probe_interval (30s)</span></label>
+        <label class="chk-pill"><input id="chkOffloads" type="checkbox"><span id="lblOffloads">listen.udp_offloads (Linux)</span></label>
+        <label class="chk-pill"><input id="chkBbr" type="checkbox"><span id="lblBbr">Linux BBR + fq tuning</span></label>
+      </div>
+    </div>
+
+    <!-- Nodes List + Node Editor -->
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title" id="nodesCardTitle">Topology Nodes</span>
+        <div class="nodes-toolbar">
+          <button type="button" class="btn-sm primary" id="addNodeBtn">+ Add Node</button>
+          <button type="button" class="btn-sm" id="dupNodeBtn">Duplicate</button>
+          <button type="button" class="btn-sm danger" id="delNodeBtn">Remove</button>
+        </div>
+      </div>
+      <div class="node-pills" id="nodePills"></div>
+      <div id="nodeEditor"></div>
+    </div>
+
+    <!-- Live Validator Report -->
+    <div class="card">
+      <div class="card-head">
+        <span class="card-title" id="valCardTitle">Live Dabula Invariant Validator</span>
+        <span class="card-hint" id="valCardHint">Checks uplinks, lighthouses, loopback bindings &amp; IPs</span>
+      </div>
+      <div class="val-list" id="validatorList"></div>
+    </div>
+  </section>
+
+  <section class="col-right">
+    <div class="output-card">
+      <div class="tabs-bar">
+        <div class="tabs-group" role="tablist">
+          <button type="button" class="tab-btn active" data-tab="config" id="tabConfig">Node config.yml</button>
+          <button type="button" class="tab-btn" data-tab="topology" id="tabTopology">topology.yaml</button>
+          <button type="button" class="tab-btn" data-tab="pki" id="tabPki">PKI &amp; Bootstrap CLI</button>
+          <button type="button" class="tab-btn" data-tab="os" id="tabOs">OS Tuning &amp; Routing</button>
+        </div>
+      </div>
+      <div class="out-toolbar">
+        <div class="out-select-wrap" id="nodeSelectWrap">
+          <label for="outNodeSelect" id="lblOutNode">Target Node:</label>
+          <select id="outNodeSelect"></select>
+        </div>
+        <div class="out-actions">
+          <button type="button" class="btn-sm" id="copyOutBtn">Copy</button>
+          <button type="button" class="btn-sm primary" id="dlOutBtn">Download</button>
+        </div>
+      </div>
+      <pre class="code-viewer" id="codeViewer"></pre>
+    </div>
+  </section>
+</main>
+
+<script>
+(function () {
+  const I18N = {
+    en: {
+      title: "Dabula Config & Topology Constructor",
+      subtitle: "Zero-dependency generator for Dabula YAML, Control Plane, PKI & OS Tuning",
+      docsLink: "← Docs",
+      themeDark: "Dark",
+      themeLight: "Light",
+      presetsHeading: "One-Click Scenario Presets (8 Dabula Topologies)",
+      presetsHint: "Synthetic documentation IPs: 10.100.0.0/24, 198.51.100.x, 203.0.113.x",
+      netCardTitle: "Network & Transport Defaults",
+      netCardHint: "Applies to all compiled nodes & topology.yaml",
+      netName: "Network Name",
+      netCidr: "Mesh CIDR",
+      netDns: "DNS Domain",
+      netCipher: "Cipher",
+      netCurve: "PKI Curve",
+      netMtu: "Global MTU",
+      bulkProbe: "timers.bulk_probe_gate (32 KB)",
+      pathProbe: "timers.path_probe_interval (30s)",
+      offloads: "listen.udp_offloads (Linux)",
+      bbr: "Linux BBR + fq tuning",
+      nodesCardTitle: "Topology Nodes",
+      addNode: "+ Add Node",
+      dupNode: "Duplicate",
+      delNode: "Remove",
+      valCardTitle: "Live Dabula Invariant Validator",
+      valCardHint: "Matches uplinks.go, controlplane/schema.go & vpn_panel rules",
+      tabConfig: "Node config.yml",
+      tabTopology: "topology.yaml",
+      tabPki: "PKI & Bootstrap CLI",
+      tabOs: "OS Tuning & Routing",
+      outNode: "Target Node:",
+      copy: "Copy",
+      copied: "Copied!",
+      download: "Download",
+      validOk: "Valid",
+      validErrCount: (e, w) => (e ? `${e} Error${e > 1 ? "s" : ""}` : "") + (e && w ? " · " : "") + (w ? `${w} Warning${w > 1 ? "s" : ""}` : ""),
+      nodeId: "Node ID / Name",
+      vpnIp: "VPN IP",
+      role: "Role",
+      pubEp: "Public Endpoint (ip:port)",
+      groups: "Groups (comma-separated)",
+      statusListen: "status.listen",
+      routines: "listen.routines",
+      port: "listen.port",
+      subUplinks: "Multi-Port Uplinks (listen.uplinks)",
+      addUplink: "+ Uplink",
+      uplinkHint: "Up to 4 sockets. Requires routines: 1.",
+      subRelay: "Relays & 2-Hop Chains (relay)",
+      amRelay: "am_relay",
+      useRelays: "use_relays",
+      useMap: "relay.use_map",
+      useChains: "relay.use_chains",
+      relaysList: "relay.relays (IPs or node IDs)",
+      chainPeers: "relay.chain_peers",
+      relayRetry: "timers.relay_direct_retry_interval",
+      subExit: "Exit NAT & Exit Client (exit_nat / exit_client)",
+      exitNatOn: "exit_nat.enabled",
+      exitMode: "exit_nat mode",
+      isolatedOn: "isolated_exit_cidrs + exit_nat_only",
+      exitClientOn: "exit_client.enabled",
+      exitTargets: "exit_client.exits",
+      autoFailover: "auto_failover (Active-Standby)",
+      splitRoutes: "exit_client.split_routes (CIDR=via|direct)",
+      subProxy: "Egress Proxy & Proxy Router",
+      egressOn: "egress_proxy.enabled (:4289)",
+      proxyRouterOn: "proxy_router.enabled",
+      subPanel: "Desktop VPN Panel, Split-DNS & Control Plane",
+      vpnPanelOn: "vpn_panel.enabled",
+      vpnPanelListen: "vpn_panel.listen (loopback)",
+      alwaysOn: "vpn_panel.always_on",
+      meshDnsOn: "mesh_dns.enabled",
+      meshDnsListen: "mesh_dns.listen",
+      cpOn: "control_plane.enabled",
+      syncOn: "sync_agent.enabled (45s rollback)",
+      roles: {
+        lighthouse: "lighthouse",
+        server: "server",
+        relay: "relay",
+        exit: "exit",
+        client: "client",
+        "control-plane": "control-plane"
+      },
+      valPassed: "All Dabula topology and runtime invariants pass.",
+      errNoLh: "Missing active lighthouse node in topology.",
+      errDupId: (id) => `Duplicate node ID "${id}".`,
+      errDupIp: (ip) => `Duplicate VPN IP ${ip}.`,
+      errIpOutside: (id, ip, cidr) => `Node "${id}": VPN IP ${ip} is outside Mesh CIDR ${cidr}.`,
+      errBadIp: (id, ip) => `Node "${id}": invalid VPN IP "${ip}".`,
+      errUplinksRoutines: (id, r) => `Node "${id}": listen.uplinks requires routines: 1 (got ${r}).`,
+      errUplinksMax: (id, n) => `Node "${id}": listen.uplinks has ${n} entries (max 4 allowed).`,
+      errLhPort0: (id) => `Lighthouse "${id}": uplinks[0].port must be fixed (> 0), not 0.`,
+      errLhNoEp: (id) => `Lighthouse "${id}": missing public_endpoint (ip:port).`,
+      errPanelLoopback: (id, addr) => `Node "${id}": vpn_panel.listen "${addr}" must be loopback (127.0.0.0/8, ::1, or localhost).`,
+      warnExitSubnets: (id) => `Node "${id}": exit_nat internet gateway should include 0.0.0.0/0 in cert subnets.`,
+      warnPqcMtu: "Post-quantum hybrid curve uses Reed-Solomon fragmented handshakes (~1200B symbols); ensure MTU >= 1280."
+    },
+    ru: {
+      title: "Конструктор конфига и топологии Dabula",
+      subtitle: "Автономный генератор Dabula YAML, Control Plane, PKI и тюнинга ОС",
+      docsLink: "← Документация",
+      themeDark: "Тёмная",
+      themeLight: "Светлая",
+      presetsHeading: "Готовые сценарии в 1 клик (8 топологий Dabula)",
+      presetsHint: "Синтетические адреса: 10.100.0.0/24, 198.51.100.x, 203.0.113.x",
+      netCardTitle: "Параметры сети и транспорта",
+      netCardHint: "Применяется ко всем узлам и topology.yaml",
+      netName: "Имя сети",
+      netCidr: "CIDR сети (Mesh)",
+      netDns: "DNS-домен",
+      netCipher: "Шифр (Cipher)",
+      netCurve: "Кривая PKI",
+      netMtu: "Глобальный MTU",
+      bulkProbe: "timers.bulk_probe_gate (32 КБ)",
+      pathProbe: "timers.path_probe_interval (30s)",
+      offloads: "listen.udp_offloads (Linux)",
+      bbr: "Тюнинг Linux BBR + fq",
+      nodesCardTitle: "Узлы топологии",
+      addNode: "+ Добавить узел",
+      dupNode: "Дублировать",
+      delNode: "Удалить",
+      valCardTitle: "Живой валидатор инвариантов Dabula",
+      valCardHint: "Проверяет uplinks.go, controlplane/schema.go и vpn_panel",
+      tabConfig: "config.yml узла",
+      tabTopology: "topology.yaml",
+      tabPki: "PKI и Bootstrap CLI",
+      tabOs: "Тюнинг ОС и маршруты",
+      outNode: "Целевой узел:",
+      copy: "Копировать",
+      copied: "Скопировано!",
+      download: "Скачать",
+      validOk: "Валидно",
+      validErrCount: (e, w) => (e ? `${e} ош.` : "") + (e && w ? " · " : "") + (w ? `${w} пред.` : ""),
+      nodeId: "ID / Имя узла",
+      vpnIp: "VPN IP",
+      role: "Роль",
+      pubEp: "Публичный endpoint (ip:port)",
+      groups: "Группы (через запятую)",
+      statusListen: "status.listen",
+      routines: "listen.routines",
+      port: "listen.port",
+      subUplinks: "Мультипортовые аплинки (listen.uplinks)",
+      addUplink: "+ Аплинк",
+      uplinkHint: "До 4 сокетов. Требует routines: 1.",
+      subRelay: "Релеи и 2-хоповые цепочки (relay)",
+      amRelay: "am_relay",
+      useRelays: "use_relays",
+      useMap: "relay.use_map",
+      useChains: "relay.use_chains",
+      relaysList: "relay.relays (IP или ID узлов)",
+      chainPeers: "relay.chain_peers",
+      relayRetry: "timers.relay_direct_retry_interval",
+      subExit: "Exit NAT и Exit Client (exit_nat / exit_client)",
+      exitNatOn: "exit_nat.enabled",
+      exitMode: "Режим exit_nat",
+      isolatedOn: "isolated_exit_cidrs + exit_nat_only",
+      exitClientOn: "exit_client.enabled",
+      exitTargets: "exit_client.exits",
+      autoFailover: "auto_failover (Active-Standby)",
+      splitRoutes: "exit_client.split_routes (CIDR=via|direct)",
+      subProxy: "Egress Proxy и Proxy Router",
+      egressOn: "egress_proxy.enabled (:4289)",
+      proxyRouterOn: "proxy_router.enabled",
+      subPanel: "VPN Panel, Split-DNS и Control Plane",
+      vpnPanelOn: "vpn_panel.enabled",
+      vpnPanelListen: "vpn_panel.listen (loopback)",
+      alwaysOn: "vpn_panel.always_on",
+      meshDnsOn: "mesh_dns.enabled",
+      meshDnsListen: "mesh_dns.listen",
+      cpOn: "control_plane.enabled",
+      syncOn: "sync_agent.enabled (откат 45s)",
+      roles: {
+        lighthouse: "lighthouse (маяк)",
+        server: "server (сервер)",
+        relay: "relay (релей)",
+        exit: "exit (выход)",
+        client: "client (клиент)",
+        "control-plane": "control-plane"
+      },
+      valPassed: "Все инварианты топологии и конфигурации Dabula соблюдены.",
+      errNoLh: "В топологии отсутствует активный lighthouse.",
+      errDupId: (id) => `Дублирующийся ID узла «${id}».`,
+      errDupIp: (ip) => `Дублирующийся VPN IP ${ip}.`,
+      errIpOutside: (id, ip, cidr) => `Узел «${id}»: VPN IP ${ip} вне сети ${cidr}.`,
+      errBadIp: (id, ip) => `Узел «${id}»: некорректный VPN IP «${ip}».`,
+      errUplinksRoutines: (id, r) => `Узел «${id}»: listen.uplinks требует routines: 1 (сейчас ${r}).`,
+      errUplinksMax: (id, n) => `Узел «${id}»: в listen.uplinks ${n} записей (максимум 4).`,
+      errLhPort0: (id) => `Маяк «${id}»: uplinks[0].port должен быть фиксированным (> 0), не 0.`,
+      errLhNoEp: (id) => `Маяк «${id}»: не указан public_endpoint (ip:port).`,
+      errPanelLoopback: (id, addr) => `Узел «${id}»: vpn_panel.listen «${addr}» обязан быть loopback (127.0.0.0/8, ::1 или localhost).`,
+      warnExitSubnets: (id) => `Узел «${id}»: для интернет-выхода exit_nat сертификат должен включать 0.0.0.0/0.`,
+      warnPqcMtu: "Постквантовая гибридная кривая использует фрагментированные рукопожатия (~1200 Б); рекомендуется MTU >= 1280."
+    }
+  };
+
+  function mkNode(over) {
+    return Object.assign({
+      id: "node-1",
+      vpnIp: "10.100.0.10",
+      role: "server",
+      publicEndpoint: "",
+      groups: ["mesh"],
+      statusListen: "127.0.0.1:4280",
+      routines: 1,
+      port: 0,
+      useUplinks: false,
+      uplinks: [{ name: "primary", host: "0.0.0.0", port: 4242, mark: "" }],
+      amRelay: false,
+      useRelays: true,
+      relays: [],
+      useMap: false,
+      useChains: false,
+      chainPeers: [],
+      relayDirectRetry: "",
+      exitNat: false,
+      exitNatMode: "internet",
+      isolatedExit: false,
+      exitClient: false,
+      exitClientExits: [],
+      autoFailover: true,
+      splitRoutes: "",
+      egressProxy: false,
+      egressPort: 4289,
+      proxyRouter: false,
+      vpnPanel: false,
+      vpnPanelListen: "127.0.0.1:4288",
+      alwaysOn: false,
+      vpnDns: "1.1.1.1,8.8.8.8",
+      bypassCidrs: "192.168.0.0/16",
+      meshDns: false,
+      meshDnsListen: "127.0.0.1:5353",
+      controlPlane: false,
+      syncAgent: false
+    }, over || {});
+  }
+
+  const PRESETS = [
+    {
+      id: "minimal",
+      tag: "STARTER",
+      en: { title: "1. Minimal Mesh", desc: "2 Nodes + Lighthouse, Linux BBR + fq tuning" },
+      ru: { title: "1. Минимальный Mesh", desc: "2 узла + Lighthouse, тюнинг Linux BBR + fq" },
+      build: () => ({
+        network: { name: "dabula-starter", cidr: "10.100.0.0/24", dnsDomain: "mesh", cipher: "aes", curve: "25519", mtu: 1300, bulkProbeGate: false, pathProbe: true, udpOffloads: true, bbr: true, isolatedCidrs: [] },
+        nodes: [
+          mkNode({ id: "lh-1", vpnIp: "10.100.0.1", role: "lighthouse", publicEndpoint: "198.51.100.10:4242", groups: ["lighthouse"], port: 4242, amRelay: true }),
+          mkNode({ id: "srv-1", vpnIp: "10.100.0.11", role: "server", publicEndpoint: "203.0.113.11:4242", groups: ["servers"], port: 4242 }),
+          mkNode({ id: "app-1", vpnIp: "10.100.0.12", role: "client", groups: ["workstations"], port: 0 })
+        ]
+      })
+    },
+    {
+      id: "antidpi",
+      tag: "ANTI-DPI",
+      en: { title: "2. Anti-DPI Multi-Port", desc: "3 random port: 0 uplinks, routines: 1, 32 KB bulk_probe_gate" },
+      ru: { title: "2. Anti-DPI мультипорт", desc: "3 случайных port: 0, routines: 1, 32 КБ bulk_probe_gate" },
+      build: () => ({
+        network: { name: "antidpi-mesh", cidr: "10.100.0.0/24", dnsDomain: "mesh", cipher: "chachapoly", curve: "25519", mtu: 1300, bulkProbeGate: true, pathProbe: true, udpOffloads: true, bbr: true, isolatedCidrs: [] },
+        nodes: [
+          mkNode({
+            id: "lh-edge", vpnIp: "10.100.0.1", role: "lighthouse", publicEndpoint: "198.51.100.20:4430", groups: ["lighthouse"],
+            useUplinks: true, routines: 1, amRelay: true,
+            uplinks: [
+              { name: "quic-like", host: "0.0.0.0", port: 4430, mark: "" },
+              { name: "alt-high", host: "0.0.0.0", port: 18443, mark: "" }
+            ]
+          }),
+          mkNode({
+            id: "client-dpi", vpnIp: "10.100.0.21", role: "client", groups: ["clients"],
+            useUplinks: true, routines: 1, useMap: true,
+            uplinks: [
+              { name: "leg-a", host: "0.0.0.0", port: 0, mark: "" },
+              { name: "leg-b", host: "0.0.0.0", port: 0, mark: "" },
+              { name: "leg-c", host: "0.0.0.0", port: 0, mark: "" }
+            ]
+          })
+        ]
+      })
+    },
+    {
+      id: "multiwan",
+      tag: "SO_MARK",
+      en: { title: "3. Multi-WAN Server", desc: "Dual ISP uplinks wan1/wan2 with SO_MARK policy routing" },
+      ru: { title: "3. Multi-WAN сервер", desc: "Два канала ISP wan1/wan2 с разметкой SO_MARK" },
+      build: () => ({
+        network: { name: "multiwan-mesh", cidr: "10.100.0.0/24", dnsDomain: "mesh", cipher: "aes", curve: "25519", mtu: 1360, bulkProbeGate: true, pathProbe: true, udpOffloads: true, bbr: true, isolatedCidrs: [] },
+        nodes: [
+          mkNode({ id: "lh-core", vpnIp: "10.100.0.1", role: "lighthouse", publicEndpoint: "198.51.100.1:4242", groups: ["lighthouse"], port: 4242, amRelay: true }),
+          mkNode({
+            id: "edge-wan", vpnIp: "10.100.0.10", role: "server", publicEndpoint: "203.0.113.50:51820", groups: ["servers", "multiwan"],
+            useUplinks: true, routines: 1,
+            uplinks: [
+              { name: "wan1", host: "0.0.0.0", port: 51820, mark: "0x10" },
+              { name: "wan2", host: "0.0.0.0", port: 51821, mark: "0x20" }
+            ]
+          })
+        ]
+      })
+    },
+    {
+      id: "chains",
+      tag: "2-HOP",
+      en: { title: "4. Relays & 2-Hop Chains", desc: "am_relay, use_map, chain_peers, use_chains, recovery backoff" },
+      ru: { title: "4. Релеи и 2-хоп цепочки", desc: "am_relay, use_map, chain_peers, use_chains, автовосстановление" },
+      build: () => ({
+        network: { name: "chained-mesh", cidr: "10.100.0.0/24", dnsDomain: "mesh", cipher: "aes", curve: "25519", mtu: 1300, bulkProbeGate: true, pathProbe: true, udpOffloads: true, bbr: true, isolatedCidrs: [] },
+        nodes: [
+          mkNode({ id: "lh-1", vpnIp: "10.100.0.1", role: "lighthouse", publicEndpoint: "198.51.100.1:4242", groups: ["lighthouse"], port: 4242, amRelay: true, useMap: true }),
+          mkNode({ id: "relay-eu", vpnIp: "10.100.0.2", role: "relay", publicEndpoint: "198.51.100.2:4242", groups: ["relays"], port: 4242, amRelay: true, useMap: true, useChains: true, chainPeers: ["10.100.0.3"] }),
+          mkNode({ id: "relay-ru", vpnIp: "10.100.0.3", role: "relay", publicEndpoint: "203.0.113.3:4242", groups: ["relays"], port: 4242, amRelay: true, useMap: true, useChains: true, chainPeers: ["10.100.0.2"] }),
+          mkNode({ id: "peer-1", vpnIp: "10.100.0.20", role: "client", groups: ["clients"], port: 0, useRelays: true, relays: ["10.100.0.3", "10.100.0.2"], useMap: true, useChains: true, relayDirectRetry: "30s" })
+        ]
+      })
+    },
+    {
+      id: "exit",
+      tag: "EXIT+ISO",
+      en: { title: "5. Exit Gateway + Isolation", desc: "gVisor exit_nat + Active-Standby exit_client + isolated_exit_cidrs" },
+      ru: { title: "5. Exit VPN + Изоляция", desc: "gVisor exit_nat + Active-Standby exit_client + isolated_exit_cidrs" },
+      build: () => ({
+        network: { name: "exit-mesh", cidr: "10.100.0.0/24", dnsDomain: "mesh", cipher: "aes", curve: "25519", mtu: 1300, bulkProbeGate: true, pathProbe: true, udpOffloads: true, bbr: true, isolatedCidrs: ["10.100.0.0/24"] },
+        nodes: [
+          mkNode({ id: "lh-1", vpnIp: "10.100.0.1", role: "lighthouse", publicEndpoint: "198.51.100.1:4242", groups: ["lighthouse"], port: 4242, amRelay: true }),
+          mkNode({ id: "exit-fi", vpnIp: "10.100.0.21", role: "exit", publicEndpoint: "198.51.100.21:4242", groups: ["exits"], port: 4242, exitNat: true, exitNatMode: "internet", isolatedExit: true }),
+          mkNode({ id: "exit-de", vpnIp: "10.100.0.22", role: "exit", publicEndpoint: "198.51.100.22:4242", groups: ["exits"], port: 4242, exitNat: true, exitNatMode: "internet", isolatedExit: true }),
+          mkNode({ id: "guest-1", vpnIp: "10.100.0.50", role: "client", groups: ["exit-clients"], port: 0, exitClient: true, exitClientExits: ["10.100.0.21", "10.100.0.22"], autoFailover: true })
+        ]
+      })
+    },
+    {
+      id: "desktop",
+      tag: "MAC/GUI",
+      en: { title: "6. Desktop Client + Killswitch", desc: "vpn_panel on 127.0.0.1:4288, Always-On, Split Routes, Nice=-10" },
+      ru: { title: "6. Десктоп + Killswitch", desc: "vpn_panel на 127.0.0.1:4288, Always-On, Split-маршруты, Nice=-10" },
+      build: () => ({
+        network: { name: "desktop-vpn", cidr: "10.100.0.0/24", dnsDomain: "mesh", cipher: "aes", curve: "25519", mtu: 1300, bulkProbeGate: true, pathProbe: true, udpOffloads: false, bbr: true, isolatedCidrs: [] },
+        nodes: [
+          mkNode({ id: "lh-1", vpnIp: "10.100.0.1", role: "lighthouse", publicEndpoint: "198.51.100.1:4242", groups: ["lighthouse"], port: 4242, amRelay: true }),
+          mkNode({ id: "exit-1", vpnIp: "10.100.0.21", role: "exit", publicEndpoint: "198.51.100.21:4242", groups: ["exits"], port: 4242, exitNat: true, exitNatMode: "internet" }),
+          mkNode({
+            id: "macbook-pro", vpnIp: "10.100.0.30", role: "client", groups: ["exit-clients", "workstations"], port: 0,
+            exitClient: true, exitClientExits: ["10.100.0.21"], autoFailover: true,
+            splitRoutes: "192.168.10.0/24=direct,10.20.0.0/16=10.100.0.21",
+            vpnPanel: true, vpnPanelListen: "127.0.0.1:4288", alwaysOn: true, vpnDns: "1.1.1.1,8.8.8.8", bypassCidrs: "192.168.0.0/16,172.16.0.0/12"
+          })
+        ]
+      })
+    },
+    {
+      id: "egress",
+      tag: "PROXY",
+      en: { title: "7. Egress Proxy & Router", desc: "SOCKS5 + HTTP CONNECT egress_proxy & domain-routing proxy_router" },
+      ru: { title: "7. Egress Proxy и роутер", desc: "SOCKS5 + HTTP CONNECT egress_proxy и доменный proxy_router" },
+      build: () => ({
+        network: { name: "proxy-fabric", cidr: "10.100.0.0/24", dnsDomain: "mesh", cipher: "aes", curve: "25519", mtu: 1360, bulkProbeGate: false, pathProbe: true, udpOffloads: true, bbr: true, isolatedCidrs: [] },
+        nodes: [
+          mkNode({ id: "lh-1", vpnIp: "10.100.0.1", role: "lighthouse", publicEndpoint: "198.51.100.1:4242", groups: ["lighthouse"], port: 4242, amRelay: true }),
+          mkNode({ id: "egress-eu", vpnIp: "10.100.0.41", role: "server", publicEndpoint: "198.51.100.41:4242", groups: ["egress"], port: 4242, egressProxy: true, egressPort: 4289 }),
+          mkNode({ id: "egress-us", vpnIp: "10.100.0.42", role: "server", publicEndpoint: "203.0.113.42:4242", groups: ["egress"], port: 4242, egressProxy: true, egressPort: 4289 }),
+          mkNode({ id: "app-router", vpnIp: "10.100.0.45", role: "server", publicEndpoint: "203.0.113.45:4242", groups: ["proxy-clients"], port: 4242, proxyRouter: true })
+        ]
+      })
+    },
+    {
+      id: "cp",
+      tag: "CLUSTER",
+      en: { title: "8. Full Control Plane Cluster", desc: "control_plane, 3-layer topology.yaml, sync_agent (45s), Sub-CA, Split-DNS" },
+      ru: { title: "8. Кластер Control Plane", desc: "control_plane, topology.yaml, sync_agent (45s), Sub-CA, Split-DNS" },
+      build: () => ({
+        network: { name: "prod-mesh", cidr: "10.100.0.0/24", dnsDomain: "mesh", cipher: "aes", curve: "25519", mtu: 1300, bulkProbeGate: true, pathProbe: true, udpOffloads: true, bbr: true, isolatedCidrs: [] },
+        nodes: [
+          mkNode({
+            id: "cp-lh-1", vpnIp: "10.100.0.1", role: "control-plane", publicEndpoint: "cp.example.com:4242", groups: ["lighthouse", "control-plane"],
+            port: 4242, amRelay: true, useMap: true, meshDns: true, controlPlane: true
+          }),
+          mkNode({
+            id: "exit-gw-1", vpnIp: "10.100.0.11", role: "exit", publicEndpoint: "198.51.100.11:4242", groups: ["exits", "managed"],
+            port: 4242, exitNat: true, exitNatMode: "internet", egressProxy: true, egressPort: 4289, syncAgent: true, meshDns: true
+          }),
+          mkNode({
+            id: "laptop-1", vpnIp: "10.100.0.21", role: "client", groups: ["workstations", "exit-clients", "managed"],
+            useUplinks: true, routines: 1,
+            uplinks: [
+              { name: "leg-1", host: "0.0.0.0", port: 0, mark: "" },
+              { name: "leg-2", host: "0.0.0.0", port: 0, mark: "" }
+            ],
+            exitClient: true, exitClientExits: ["10.100.0.11"], autoFailover: true,
+            vpnPanel: true, vpnPanelListen: "127.0.0.1:4288", alwaysOn: true, meshDns: true, syncAgent: true
+          })
+        ]
+      })
+    }
+  ];
+
+  let uiState = {
+    lang: new URLSearchParams(location.search).get("lang") === "ru" ? "ru" : "en",
+    theme: localStorage.getItem("dabula_ctor_theme") || "dark",
+    presetId: "antidpi",
+    selectedNodeIdx: 0,
+    outNodeIdx: 0,
+    activeTab: "config",
+    model: null
+  };
+
+  function loadPreset(id) {
+    const p = PRESETS.find((x) => x.id === id) || PRESETS[0];
+    uiState.presetId = p.id;
+    uiState.model = p.build();
+    uiState.selectedNodeIdx = 0;
+    uiState.outNodeIdx = 0;
+    renderAll();
+  }
+
+  function ipv4ToInt(ip) {
+    const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec((ip || "").trim());
+    if (!m) return null;
+    const nums = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    if (nums.some((n) => n < 0 || n > 255)) return null;
+    return ((nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]) >>> 0;
+  }
+
+  function cidrContains(cidr, ip) {
+    const parts = (cidr || "").trim().split("/");
+    if (parts.length !== 2) return false;
+    const netInt = ipv4ToInt(parts[0]);
+    const ipInt = ipv4ToInt(ip);
+    const bits = Number(parts[1]);
+    if (netInt === null || ipInt === null || !Number.isInteger(bits) || bits < 0 || bits > 32) return false;
+    const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+    return (netInt & mask) === (ipInt & mask);
+  }
+
+  function isLoopbackHostPort(addr) {
+    const s = (addr || "").trim();
+    if (!s) return false;
+    if (/^localhost:\d+$/.test(s)) return true;
+    if (/^\[::1\]:\d+$/.test(s)) return true;
+    const m = /^127\.(\d+)\.(\d+)\.(\d+):(\d+)$/.exec(s);
+    if (m) return Number(m[4]) > 0 && Number(m[4]) <= 65535;
+    return false;
+  }
+
+  function validateModel() {
+    const t = I18N[uiState.lang];
+    const m = uiState.model;
+    const issues = []; // { level: "error"|"warn", nodeIdx: number|null, msg: string }
+    const seenIds = new Set();
+    const seenIps = new Set();
+    let lhCount = 0;
+
+    m.nodes.forEach((n, idx) => {
+      const id = (n.id || "").trim();
+      const ip = (n.vpnIp || "").trim();
+      if (seenIds.has(id)) issues.push({ level: "error", nodeIdx: idx, msg: t.errDupId(id) });
+      seenIds.add(id);
+
+      if (ipv4ToInt(ip) === null) {
+        issues.push({ level: "error", nodeIdx: idx, msg: t.errBadIp(id || `#${idx + 1}`, ip) });
+      } else {
+        if (seenIps.has(ip)) issues.push({ level: "error", nodeIdx: idx, msg: t.errDupIp(ip) });
+        seenIps.add(ip);
+        if (!cidrContains(m.network.cidr, ip)) {
+          issues.push({ level: "error", nodeIdx: idx, msg: t.errIpOutside(id || ip, ip, m.network.cidr) });
+        }
+      }
+
+      const isLh = n.role === "lighthouse" || n.role === "control-plane";
+      if (isLh) {
+        lhCount++;
+        if (!(n.publicEndpoint || "").trim()) {
+          issues.push({ level: "error", nodeIdx: idx, msg: t.errLhNoEp(id) });
+        }
+        if (n.useUplinks && n.uplinks.length > 0 && Number(n.uplinks[0].port) === 0) {
+          issues.push({ level: "error", nodeIdx: idx, msg: t.errLhPort0(id) });
+        }
+      }
+
+      if (n.useUplinks) {
+        if (Number(n.routines) > 1) {
+          issues.push({ level: "error", nodeIdx: idx, msg: t.errUplinksRoutines(id, n.routines) });
+        }
+        if (n.uplinks.length > 4) {
+          issues.push({ level: "error", nodeIdx: idx, msg: t.errUplinksMax(id, n.uplinks.length) });
+        }
+      }
+
+      if (n.vpnPanel && !isLoopbackHostPort(n.vpnPanelListen)) {
+        issues.push({ level: "error", nodeIdx: idx, msg: t.errPanelLoopback(id, n.vpnPanelListen) });
+      }
+
+      if (n.exitNat && n.exitNatMode === "internet") {
+        issues.push({ level: "warn", nodeIdx: idx, msg: t.warnExitSubnets(id) });
+      }
+    });
+
+    if (lhCount === 0) issues.push({ level: "error", nodeIdx: null, msg: t.errNoLh });
+    if (m.network.curve === "Ed25519-MLKEM768-MLDSA65" && Number(m.network.mtu) < 1280) {
+      issues.push({ level: "warn", nodeIdx: null, msg: t.warnPqcMtu });
+    }
+    return issues;
+  }
+
+  function yamlList(arr, indent) {
+    return arr.map((x) => `${" ".repeat(indent)}- ${JSON.stringify(x)}`).join("\n");
+  }
+
+  function generateNodeConfigYAML(nodeIdx) {
+    const m = uiState.model;
+    const n = m.nodes[nodeIdx] || m.nodes[0];
+    const net = m.network;
+    const isLh = n.role === "lighthouse" || n.role === "control-plane";
+    const lhs = m.nodes.filter((x) => x.role === "lighthouse" || x.role === "control-plane");
+    const lines = [];
+
+    lines.push(`# Dabula node config for "${n.id}" (${n.vpnIp}) — generated by Dabula Constructor`);
+    lines.push(`# Network: ${net.name} (${net.cidr}) | Curve: ${net.curve}`);
+    lines.push("");
+    lines.push("pki:");
+    lines.push("  ca: /etc/nebula/ca.crt");
+    lines.push(`  cert: /etc/nebula/${n.id}.crt`);
+    lines.push(`  key: /etc/nebula/${n.id}.key`);
+    lines.push("");
+
+    const peersWithEp = lhs.filter((x) => x.id !== n.id && (x.publicEndpoint || "").trim());
+    if (peersWithEp.length) {
+      lines.push("static_host_map:");
+      peersWithEp.forEach((lh) => {
+        lines.push(`  "${lh.vpnIp}":`);
+        lines.push(`    - "${lh.publicEndpoint.trim()}"`);
+      });
+      lines.push("");
+    }
+
+    lines.push("lighthouse:");
+    lines.push(`  am_lighthouse: ${isLh}`);
+    lines.push("  interval: 60");
+    if (!isLh && lhs.length) {
+      lines.push("  hosts:");
+      lhs.forEach((lh) => lines.push(`    - "${lh.vpnIp}"`));
+    } else if (isLh && peersWithEp.length) {
+      lines.push("  sync_with:");
+      peersWithEp.forEach((lh) => lines.push(`    - "${lh.vpnIp}"`));
+    }
+    lines.push("");
+
+    lines.push("listen:");
+    if (n.useUplinks && n.uplinks.length) {
+      lines.push("  uplinks:");
+      n.uplinks.forEach((u) => {
+        lines.push(`    - name: ${JSON.stringify(u.name || "uplink")}`);
+        lines.push(`      host: ${JSON.stringify(u.host || "0.0.0.0")}`);
+        lines.push(`      port: ${Number(u.port) || 0}`);
+        if ((u.mark || "").trim()) lines.push(`      mark: ${JSON.stringify(u.mark.trim())}`);
+      });
+    } else {
+      lines.push('  host: "0.0.0.0"');
+      lines.push(`  port: ${Number(n.port) || 0}`);
+    }
+    lines.push("  read_buffer: 10485760");
+    lines.push("  write_buffer: 10485760");
+    if (net.udpOffloads) lines.push("  udp_offloads: true");
+    lines.push("");
+
+    const effRoutines = n.useUplinks ? 1 : (Number(n.routines) || 1);
+    lines.push(`routines: ${effRoutines} # ${n.useUplinks ? "required: 1 when listen.uplinks is active" : "TUN/UDP worker count"}`);
+    lines.push(`cipher: ${net.cipher}`);
+    lines.push("");
+
+    lines.push("punchy:");
+    lines.push("  punch: true");
+    lines.push("  respond: true");
+    lines.push("");
+
+    if (net.curve === "Ed25519-MLKEM768-MLDSA65") {
+      lines.push("handshakes:");
+      lines.push("  try_interval: 100ms");
+      lines.push("  retries: 20");
+      lines.push("  repair_delay: 10ms");
+      lines.push("");
+    }
+
+    if (net.pathProbe || net.bulkProbeGate || n.relayDirectRetry) {
+      lines.push("timers:");
+      if (net.pathProbe) lines.push("  path_probe_interval: 30s");
+      if (net.bulkProbeGate) {
+        lines.push("  bulk_probe_gate: true");
+        lines.push("  bulk_probe_interval: 10m");
+      }
+      if ((n.relayDirectRetry || "").trim()) {
+        lines.push(`  relay_direct_retry_interval: ${n.relayDirectRetry.trim()}`);
+      }
+      lines.push("");
+    }
+
+    lines.push("relay:");
+    lines.push(`  am_relay: ${!!n.amRelay}`);
+    lines.push(`  use_relays: ${!!n.useRelays}`);
+    if (n.relays.length) {
+      lines.push("  relays:");
+      n.relays.forEach((r) => lines.push(`    - ${JSON.stringify(r)}`));
+    } else if (n.useRelays && !n.amRelay) {
+      const autoRelays = m.nodes.filter((x) => x.amRelay && x.id !== n.id).map((x) => x.vpnIp);
+      if (autoRelays.length) {
+        lines.push("  relays:");
+        autoRelays.forEach((r) => lines.push(`    - ${JSON.stringify(r)}`));
+      }
+    }
+    if (n.useMap) lines.push("  use_map: true");
+    if (n.useChains) lines.push("  use_chains: true");
+    if (n.amRelay && n.chainPeers.length) {
+      lines.push("  chain_peers:");
+      n.chainPeers.forEach((p) => lines.push(`    - ${JSON.stringify(p)}`));
+    }
+    lines.push("");
+
+    lines.push("tun:");
+    lines.push("  disabled: false");
+    lines.push('  dev: "nebula1"');
+    lines.push("  drop_local_broadcast: false");
+    lines.push("  drop_multicast: false");
+    lines.push("  tx_queue: 500");
+    lines.push(`  mtu: ${Number(net.mtu) || 1300}`);
+    lines.push("");
+
+    if (n.isolatedExit || (net.isolatedCidrs && net.isolatedCidrs.length)) {
+      const iso = net.isolatedCidrs && net.isolatedCidrs.length ? net.isolatedCidrs : [net.cidr];
+      lines.push("isolated_exit_cidrs:");
+      iso.forEach((c) => lines.push(`  - ${JSON.stringify(c)}`));
+      const targets = m.nodes.filter((x) => x.role === "lighthouse" || x.exitNat).map((x) => x.vpnIp);
+      if (targets.length) {
+        lines.push("isolated_exit_allowed_targets:");
+        targets.forEach((ip) => lines.push(`  - ${JSON.stringify(ip)}`));
+      }
+      lines.push("");
+    }
+
+    if (n.exitNat) {
+      lines.push("exit_nat:");
+      lines.push("  enabled: true");
+      if (n.exitNatMode === "lan") {
+        lines.push("  allow_cidrs:");
+        lines.push('    - "192.168.15.0/24"');
+        lines.push("  deny_cidrs: []");
+      }
+      lines.push("  max_tcp_conns: 4096");
+      lines.push("  max_udp_sessions: 4096");
+      lines.push("  tcp_dial_timeout: 10s");
+      lines.push("  tcp_idle_timeout: 5m");
+      lines.push("  udp_idle_timeout: 2m");
+      lines.push("  icmp_enabled: true");
+      lines.push("");
+    }
+
+    if (n.exitClient) {
+      lines.push("exit_client:");
+      lines.push("  default_enabled: true");
+      const exList = n.exitClientExits.length
+        ? n.exitClientExits
+        : m.nodes.filter((x) => x.exitNat && x.id !== n.id).map((x) => x.vpnIp);
+      if (exList.length) {
+        lines.push("  exits:");
+        exList.forEach((e) => lines.push(`    - ${JSON.stringify(e)}`));
+      }
+      lines.push(`  auto_failover: ${!!n.autoFailover}`);
+      lines.push("  auto_failback: false");
+      lines.push("  failover_interval: 5s");
+      lines.push("  failover_threshold: 3");
+      lines.push("  standby_warmup_interval: 20s");
+      lines.push("  standby_warmup_count: 2");
+      if ((n.splitRoutes || "").trim()) {
+        lines.push("  split_routes:");
+        n.splitRoutes.split(",").map((s) => s.trim()).filter(Boolean).forEach((entry) => {
+          const [cidr, dest] = entry.split("=").map((x) => x.trim());
+          if (!cidr) return;
+          lines.push(`    - cidr: ${JSON.stringify(cidr)}`);
+          if (dest === "direct") lines.push("      direct: true");
+          else if (dest) lines.push(`      via: ${JSON.stringify(dest)}`);
+        });
+      }
+      lines.push("");
+    }
+
+    if (n.egressProxy) {
+      lines.push("egress_proxy:");
+      lines.push("  enabled: true");
+      lines.push(`  listen: "${n.vpnIp}:${Number(n.egressPort) || 4289}"`);
+      lines.push("  allow_socks5: true");
+      lines.push("  allow_http_connect: true");
+      lines.push("  max_conns: 4096");
+      lines.push("  dial_timeout: 10s");
+      lines.push("  idle_timeout: 5m");
+      lines.push("");
+    }
+
+    if (n.proxyRouter) {
+      const egressNodes = m.nodes.filter((x) => x.egressProxy);
+      lines.push("proxy_router:");
+      lines.push("  enabled: true");
+      lines.push("  max_conns: 4096");
+      lines.push("  dial_timeout: 10s");
+      lines.push("  idle_timeout: 5m");
+      lines.push("  failure_cooldown: 15s");
+      lines.push("  pools:");
+      lines.push("    egress:");
+      lines.push("      strategy: lowest_rtt");
+      lines.push("      warm_standby: true");
+      lines.push("      upstreams:");
+      (egressNodes.length ? egressNodes : [n]).forEach((ep) => {
+        lines.push(`        - "${ep.vpnIp}:${Number(ep.egressPort) || 4289}"`);
+      });
+      lines.push("  listeners:");
+      lines.push('    - listen: "127.0.0.1:4290"');
+      lines.push("      default_action: direct");
+      lines.push("      rules:");
+      lines.push("        - pool: egress");
+      lines.push('          domains: ["example.org", "ifconfig.co"]');
+      lines.push("");
+    }
+
+    if (n.vpnPanel) {
+      lines.push("vpn_panel:");
+      lines.push("  enabled: true");
+      lines.push(`  listen: ${JSON.stringify(n.vpnPanelListen || "127.0.0.1:4288")}`);
+      lines.push('  state_dir: "/var/run/nebula-vpn-panel"');
+      lines.push(`  always_on: ${!!n.alwaysOn}`);
+      const dnsList = (n.vpnDns || "").split(",").map((s) => s.trim()).filter(Boolean);
+      if (dnsList.length) {
+        lines.push("  dns:");
+        dnsList.forEach((d) => lines.push(`    - ${JSON.stringify(d)}`));
+      }
+      const bypassList = (n.bypassCidrs || "").split(",").map((s) => s.trim()).filter(Boolean);
+      if (bypassList.length) {
+        lines.push("  bypass_cidrs:");
+        bypassList.forEach((b) => lines.push(`    - ${JSON.stringify(b)}`));
+      }
+      lines.push("");
+    }
+
+    if (n.meshDns) {
+      lines.push("mesh_dns:");
+      lines.push("  enabled: true");
+      lines.push(`  listen: ${JSON.stringify(n.meshDnsListen || "127.0.0.1:5353")}`);
+      lines.push(`  domain: ${JSON.stringify(net.dnsDomain || "mesh")}`);
+      lines.push('  upstreams: ["1.1.1.1:53", "8.8.8.8:53"]');
+      lines.push("  min_ttl: 60s");
+      lines.push("  max_ttl: 1h");
+      lines.push("");
+    }
+
+    if (n.controlPlane) {
+      lines.push("control_plane:");
+      lines.push("  enabled: true");
+      lines.push(`  listen: "${n.vpnIp}:4299"`);
+      lines.push('  bootstrap_listen: "0.0.0.0:4300"');
+      lines.push('  public_base_url: "https://cp.example.com"');
+      lines.push('  topology_path: "/etc/dabula/topology.yaml"');
+      lines.push('  signing_key_path: "/etc/dabula/cp-ed25519.key"');
+      lines.push('  ca_cert: "/etc/nebula/subca.crt"');
+      lines.push('  ca_key: "/etc/nebula/subca.key"');
+      lines.push('  root_ca_cert: "/etc/nebula/ca.crt"');
+      lines.push("");
+    }
+
+    if (n.syncAgent) {
+      const cpNode = m.nodes.find((x) => x.controlPlane) || lhs[0];
+      const cpUrl = cpNode ? `http://${cpNode.vpnIp}:4299` : "http://10.100.0.1:4299";
+      lines.push("sync_agent:");
+      lines.push("  enabled: true");
+      lines.push(`  control_plane_url: ${JSON.stringify(cpUrl)}`);
+      lines.push(`  network_id: ${JSON.stringify(net.name)}`);
+      lines.push(`  node_id: ${JSON.stringify(n.id)}`);
+      lines.push('  control_plane_public_key: "<base64-ed25519-pubkey>"');
+      lines.push('  config_path: "/etc/nebula/config.yml"');
+      lines.push('  state_dir: "/var/lib/dabula/sync"');
+      lines.push("  poll_interval: 30s");
+      lines.push("  rollback_timeout: 45s");
+      lines.push("  auto_apply: true");
+      lines.push("  auto_renew: true");
+      lines.push("  renew_before: 336h");
+      lines.push("  renew_check_interval: 6h");
+      lines.push("");
+    }
+
+    if ((n.statusListen || "").trim()) {
+      lines.push("status:");
+      lines.push(`  listen: ${JSON.stringify(n.statusListen.trim())}`);
+      lines.push("");
+    }
+
+    lines.push("firewall:");
+    lines.push("  conntrack:");
+    lines.push("    tcp_timeout: 12m");
+    lines.push("    udp_timeout: 3m");
+    lines.push("    default_timeout: 10m");
+    lines.push("  outbound:");
+    lines.push("    - port: any");
+    lines.push("      proto: any");
+    lines.push("      host: any");
+    lines.push("  inbound:");
+    lines.push("    - port: any");
+    lines.push("      proto: icmp");
+    lines.push("      host: any");
+    if (n.egressProxy) {
+      lines.push(`    - port: ${Number(n.egressPort) || 4289}`);
+      lines.push("      proto: tcp");
+      lines.push("      group: proxy-clients");
+    }
+    if (n.exitNat) {
+      lines.push("    - port: any");
+      lines.push("      proto: any");
+      lines.push("      group: exit-clients");
+      lines.push('      local_cidr: "0.0.0.0/0"');
+      if (n.isolatedExit) lines.push("      exit_nat_only: true");
+    }
+
+    return lines.join("\n");
+  }
+
+  function generateTopologyYAML() {
+    const m = uiState.model;
+    const net = m.network;
+    const cpNode = m.nodes.find((x) => x.controlPlane) || m.nodes.find((x) => x.role === "lighthouse") || m.nodes[0];
+    const exitNodes = m.nodes.filter((x) => x.exitNat);
+    const egressNodes = m.nodes.filter((x) => x.egressProxy);
+    const relayNodes = m.nodes.filter((x) => x.amRelay && x.chainPeers.length);
+    const lines = [];
+
+    lines.push("# Dabula Control Plane topology.yaml (controlplane/schema.go v1)");
+    lines.push("version: 1");
+    lines.push("rev: 1");
+    lines.push("network:");
+    lines.push(`  name: ${JSON.stringify(net.name)}`);
+    lines.push(`  cidr: ${JSON.stringify(net.cidr)}`);
+    lines.push(`  dns_domain: ${JSON.stringify(net.dnsDomain || "mesh")}`);
+    lines.push(`  default_mtu: ${Number(net.mtu) || 1300}`);
+    lines.push(`  cipher: ${JSON.stringify(net.cipher)}`);
+    lines.push('  cert_duration: "26280h"');
+    lines.push("  ipv6_disabled: true");
+    if (net.isolatedCidrs && net.isolatedCidrs.length) {
+      lines.push("  isolated_exit_cidrs:");
+      net.isolatedCidrs.forEach((c) => lines.push(`    - ${JSON.stringify(c)}`));
+    }
+    if (cpNode) {
+      lines.push("  control_plane:");
+      lines.push(`    mesh_url: "http://${cpNode.vpnIp}:4299"`);
+      lines.push('    bootstrap_url: "https://cp.example.com"');
+    }
+
+    lines.push("defaults:");
+    lines.push('  pki_layout: "linux"');
+    lines.push('  pki_dir: "/etc/nebula"');
+    lines.push("  listen:");
+    lines.push("    read_buffer: 10485760");
+    lines.push("    write_buffer: 10485760");
+    lines.push("    routines: 1");
+    if (net.pathProbe || net.bulkProbeGate) {
+      lines.push("  timers:");
+      if (net.pathProbe) lines.push('    path_probe_interval: "30s"');
+      if (net.bulkProbeGate) {
+        lines.push("    bulk_probe_gate: true");
+        lines.push('    bulk_probe_interval: "10m"');
+      }
+    }
+    lines.push("  punchy:");
+    lines.push("    punch: true");
+    lines.push("    respond: true");
+    if (m.nodes.some((x) => x.meshDns)) {
+      lines.push("  mesh_dns:");
+      lines.push("    enabled: true");
+      lines.push('    listen: "127.0.0.1:5353"');
+      lines.push(`    domain: ${JSON.stringify(net.dnsDomain || "mesh")}`);
+      lines.push('    upstreams: ["1.1.1.1:53", "8.8.8.8:53"]');
+    }
+
+    lines.push("profiles:");
+    lines.push("  lighthouse:");
+    lines.push('    role: "lighthouse"');
+    lines.push("    am_lighthouse: true");
+    lines.push("  server:");
+    lines.push('    role: "server"');
+    lines.push("  client:");
+    lines.push('    role: "client"');
+
+    if (exitNodes.length) {
+      lines.push("exit_groups:");
+      lines.push("  default-exits:");
+      lines.push('    label: "Primary Exit Pool"');
+      lines.push("    exits:");
+      exitNodes.forEach((e) => lines.push(`      - ${JSON.stringify(e.id)}`));
+      lines.push("domain_routes:");
+      lines.push('  - pattern: "*.example.com"');
+      lines.push('    exit_group: "default-exits"');
+    }
+
+    lines.push("firewall_policies:");
+    lines.push("  base-icmp:");
+    lines.push("    inbound:");
+    lines.push('      - port: "any"');
+    lines.push('        proto: "icmp"');
+    lines.push('        host: "any"');
+    if (exitNodes.length) {
+      lines.push("  exit-gateway:");
+      if (net.isolatedCidrs && net.isolatedCidrs.length) lines.push("    exit_nat_only_default: true");
+      lines.push("    inbound:");
+      lines.push('      - port: "any"');
+      lines.push('        proto: "any"');
+      lines.push('        group: "exit-clients"');
+      lines.push('        local_cidr: "0.0.0.0/0"');
+    }
+
+    if (egressNodes.length) {
+      lines.push("proxy_routers:");
+      lines.push("  standard:");
+      lines.push('    dial_timeout: "10s"');
+      lines.push('    idle_timeout: "5m"');
+      lines.push('    failure_cooldown: "15s"');
+      lines.push("    pools:");
+      lines.push("      egress:");
+      lines.push('        strategy: "lowest_rtt"');
+      lines.push("        warm_standby: true");
+      lines.push("        upstreams:");
+      egressNodes.forEach((e) => lines.push(`          - "${e.id}:${Number(e.egressPort) || 4289}"`));
+      lines.push("    listeners:");
+      lines.push('      - listen: "127.0.0.1:4290"');
+      lines.push('        default_action: "direct"');
+      lines.push("        rules:");
+      lines.push('          - pool: "egress"');
+      lines.push('            domains: ["example.org", "ifconfig.co"]');
+    }
+
+    if (relayNodes.length >= 2) {
+      lines.push("relay_chains:");
+      lines.push(`  - [${relayNodes.map((r) => JSON.stringify(r.id)).join(", ")}]`);
+    }
+
+    lines.push("nodes:");
+    m.nodes.forEach((n) => {
+      const isLh = n.role === "lighthouse" || n.role === "control-plane";
+      const prof = isLh ? "lighthouse" : (n.role === "client" ? "client" : "server");
+      lines.push(`  - id: ${JSON.stringify(n.id)}`);
+      lines.push(`    name: ${JSON.stringify(n.id)}`);
+      lines.push(`    vpn_ip: ${JSON.stringify(n.vpnIp)}`);
+      lines.push(`    profile: ${JSON.stringify(prof)}`);
+      if (n.groups.length) lines.push(`    groups: [${n.groups.map((g) => JSON.stringify(g)).join(", ")}]`);
+      if (n.exitNat && n.exitNatMode === "internet") lines.push('    cert_subnets: ["0.0.0.0/0"]');
+      if ((n.publicEndpoint || "").trim()) lines.push(`    public_endpoints: [${JSON.stringify(n.publicEndpoint.trim())}]`);
+      if (n.useUplinks && n.uplinks.length) {
+        lines.push("    uplinks:");
+        n.uplinks.forEach((u) => {
+          lines.push(`      - name: ${JSON.stringify(u.name)}`);
+          lines.push(`        host: ${JSON.stringify(u.host || "0.0.0.0")}`);
+          lines.push(`        port: ${Number(u.port) || 0}`);
+          if ((u.mark || "").trim()) lines.push(`        mark: ${JSON.stringify(u.mark.trim())}`);
+        });
+      } else {
+        lines.push(`    port: ${Number(n.port) || 0}`);
+      }
+      if (n.amRelay) lines.push("    am_relay: true");
+      if (n.useMap) lines.push("    use_map: true");
+      if (n.useChains) lines.push("    use_chains: true");
+      if (n.exitNat) {
+        lines.push("    exit_nat:");
+        lines.push(`      mode: ${JSON.stringify(n.exitNatMode)}`);
+        lines.push("    firewall_policies: [\"base-icmp\", \"exit-gateway\"]");
+      } else {
+        lines.push("    firewall_policies: [\"base-icmp\"]");
+      }
+      if (n.egressProxy) {
+        lines.push("    egress_proxy:");
+        lines.push("      enabled: true");
+        lines.push(`      port: ${Number(n.egressPort) || 4289}`);
+      }
+      if (n.proxyRouter && egressNodes.length) {
+        lines.push('    proxy_router: "standard"');
+      }
+      if (n.exitClient) {
+        lines.push("    exit_client:");
+        lines.push("      default_enabled: true");
+        if (exitNodes.length) lines.push('      exit_group: "default-exits"');
+        lines.push(`      auto_failover: ${!!n.autoFailover}`);
+      }
+      if (n.vpnPanel) {
+        lines.push("    vpn_panel:");
+        lines.push("      enabled: true");
+        lines.push(`      listen: ${JSON.stringify(n.vpnPanelListen)}`);
+        lines.push(`      always_on: ${!!n.alwaysOn}`);
+      }
+    });
+
+    return lines.join("\n");
+  }
+
+  function generatePKICLI() {
+    const m = uiState.model;
+    const net = m.network;
+    const prefixBits = (net.cidr.split("/")[1] || "24").trim();
+    const hasCP = m.nodes.some((n) => n.controlPlane || n.syncAgent);
+    const lines = [];
+
+    lines.push("#!/usr/bin/env sh");
+    lines.push("set -eu");
+    lines.push(`# Dabula PKI & Node Bootstrap for "${net.name}" (${net.cidr}) — Curve: ${net.curve}`);
+    lines.push("");
+    lines.push("# 1. Create offline Root CA");
+    lines.push(`nebula-cert ca -name ${JSON.stringify(net.name)} -curve ${JSON.stringify(net.curve)} -out-crt ca.crt -out-key ca.key`);
+    lines.push("");
+
+    if (hasCP) {
+      lines.push("# 2. Issue Sub-CA for Control Plane auto-renewal (keep root ca.key offline!)");
+      lines.push(`nebula-cert sign-subca -ca-crt ca.crt -ca-key ca.key -name "${net.name}-subca" -networks ${JSON.stringify(net.cidr)} -duration 8760h -out-crt subca.crt -out-key subca.key`);
+      lines.push("");
+    }
+
+    lines.push("# 3. Sign per-node certificates");
+    m.nodes.forEach((n) => {
+      const grpFlag = n.groups.length ? ` -groups ${JSON.stringify(n.groups.join(","))}` : "";
+      const subFlag = n.exitNat ? ' -subnets "0.0.0.0/0"' : "";
+      lines.push(`nebula-cert sign -ca-crt ${hasCP ? "subca.crt" : "ca.crt"} -ca-key ${hasCP ? "subca.key" : "ca.key"} -name ${JSON.stringify(n.id)} -ip "${n.vpnIp}/${prefixBits}"${grpFlag}${subFlag} -out-crt ${n.id}.crt -out-key ${n.id}.key`);
+    });
+    lines.push("");
+    lines.push("# 4. Alternative: generate node keypair locally (for Control Plane enrollment)");
+    lines.push(`nebula -keygen -curve ${JSON.stringify(net.curve)} -out-key /etc/nebula/node.key -out-pub /etc/nebula/node.pub`);
+    lines.push("");
+    if (hasCP) {
+      lines.push("# 5. 1-command automated host bootstrap (Linux / macOS)");
+      lines.push("curl -fsSL 'https://cp.example.com/bootstrap/install.sh' | sudo sh -s -- --token '<one-time-bootstrap-token>'");
+      lines.push("");
+    }
+    lines.push("# 6. Validate compiled config before reload/restart");
+    lines.push("nebula -test -config /etc/nebula/config.yml");
+    return lines.join("\n");
+  }
+
+  function generateOSTuning() {
+    const m = uiState.model;
+    const net = m.network;
+    const markedUplinks = [];
+    m.nodes.forEach((n) => {
+      if (n.useUplinks) {
+        n.uplinks.forEach((u) => {
+          if ((u.mark || "").trim()) markedUplinks.push({ node: n.id, ...u });
+        });
+      }
+    });
+    const hasDesktop = m.nodes.some((n) => n.vpnPanel || n.role === "client");
+    const lines = [];
+
+    lines.push("#!/usr/bin/env sh");
+    lines.push(`# OS Tuning & Policy Routing for "${net.name}"`);
+    lines.push("");
+    if (net.bbr) {
+      lines.push("# === Linux sysctl: BBR congestion control, fq qdisc & 10 MB UDP buffers ===");
+      lines.push("cat <<'EOF' | sudo tee /etc/sysctl.d/99-dabula.conf");
+      lines.push("net.core.default_qdisc = fq");
+      lines.push("net.ipv4.tcp_congestion_control = bbr");
+      lines.push("net.core.rmem_max = 16777216");
+      lines.push("net.core.wmem_max = 16777216");
+      lines.push("net.core.rmem_default = 2621440");
+      lines.push("net.core.wmem_default = 2621440");
+      lines.push("EOF");
+      lines.push("sudo sysctl --system");
+      lines.push("");
+    }
+
+    if (markedUplinks.length) {
+      lines.push("# === Linux SO_MARK Multi-WAN Policy Routing ===");
+      markedUplinks.forEach((u, i) => {
+        const tbl = 100 + i + 1;
+        const gw = `198.51.100.${i === 0 ? 1 : 129}`;
+        const dev = `eth${i}`;
+        lines.push(`# Node "${u.node}" uplink "${u.name}" (mark ${u.mark})`);
+        lines.push(`sudo ip rule add fwmark ${u.mark} lookup ${tbl} pref ${1000 + i}`);
+        lines.push(`sudo ip route replace default via ${gw} dev ${dev} table ${tbl}`);
+      });
+      lines.push("");
+    }
+
+    if (hasDesktop) {
+      lines.push("# === macOS LaunchDaemon (/Library/LaunchDaemons/net.defined.nebula.plist) ===");
+      lines.push("# IMPORTANT: Use ProcessType=Interactive and Nice=-10 on Apple Silicon.");
+      lines.push("# NEVER set ProcessType=Background (E-core throttling causes UDP drops and false exit_client failovers).");
+      lines.push("cat <<'PLIST'");
+      lines.push('<key>ProcessType</key><string>Interactive</string>');
+      lines.push('<key>Nice</key><integer>-10</integer>');
+      lines.push("PLIST");
+    }
+
+    if (!net.bbr && !markedUplinks.length && !hasDesktop) {
+      lines.push("# Enable 'Linux BBR + fq tuning' or add SO_MARK uplinks / desktop client nodes to generate OS scripts.");
+    }
+    return lines.join("\n");
+  }
+
+  function highlightYAML(text) {
+    return text.split("\n").map((line) => {
+      const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      if (/^\s*#/.test(line)) return `<span class="yc">${esc(line)}</span>`;
+      let out = esc(line);
+      out = out.replace(/^(\s*-?\s*)([A-Za-z0-9_.-]+)(:)(.*)$/, (_, pre, k, col, rest) => {
+        let r = rest.replace(/(&quot;[^&]*&quot;|"[^"]*")/g, '<span class="ys">$1</span>');
+        r = r.replace(/(#.*)$/, '<span class="yc">$1</span>');
+        r = r.replace(/\b(true|false|\d+)\b/g, '<span class="yn">$1</span>');
+        return `${pre}<span class="yk">${k}</span>${col}${r}`;
+      });
+      return out;
+    }).join("\n");
+  }
+
+  function renderPresets() {
+    const grid = document.getElementById("presetsGrid");
+    grid.innerHTML = PRESETS.map((p) => {
+      const loc = p[uiState.lang];
+      const active = p.id === uiState.presetId ? " active" : "";
+      return `<button type="button" class="preset-card${active}" data-preset="${p.id}">
+        <div class="preset-top"><span class="preset-title">${loc.title}</span><span class="preset-tag">${p.tag}</span></div>
+        <div class="preset-desc">${loc.desc}</div>
+      </button>`;
+    }).join("");
+  }
+
+  function renderNetworkForm() {
+    const net = uiState.model.network;
+    document.getElementById("netName").value = net.name;
+    document.getElementById("netCidr").value = net.cidr;
+    document.getElementById("netDns").value = net.dnsDomain;
+    document.getElementById("netCipher").value = net.cipher;
+    document.getElementById("netCurve").value = net.curve;
+    document.getElementById("netMtu").value = net.mtu;
+    document.getElementById("chkBulkProbe").checked = !!net.bulkProbeGate;
+    document.getElementById("chkPathProbe").checked = !!net.pathProbe;
+    document.getElementById("chkOffloads").checked = !!net.udpOffloads;
+    document.getElementById("chkBbr").checked = !!net.bbr;
+  }
+
+  function renderNodes(issues) {
+    const t = I18N[uiState.lang];
+    const m = uiState.model;
+    if (uiState.selectedNodeIdx >= m.nodes.length) uiState.selectedNodeIdx = m.nodes.length - 1;
+    if (uiState.outNodeIdx >= m.nodes.length) uiState.outNodeIdx = m.nodes.length - 1;
+
+    document.getElementById("nodePills").innerHTML = m.nodes.map((n, i) => {
+      const hasErr = issues.some((it) => it.nodeIdx === i && it.level === "error");
+      return `<button type="button" class="node-pill${i === uiState.selectedNodeIdx ? " active" : ""}" data-select-node="${i}">
+        <span class="role-badge">${escHtml(n.role)}</span>
+        <span>${escHtml(n.id)}</span>
+        <span class="node-ip">${escHtml(n.vpnIp)}</span>
+        ${hasErr ? '<span class="node-flag" title="Validation error"></span>' : ""}
+      </button>`;
+    }).join("");
+
+    const n = m.nodes[uiState.selectedNodeIdx];
+    const ed = document.getElementById("nodeEditor");
+    ed.innerHTML = `
+      <div class="form-grid">
+        <div class="field"><label>${t.nodeId}</label><input type="text" class="mono-in" data-nf="id" value="${escAttr(n.id)}"></div>
+        <div class="field"><label>${t.vpnIp}</label><input type="text" class="mono-in" data-nf="vpnIp" value="${escAttr(n.vpnIp)}"></div>
+        <div class="field"><label>${t.role}</label>
+          <select data-nf="role">
+            ${["lighthouse", "server", "relay", "exit", "client", "control-plane"].map((r) => `<option value="${r}"${n.role === r ? " selected" : ""}>${t.roles[r]}</option>`).join("")}
+          </select>
+        </div>
+        <div class="field"><label>${t.pubEp}</label><input type="text" class="mono-in" data-nf="publicEndpoint" value="${escAttr(n.publicEndpoint)}" placeholder="198.51.100.10:4242"></div>
+        <div class="field"><label>${t.groups}</label><input type="text" class="mono-in" data-nf="groups" value="${escAttr(n.groups.join(", "))}"></div>
+        <div class="field"><label>${t.statusListen}</label><input type="text" class="mono-in" data-nf="statusListen" value="${escAttr(n.statusListen)}"></div>
+        <div class="field"><label>${t.routines}</label><input type="number" min="1" max="16" class="mono-in" data-nf="routines" value="${n.routines}"></div>
+        <div class="field"><label>${t.port}</label><input type="number" min="0" max="65535" class="mono-in" data-nf="port" value="${n.port}"${n.useUplinks ? " disabled" : ""}></div>
+      </div>
+
+      <div class="sub-panel">
+        <div class="sub-head">
+          <label class="chk-pill"><input type="checkbox" data-nf-bool="useUplinks"${n.useUplinks ? " checked" : ""}><span>${t.subUplinks}</span></label>
+          ${n.useUplinks ? `<button type="button" class="btn-sm" id="addUplinkBtn">${t.addUplink}</button>` : `<span class="card-hint">${t.uplinkHint}</span>`}
+        </div>
+        ${n.useUplinks ? n.uplinks.map((u, ui) => `
+          <div class="uplink-row">
+            <input type="text" value="${escAttr(u.name)}" data-up="${ui}" data-uf="name" placeholder="name" aria-label="Uplink name">
+            <input type="number" value="${u.port}" data-up="${ui}" data-uf="port" placeholder="port" aria-label="Uplink port">
+            <input type="text" value="${escAttr(u.mark)}" data-up="${ui}" data-uf="mark" placeholder="0x10" aria-label="SO_MARK">
+            <input type="text" value="${escAttr(u.host)}" data-up="${ui}" data-uf="host" placeholder="0.0.0.0" aria-label="Bind host">
+            <button type="button" class="btn-sm danger" data-del-up="${ui}" aria-label="Remove uplink">&times;</button>
+          </div>
+        `).join("") : ""}
+      </div>
+
+      <div class="sub-panel">
+        <div class="sub-head"><span class="sub-title">${t.subRelay}</span></div>
+        <div class="toggles-row" style="margin-top:0;margin-bottom:8px;">
+          <label class="chk-pill"><input type="checkbox" data-nf-bool="amRelay"${n.amRelay ? " checked" : ""}><span>${t.amRelay}</span></label>
+          <label class="chk-pill"><input type="checkbox" data-nf-bool="useRelays"${n.useRelays ? " checked" : ""}><span>${t.useRelays}</span></label>
+          <label class="chk-pill"><input type="checkbox" data-nf-bool="useMap"${n.useMap ? " checked" : ""}><span>${t.useMap}</span></label>
+          <label class="chk-pill"><input type="checkbox" data-nf-bool="useChains"${n.useChains ? " checked" : ""}><span>${t.useChains}</span></label>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label>${t.relaysList}</label><input type="text" class="mono-in" data-nf="relays" value="${escAttr(n.relays.join(", "))}" placeholder="10.100.0.2"></div>
+          <div class="field"><label>${t.chainPeers}</label><input type="text" class="mono-in" data-nf="chainPeers" value="${escAttr(n.chainPeers.join(", "))}" placeholder="10.100.0.3"></div>
+          <div class="field"><label>${t.relayRetry}</label><input type="text" class="mono-in" data-nf="relayDirectRetry" value="${escAttr(n.relayDirectRetry)}" placeholder="30s"></div>
+        </div>
+      </div>
+
+      <div class="sub-panel">
+        <div class="sub-head"><span class="sub-title">${t.subExit}</span></div>
+        <div class="toggles-row" style="margin-top:0;margin-bottom:8px;">
+          <label class="chk-pill"><input type="checkbox" data-nf-bool="exitNat"${n.exitNat ? " checked" : ""}><span>${t.exitNatOn}</span></label>
+          <label class="chk-pill"><input type="checkbox" data-nf-bool="isolatedExit"${n.isolatedExit ? " checked" : ""}><span>${t.isolatedOn}</span></label>
+          <label class="chk-pill"><input type="checkbox" data-nf-bool="exitClient"${n.exitClient ? " checked" : ""}><span>${t.exitClientOn}</span></label>
+          <label class="chk-pill"><input type="checkbox" data-nf-bool="autoFailover"${n.autoFailover ? " checked" : ""}><span>${t.autoFailover}</span></label>
+        </div>
+        <div class="form-grid">
+          <div class="field"><label>${t.exitMode}</label>
+            <select data-nf="exitNatMode">
+              <option value="internet"${n.exitNatMode === "internet" ? " selected" : ""}>internet (0.0.0.0/0)</option>
+              <option value="lan"${n.exitNatMode === "lan" ? " selected" : ""}>lan (narrow)</option>
+            </select>
+          </div>
+          <div class="field"><label>${t.exitTargets}</label><input type="text" class="mono-in" data-nf="exitClientExits" value="${escAttr(n.exitClientExits.join(", "))}" placeholder="10.100.0.21"></div>
+          <div class="field"><label>${t.splitRoutes}</label><input type="text" class="mono-in" data-nf="splitRoutes" value="${escAttr(n.splitRoutes)}" placeholder="192.168.10.0/24=direct"></div>
+        </div>
+      </div>
+
+      <div class="sub-panel">
+        <div class="sub-head"><span class="sub-title">${t.subProxy} &amp; ${t.subPanel}</span></div>
+        <div class="toggles-row" style="margin-top:0;margin-bottom:8px;">
+          <label class="chk-pill"><input type="checkbox" data-nf-bool="egressProxy"${n.egressProxy ? " checked" : ""}><span>${t.egressOn}</span></label>
+          <label class="chk-pill"><input type="checkbox" data-nf-bool="proxyRouter"${n.proxyRouter ? " checked" : ""}><span>${t.proxyRouterOn}</span></label>
+          <label class="chk-pill"><input type="checkbox" data-nf-bool="vpnPanel"${n.vpnPanel ? " checked" : ""}><span>${t.vpnPanelOn}</span></label>
+          <label class="chk-pill"><input type="checkbox" data-nf-bool="alwaysOn"${n.alwaysOn ? " checked" : ""}><span>${t.alwaysOn}</span></label>
+          <label class="chk-pill"><input type="checkbox" data-nf-bool="meshDns"${n.meshDns ? " checked" : ""}><span>${t.meshDnsOn}</span></label>
+          <label class="chk-pill"><input type="checkbox" data-nf-bool="controlPlane"${n.controlPlane ? " checked" : ""}><span>${t.cpOn}</span></label>
+          <label class="chk-pill"><input type="checkbox" data-nf-bool="syncAgent"${n.syncAgent ? " checked" : ""}><span>${t.syncOn}</span></label>
+        </div>
+        <div class="form-grid-2">
+          <div class="field"><label>${t.vpnPanelListen}</label><input type="text" class="mono-in" data-nf="vpnPanelListen" value="${escAttr(n.vpnPanelListen)}"></div>
+          <div class="field"><label>${t.meshDnsListen}</label><input type="text" class="mono-in" data-nf="meshDnsListen" value="${escAttr(n.meshDnsListen)}"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderValidator(issues) {
+    const t = I18N[uiState.lang];
+    const errs = issues.filter((i) => i.level === "error").length;
+    const warns = issues.filter((i) => i.level === "warn").length;
+    const pill = document.getElementById("validatorPill");
+    const pillText = document.getElementById("validatorPillText");
+
+    pill.className = "status-pill " + (errs ? "error" : warns ? "warn" : "valid");
+    pillText.textContent = (!errs && !warns) ? t.validOk : t.validErrCount(errs, warns);
+
+    const list = document.getElementById("validatorList");
+    if (!issues.length) {
+      list.innerHTML = `<div class="val-item ok"><strong>OK</strong><span>${t.valPassed}</span></div>`;
+    } else {
+      list.innerHTML = issues.map((it) =>
+        `<div class="val-item ${it.level}"><strong>${it.level === "error" ? "ERR" : "WARN"}</strong><span>${it.msg}</span></div>`
+      ).join("");
+    }
+  }
+
+  function getOutputPayload() {
+    if (uiState.activeTab === "config") {
+      const n = uiState.model.nodes[uiState.outNodeIdx] || uiState.model.nodes[0];
+      return { text: generateNodeConfigYAML(uiState.outNodeIdx), filename: `${n.id}-config.yml`, kind: "yaml" };
+    }
+    if (uiState.activeTab === "topology") {
+      return { text: generateTopologyYAML(), filename: "topology.yaml", kind: "yaml" };
+    }
+    if (uiState.activeTab === "pki") {
+      return { text: generatePKICLI(), filename: "pki-bootstrap.sh", kind: "sh" };
+    }
+    return { text: generateOSTuning(), filename: "os-tuning.sh", kind: "sh" };
+  }
+
+  function renderOutput() {
+    const m = uiState.model;
+    const sel = document.getElementById("outNodeSelect");
+    sel.innerHTML = m.nodes.map((n, i) => `<option value="${i}"${i === uiState.outNodeIdx ? " selected" : ""}>${escHtml(n.id)} (${escHtml(n.vpnIp)})</option>`).join("");
+    document.getElementById("nodeSelectWrap").style.visibility = uiState.activeTab === "config" ? "visible" : "hidden";
+
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-tab") === uiState.activeTab);
+    });
+
+    const out = getOutputPayload();
+    document.getElementById("codeViewer").innerHTML = highlightYAML(out.text);
+  }
+
+  function renderLabels() {
+    const t = I18N[uiState.lang];
+    document.documentElement.lang = uiState.lang;
+    document.getElementById("uiTitle").textContent = t.title;
+    document.getElementById("uiSubtitle").textContent = t.subtitle;
+    document.getElementById("backDocsLink").textContent = t.docsLink;
+    document.getElementById("backDocsLink").href = `../#/${uiState.lang}/constructor`;
+    document.getElementById("presetsHeading").textContent = t.presetsHeading;
+    document.getElementById("presetsHint").textContent = t.presetsHint;
+    document.getElementById("netCardTitle").textContent = t.netCardTitle;
+    document.getElementById("netCardHint").textContent = t.netCardHint;
+    document.getElementById("lblNetName").textContent = t.netName;
+    document.getElementById("lblNetCidr").textContent = t.netCidr;
+    document.getElementById("lblNetDns").textContent = t.netDns;
+    document.getElementById("lblNetCipher").textContent = t.netCipher;
+    document.getElementById("lblNetCurve").textContent = t.netCurve;
+    document.getElementById("lblNetMtu").textContent = t.netMtu;
+    document.getElementById("lblBulkProbe").textContent = t.bulkProbe;
+    document.getElementById("lblPathProbe").textContent = t.pathProbe;
+    document.getElementById("lblOffloads").textContent = t.offloads;
+    document.getElementById("lblBbr").textContent = t.bbr;
+    document.getElementById("nodesCardTitle").textContent = t.nodesCardTitle;
+    document.getElementById("addNodeBtn").textContent = t.addNode;
+    document.getElementById("dupNodeBtn").textContent = t.dupNode;
+    document.getElementById("delNodeBtn").textContent = t.delNode;
+    document.getElementById("valCardTitle").textContent = t.valCardTitle;
+    document.getElementById("valCardHint").textContent = t.valCardHint;
+    document.getElementById("tabConfig").textContent = t.tabConfig;
+    document.getElementById("tabTopology").textContent = t.tabTopology;
+    document.getElementById("tabPki").textContent = t.tabPki;
+    document.getElementById("tabOs").textContent = t.tabOs;
+    document.getElementById("lblOutNode").textContent = t.outNode;
+    document.getElementById("copyOutBtn").textContent = t.copy;
+    document.getElementById("dlOutBtn").textContent = t.download;
+
+    document.querySelectorAll("[data-lang]").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-lang") === uiState.lang);
+    });
+    document.getElementById("themeBtn").textContent = uiState.theme === "dark" ? t.themeLight : t.themeDark;
+  }
+
+  function escAttr(s) {
+    return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  }
+
+  function escHtml(s) {
+    return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function refreshValidationAndOutput() {
+    const issues = validateModel();
+    renderValidator(issues);
+    renderOutput();
+    // update error dots on pills without stealing focus
+    document.querySelectorAll("[data-select-node]").forEach((btn) => {
+      const idx = Number(btn.getAttribute("data-select-node"));
+      const n = uiState.model.nodes[idx];
+      if (!n) return;
+      const hasErr = issues.some((it) => it.nodeIdx === idx && it.level === "error");
+      const existingDot = btn.querySelector(".node-flag");
+      if (hasErr && !existingDot) btn.insertAdjacentHTML("beforeend", '<span class="node-flag"></span>');
+      else if (!hasErr && existingDot) existingDot.remove();
+      btn.querySelector("span:nth-child(2)").textContent = n.id;
+      btn.querySelector(".node-ip").textContent = n.vpnIp;
+      btn.querySelector(".role-badge").textContent = n.role;
+    });
+  }
+
+  function renderAll() {
+    document.documentElement.setAttribute("data-theme", uiState.theme);
+    renderLabels();
+    renderPresets();
+    renderNetworkForm();
+    const issues = validateModel();
+    renderNodes(issues);
+    renderValidator(issues);
+    renderOutput();
+  }
+
+  // Event wiring
+  document.getElementById("presetsGrid").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-preset]");
+    if (btn) loadPreset(btn.getAttribute("data-preset"));
+  });
+
+  document.querySelectorAll("[data-lang]").forEach((b) => {
+    b.addEventListener("click", () => {
+      uiState.lang = b.getAttribute("data-lang");
+      renderAll();
+    });
+  });
+
+  document.getElementById("themeBtn").addEventListener("click", () => {
+    uiState.theme = uiState.theme === "dark" ? "light" : "dark";
+    localStorage.setItem("dabula_ctor_theme", uiState.theme);
+    renderAll();
+  });
+
+  // Network fields
+  const bindNet = (id, key, type) => {
+    document.getElementById(id).addEventListener("input", (e) => {
+      const val = type === "bool" ? e.target.checked : (type === "num" ? Number(e.target.value) : e.target.value);
+      uiState.model.network[key] = val;
+      refreshValidationAndOutput();
+    });
+  };
+  bindNet("netName", "name", "str");
+  bindNet("netCidr", "cidr", "str");
+  bindNet("netDns", "dnsDomain", "str");
+  bindNet("netCipher", "cipher", "str");
+  bindNet("netCurve", "curve", "str");
+  bindNet("netMtu", "mtu", "num");
+  bindNet("chkBulkProbe", "bulkProbeGate", "bool");
+  bindNet("chkPathProbe", "pathProbe", "bool");
+  bindNet("chkOffloads", "udpOffloads", "bool");
+  bindNet("chkBbr", "bbr", "bool");
+
+  // Node add/dup/del/select
+  document.getElementById("addNodeBtn").addEventListener("click", () => {
+    const n = uiState.model.nodes.length + 1;
+    uiState.model.nodes.push(mkNode({ id: `node-${n}`, vpnIp: `10.100.0.${10 + n}`, role: "server" }));
+    uiState.selectedNodeIdx = uiState.model.nodes.length - 1;
+    uiState.outNodeIdx = uiState.selectedNodeIdx;
+    renderAll();
+  });
+
+  document.getElementById("dupNodeBtn").addEventListener("click", () => {
+    const src = uiState.model.nodes[uiState.selectedNodeIdx];
+    const copy = JSON.parse(JSON.stringify(src));
+    copy.id = `${src.id}-copy`;
+    const parts = copy.vpnIp.split(".");
+    if (parts.length === 4) parts[3] = String(Math.min(254, (Number(parts[3]) || 10) + 1));
+    copy.vpnIp = parts.join(".");
+    uiState.model.nodes.push(copy);
+    uiState.selectedNodeIdx = uiState.model.nodes.length - 1;
+    uiState.outNodeIdx = uiState.selectedNodeIdx;
+    renderAll();
+  });
+
+  document.getElementById("delNodeBtn").addEventListener("click", () => {
+    if (uiState.model.nodes.length <= 1) return;
+    uiState.model.nodes.splice(uiState.selectedNodeIdx, 1);
+    uiState.selectedNodeIdx = Math.max(0, uiState.selectedNodeIdx - 1);
+    uiState.outNodeIdx = uiState.selectedNodeIdx;
+    renderAll();
+  });
+
+  document.getElementById("nodePills").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-select-node]");
+    if (!btn) return;
+    uiState.selectedNodeIdx = Number(btn.getAttribute("data-select-node"));
+    uiState.outNodeIdx = uiState.selectedNodeIdx;
+    renderAll();
+  });
+
+  document.getElementById("nodeEditor").addEventListener("input", (e) => {
+    const n = uiState.model.nodes[uiState.selectedNodeIdx];
+    const t = e.target;
+    if (t.hasAttribute("data-nf")) {
+      const k = t.getAttribute("data-nf");
+      if (k === "groups" || k === "relays" || k === "chainPeers" || k === "exitClientExits") {
+        n[k] = t.value.split(",").map((s) => s.trim()).filter(Boolean);
+      } else if (k === "routines" || k === "port") {
+        n[k] = Number(t.value) || 0;
+      } else {
+        n[k] = t.value;
+      }
+      refreshValidationAndOutput();
+    } else if (t.hasAttribute("data-up")) {
+      const ui = Number(t.getAttribute("data-up"));
+      const uf = t.getAttribute("data-uf");
+      n.uplinks[ui][uf] = uf === "port" ? (Number(t.value) || 0) : t.value;
+      refreshValidationAndOutput();
+    }
+  });
+
+  document.getElementById("nodeEditor").addEventListener("change", (e) => {
+    const n = uiState.model.nodes[uiState.selectedNodeIdx];
+    const t = e.target;
+    if (t.hasAttribute("data-nf-bool")) {
+      const k = t.getAttribute("data-nf-bool");
+      n[k] = t.checked;
+      if (k === "useUplinks") {
+        if (n.useUplinks && !n.uplinks.length) n.uplinks.push({ name: "primary", host: "0.0.0.0", port: 0, mark: "" });
+        renderAll();
+      } else {
+        refreshValidationAndOutput();
+      }
+    } else if (t.getAttribute("data-nf") === "role") {
+      n.role = t.value;
+      renderAll();
+    }
+  });
+
+  document.getElementById("nodeEditor").addEventListener("click", (e) => {
+    const n = uiState.model.nodes[uiState.selectedNodeIdx];
+    if (e.target.id === "addUplinkBtn") {
+      if (n.uplinks.length < 4) {
+        n.uplinks.push({ name: `leg-${n.uplinks.length + 1}`, host: "0.0.0.0", port: 0, mark: "" });
+        renderAll();
+      }
+    } else if (e.target.hasAttribute("data-del-up")) {
+      const idx = Number(e.target.getAttribute("data-del-up"));
+      if (n.uplinks.length > 1) {
+        n.uplinks.splice(idx, 1);
+        renderAll();
+      }
+    }
+  });
+
+  document.querySelector(".tabs-group").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-tab]");
+    if (!btn) return;
+    uiState.activeTab = btn.getAttribute("data-tab");
+    renderOutput();
+  });
+
+  document.getElementById("outNodeSelect").addEventListener("change", (e) => {
+    uiState.outNodeIdx = Number(e.target.value) || 0;
+    renderOutput();
+  });
+
+  document.getElementById("copyOutBtn").addEventListener("click", () => {
+    const out = getOutputPayload();
+    navigator.clipboard?.writeText(out.text).catch(() => {});
+    const btn = document.getElementById("copyOutBtn");
+    btn.textContent = I18N[uiState.lang].copied;
+    setTimeout(() => { btn.textContent = I18N[uiState.lang].copy; }, 1400);
+  });
+
+  document.getElementById("dlOutBtn").addEventListener("click", () => {
+    const out = getOutputPayload();
+    const blob = new Blob([out.text], { type: "text/plain;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = out.filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+
+  loadPreset("antidpi");
+})();
+</script>
+</body>
+</html>
