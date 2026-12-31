@@ -820,6 +820,22 @@ func (c *Control) ReloadRouteSets() {
 	}
 }
 
+// ConfigureExitClient applies a partial or full runtime update to exitClient.
+func (c *Control) ConfigureExitClient(update ExitClientUpdate) error {
+	if c == nil || c.f == nil || c.f.exitClient == nil {
+		return errors.New("exit_client is unavailable")
+	}
+	return c.f.exitClient.Configure(update)
+}
+
+// ExitClientSnapshot returns a point-in-time snapshot of exitClient state.
+func (c *Control) ExitClientSnapshot() (ExitClientSnapshot, bool) {
+	if c == nil || c.f == nil || c.f.exitClient == nil {
+		return ExitClientSnapshot{}, false
+	}
+	return c.f.exitClient.Snapshot(time.Now()), true
+}
+
 // ActiveExitForDNS returns the active exit IP when default exit routing is
 // enabled and an active exit is selected, or (zero, false) otherwise.
 func (c *Control) ActiveExitForDNS() (netip.Addr, bool) {

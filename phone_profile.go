@@ -717,6 +717,7 @@ func RenderPhoneProfileConfigYAML(p *PhoneProfile, opts PhoneConfigOptions) (str
 			"enabled":         true,
 			"exits":           exits,
 			"default_enabled": true,
+			"direct_mode":     "userspace",
 			"pin_manual_exit": true,
 			"auto_failover":   true,
 			"auto_failback":   false,

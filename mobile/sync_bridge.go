@@ -18,7 +18,9 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,12 +73,50 @@ type syncBundleSummaryJSON struct {
 	NodeID             string                            `json:"node_id"`
 	ExitGroups         map[string]controlplane.ExitGroup `json:"exit_groups"`
 	DefaultExitGroup   string                            `json:"default_exit_group"`
+	DefaultAction      string                            `json:"default_action,omitempty"`
 	Exits              []string                          `json:"exits"`
 	Lighthouses        []controlplane.LighthouseEndpoint `json:"lighthouses"`
 	DomainRoutes       []controlplane.DomainRoute        `json:"domain_routes"`
+	RouteSets          []controlplane.RouteSetRef        `json:"route_sets"`
 	DNSHostCount       int                               `json:"dns_host_count"`
 	AppliedAt          int64                             `json:"applied_at,omitempty"`
 	RestartRecommended bool                              `json:"restart_recommended,omitempty"`
+}
+
+type mobileRouteSetSummaryJSON struct {
+	Name      string   `json:"name"`
+	Type      string   `json:"type"`
+	Action    string   `json:"action"`
+	Path      string   `json:"path,omitempty"`
+	Asset     string   `json:"asset,omitempty"`
+	Countries []string `json:"countries,omitempty"`
+	Via       []string `json:"via,omitempty"`
+	ExitGroup string   `json:"exit_group,omitempty"`
+	Optional  bool     `json:"optional,omitempty"`
+}
+
+type mobileRouteSetStatusJSON struct {
+	NetworkID         string                      `json:"network_id"`
+	PendingSync       bool                        `json:"pending_sync"`
+	DirectSuppressed  bool                        `json:"direct_suppressed"`
+	BlockingRouteSets []string                    `json:"blocking_route_sets"`
+	DefaultAction     string                      `json:"default_action"`
+	RouteSets         []mobileRouteSetSummaryJSON `json:"route_sets"`
+	ManifestRev       uint64                      `json:"manifest_rev"`
+	Stale             bool                        `json:"stale"`
+	LastSyncAt        time.Time                   `json:"last_sync_at,omitzero"`
+	LastError         string                      `json:"last_error,omitempty"`
+	VerifiedAssets    []string                    `json:"verified_assets"`
+}
+
+func defaultRouteSetStatusJSON(networkID string) string {
+	raw, _ := json.Marshal(mobileRouteSetStatusJSON{
+		NetworkID:         networkID,
+		BlockingRouteSets: []string{},
+		RouteSets:         []mobileRouteSetSummaryJSON{},
+		VerifiedAssets:    []string{},
+	})
+	return string(raw)
 }
 
 type mobileSyncStatusJSON struct {
@@ -106,13 +146,32 @@ func defaultSyncStatusJSON() string {
 	return string(raw)
 }
 
+type netRouteSetState struct {
+	syncedLiveApplied     bool
+	hasSyncedExitGroups   bool
+	syncedExitGroups      map[string]controlplane.ExitGroup
+	syncedRouteSets       []controlplane.RouteSetRef
+	syncedDefaultAction   string
+	hasLocalExitGroups    bool
+	localExitGroups       map[string]controlplane.ExitGroup
+	localRouteSets        []controlplane.RouteSetRef
+	localDefaultAction    string
+	appliedDefaultAction  bool
+	offlineManifestRev    uint64
+	offlineStale          bool
+	offlineVerifiedAssets []string
+	offlineErr            string
+}
+
 type mobileSyncBridge struct {
 	multi *MultiNode
 
-	configMu sync.Mutex
-	mu       sync.RWMutex
-	runners  map[string]*netSyncRunner
-	closed   bool
+	configMu    sync.Mutex
+	mu          sync.RWMutex
+	runners     map[string]*netSyncRunner
+	routeMu     sync.Mutex
+	routeStates map[string]*netRouteSetState
+	closed      bool
 
 	// httpClientOverride allows tests to inject an *http.Client (e.g. httptest.Server.Client())
 	// without bypassing SyncAgent / RenewalAgent HTTP logic.
@@ -126,9 +185,10 @@ func newMobileSyncBridge(m *MultiNode) *mobileSyncBridge {
 		nowFn = m.nowFn
 	}
 	return &mobileSyncBridge{
-		multi:   m,
-		runners: make(map[string]*netSyncRunner),
-		nowFn:   nowFn,
+		multi:       m,
+		runners:     make(map[string]*netSyncRunner),
+		routeStates: make(map[string]*netRouteSetState),
+		nowFn:       nowFn,
 	}
 }
 
@@ -210,6 +270,9 @@ func (b *mobileSyncBridge) configure(networkID string, syncConfigJSON string) er
 		if prev != nil {
 			_ = prev.Close()
 		}
+		if err := b.clearSyncedRouteSets(mn); err != nil {
+			return err
+		}
 		return nil
 	}
 
@@ -232,6 +295,31 @@ func (b *mobileSyncBridge) configure(networkID string, syncConfigJSON string) er
 	}
 	b.runners[netID] = runner
 	b.mu.Unlock()
+
+	pubKey, err := controlplane.DecodePublicKey(cfg.ControlPlanePublicKey)
+	if err != nil {
+		return err
+	}
+	cpNetID := strings.TrimSpace(cfg.NetworkID)
+	if cpNetID == "" {
+		cpNetID = mn.id
+	}
+
+	if b.multi != nil && b.multi.blobStore != nil {
+		stale, verifiedPins, verifyErr := b.multi.blobStore.VerifyOfflineOwner(netID, pubKey, cpNetID, b.nowFn().UTC())
+		var manifestRev uint64
+		if verifyErr == nil {
+			if lm, _, lmErr := b.multi.blobStore.LoadOwnerManifest(netID); lmErr == nil && lm != nil {
+				if lp, _, vpErr := controlplane.VerifyRouteSetManifest(lm, pubKey, cpNetID, b.nowFn().UTC(), true); vpErr == nil && lp != nil {
+					manifestRev = lp.ManifestRev
+				}
+			}
+		}
+		b.recordOfflineVerifyResult(netID, manifestRev, stale, verifiedPins, verifyErr)
+		if mn.ctrl != nil {
+			mn.ctrl.ReloadRouteSets()
+		}
+	}
 
 	if err := runner.startAgents(); err != nil {
 		b.mu.Lock()
@@ -325,31 +413,33 @@ func (b *mobileSyncBridge) buildRunner(mn *muxNetwork, cfg syncBridgeConfigJSON)
 		meshClient = mc
 		httpClient = mc.httpClient
 	}
+	streamHTTPClient := buildMobileStreamHTTPClient(meshClient, httpClient)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &netSyncRunner{
-		bridge:          b,
-		multi:           b.multi,
-		net:             mn,
-		mobileNetID:     mn.id,
-		cpNetworkID:     cpNetID,
-		cpBaseURL:       strings.TrimRight(strings.TrimSpace(cfg.ControlPlaneURL), "/"),
-		cpPubKey:        slices.Clone(pubKey),
-		nodeID:          nodeID,
-		enabled:         true,
-		meshClient:      meshClient,
-		httpClient:      httpClient,
-		ctx:             ctx,
-		cancel:          cancel,
-		qrPayload:       qrPayload,
-		profile:         prof,
-		currentCertPEM:  phoneCertPEM,
-		certNotAfter:    phoneCertNotAfter,
-		autoRenew:       autoRenew,
-		exitGroups:      map[string]controlplane.ExitGroup{},
-		domainRoutes:    []controlplane.DomainRoute{},
-		lighthouses:     []controlplane.LighthouseEndpoint{},
-		exits:           []string{},
+		bridge:           b,
+		multi:            b.multi,
+		net:              mn,
+		mobileNetID:      mn.id,
+		cpNetworkID:      cpNetID,
+		cpBaseURL:        strings.TrimRight(strings.TrimSpace(cfg.ControlPlaneURL), "/"),
+		cpPubKey:         slices.Clone(pubKey),
+		nodeID:           nodeID,
+		enabled:          true,
+		meshClient:       meshClient,
+		httpClient:       httpClient,
+		streamHTTPClient: streamHTTPClient,
+		ctx:              ctx,
+		cancel:           cancel,
+		qrPayload:        qrPayload,
+		profile:          prof,
+		currentCertPEM:   phoneCertPEM,
+		certNotAfter:     phoneCertNotAfter,
+		autoRenew:        autoRenew,
+		exitGroups:       map[string]controlplane.ExitGroup{},
+		domainRoutes:     []controlplane.DomainRoute{},
+		lighthouses:      []controlplane.LighthouseEndpoint{},
+		exits:            []string{},
 	}
 
 	if prof != nil {
@@ -415,7 +505,20 @@ func (b *mobileSyncBridge) buildRunner(mn *muxNetwork, cfg syncBridgeConfigJSON)
 	syncCfg.ProbeInterval = 50 * time.Millisecond
 	syncCfg.AutoApply = autoApply
 	syncCfg.HTTPClient = httpClient
+	syncCfg.StreamHTTPClient = streamHTTPClient
 	syncCfg.Now = b.nowFn
+	if b.multi != nil && b.multi.blobStore != nil {
+		syncCfg.BlobStore = b.multi.blobStore
+		syncCfg.OwnerID = mn.id
+		syncCfg.ReferencedAssets = func() []string {
+			return b.referencedAssetsFor(mn.id)
+		}
+		syncCfg.OnAssetsUpdated = func() {
+			if mn.ctrl != nil {
+				mn.ctrl.ReloadRouteSets()
+			}
+		}
+	}
 	if prof != nil {
 		syncCfg.CertNotAfter = func() time.Time {
 			r.mu.RLock()
@@ -557,10 +660,11 @@ type netSyncRunner struct {
 	enabled     bool
 	autoRenew   bool
 
-	meshClient   *mobileMeshHTTPClient
-	httpClient   *http.Client
-	syncAgent    *controlplane.SyncAgent
-	renewalAgent *controlplane.RenewalAgent
+	meshClient       *mobileMeshHTTPClient
+	httpClient       *http.Client
+	streamHTTPClient *http.Client
+	syncAgent        *controlplane.SyncAgent
+	renewalAgent     *controlplane.RenewalAgent
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -637,6 +741,9 @@ func (r *netSyncRunner) Close() error {
 		}
 		r.opWG.Wait()
 		r.cbWG.Wait()
+		if r.streamHTTPClient != nil {
+			r.streamHTTPClient.CloseIdleConnections()
+		}
 		if r.meshClient != nil {
 			_ = r.meshClient.Close()
 		}
@@ -774,11 +881,18 @@ func (r *netSyncRunner) applyBundleToMobileNetwork(_ context.Context, bundle *co
 	ns.routes = slices.Clone(parsedRoutes)
 	ns.mu.Unlock()
 
-	// 3. Apply exit pool scoping (empty slice clears filter cleanly).
+	// 3. Apply exit groups, route_sets, default_action (merged with local
+	// overrides so incoming bundles never clobber user overrides) and exit pool.
+	if err := r.bridge.applySyncedBundleRouteState(r.net, bundle); err != nil {
+		return fmt.Errorf("update exit client route_sets: %w", err)
+	}
 	if r.net != nil && r.net.ctrl != nil {
 		if err := r.net.ctrl.SetExitPool(exitPool); err != nil {
 			return fmt.Errorf("update exit pool: %w", err)
 		}
+	}
+	if r.syncAgent != nil {
+		r.syncAgent.TriggerAssetReconcile()
 	}
 
 	nowEpoch := r.bridge.nowFn().UTC().Unix()
@@ -1052,15 +1166,21 @@ func buildBundleSummaryJSON(bundle *controlplane.SignedConfigBundle, appliedAt i
 	if routes == nil {
 		routes = []controlplane.DomainRoute{}
 	}
+	routeSets := cloneRouteSetRefs(bundle.Hot.RouteSets)
+	if routeSets == nil {
+		routeSets = []controlplane.RouteSetRef{}
+	}
 	summary := syncBundleSummaryJSON{
 		Rev:                bundle.Rev,
 		NetworkID:          bundle.NetworkID,
 		NodeID:             bundle.NodeID,
 		ExitGroups:         exitGroups,
 		DefaultExitGroup:   bundle.Hot.DefaultExitGroup,
+		DefaultAction:      bundle.Hot.DefaultAction,
 		Exits:              exits,
 		Lighthouses:        lhs,
 		DomainRoutes:       routes,
+		RouteSets:          routeSets,
 		DNSHostCount:       len(bundle.Hot.DNSHosts),
 		AppliedAt:          appliedAt,
 		RestartRecommended: restartRecommended,
@@ -1070,15 +1190,32 @@ func buildBundleSummaryJSON(bundle *controlplane.SignedConfigBundle, appliedAt i
 }
 
 func cloneControlPlaneExitGroups(in map[string]controlplane.ExitGroup) map[string]controlplane.ExitGroup {
-	if len(in) == 0 {
+	if in == nil {
 		return nil
 	}
 	out := make(map[string]controlplane.ExitGroup, len(in))
 	for k, v := range in {
+		exits := slices.Clone(v.Exits)
+		if exits == nil {
+			exits = []string{}
+		}
 		out[k] = controlplane.ExitGroup{
 			Label: v.Label,
-			Exits: slices.Clone(v.Exits),
+			Exits: exits,
 		}
+	}
+	return out
+}
+
+func cloneRouteSetRefs(in []controlplane.RouteSetRef) []controlplane.RouteSetRef {
+	if in == nil {
+		return nil
+	}
+	out := make([]controlplane.RouteSetRef, len(in))
+	for i, ref := range in {
+		ref.Countries = slices.Clone(ref.Countries)
+		ref.Via = slices.Clone(ref.Via)
+		out[i] = ref
 	}
 	return out
 }
@@ -1452,4 +1589,745 @@ func signP256Proof(privBytes, payload []byte) ([]byte, error) {
 	}
 	digest := sha256.Sum256(payload)
 	return ecdsa.SignASN1(rand.Reader, priv, digest[:])
+}
+
+// --- Route-set cold-boot seeding, local overrides, status, and owner GC ---
+
+type mobileRouteSetConfigPayload struct {
+	RouteSets     []controlplane.RouteSetRef        `json:"route_sets"`
+	DefaultAction string                            `json:"default_action"`
+	ExitGroups    map[string]controlplane.ExitGroup `json:"exit_groups"`
+}
+
+func parseRouteSetSeedPayload(rawJSON string) (mobileRouteSetConfigPayload, bool, error) {
+	var out mobileRouteSetConfigPayload
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" {
+		return out, false, errors.New("route_set config JSON must not be empty")
+	}
+	if len(trimmed) > maxSyncConfigBodyBytes {
+		return out, false, errors.New("route_set config JSON exceeds maximum allowed size")
+	}
+	if trimmed[0] != '{' {
+		return out, false, errors.New("route_set config JSON must be a JSON object")
+	}
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &probe); err != nil {
+		return out, false, fmt.Errorf("invalid route_set config JSON: %w", err)
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	if err := dec.Decode(&out); err != nil {
+		return out, false, fmt.Errorf("invalid route_set config JSON: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return out, false, errors.New("invalid route_set config JSON: unexpected trailing data")
+	}
+	_, hasExitGroups := probe["exit_groups"]
+	return out, hasExitGroups, nil
+}
+
+func parseLocalRouteSetOverridesPayload(rawJSON string) (mobileRouteSetConfigPayload, bool, error) {
+	var out mobileRouteSetConfigPayload
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" {
+		return out, false, errors.New("route_set overrides JSON must not be empty")
+	}
+	if len(trimmed) > maxSyncConfigBodyBytes {
+		return out, false, errors.New("route_set overrides JSON exceeds maximum allowed size")
+	}
+	switch trimmed[0] {
+	case '[':
+		var refs []controlplane.RouteSetRef
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		if err := dec.Decode(&refs); err != nil {
+			return out, false, fmt.Errorf("invalid route_set overrides JSON: %w", err)
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); err != io.EOF {
+			return out, false, errors.New("invalid route_set overrides JSON: unexpected trailing data")
+		}
+		if refs == nil {
+			return out, false, errors.New("route_set overrides JSON must not be null")
+		}
+		out.RouteSets = refs
+		return out, false, nil
+	case '{':
+		return parseRouteSetSeedPayload(trimmed)
+	default:
+		return out, false, errors.New("route_set overrides JSON must be an array or object")
+	}
+}
+
+func parseOwnerIDsArrayJSON(rawJSON string) ([]string, error) {
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" {
+		return nil, errors.New("active owner IDs JSON must not be empty")
+	}
+	var ids []string
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	if err := dec.Decode(&ids); err != nil {
+		return nil, fmt.Errorf("invalid active owner IDs JSON: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("invalid active owner IDs JSON: unexpected trailing data")
+	}
+	if ids == nil {
+		return nil, errors.New("active owner IDs JSON must be an array")
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if s := strings.TrimSpace(id); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
+func buildMobileStreamHTTPClient(meshClient *mobileMeshHTTPClient, baseHTTPClient *http.Client) *http.Client {
+	if meshClient != nil && meshClient.transport != nil {
+		tr := meshClient.transport.Clone()
+		tr.DialContext = meshClient.dialContext
+		tr.ResponseHeaderTimeout = mobileSyncHTTPTimeout
+		tr.DisableCompression = true
+		return &http.Client{
+			Timeout:   0,
+			Transport: tr,
+		}
+	}
+	var tr http.RoundTripper
+	if baseHTTPClient != nil && baseHTTPClient.Transport != nil {
+		if ht, ok := baseHTTPClient.Transport.(*http.Transport); ok {
+			cloned := ht.Clone()
+			cloned.ResponseHeaderTimeout = mobileSyncHTTPTimeout
+			cloned.DisableCompression = true
+			tr = cloned
+		} else {
+			tr = baseHTTPClient.Transport
+		}
+	} else if def, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := def.Clone()
+		cloned.ResponseHeaderTimeout = mobileSyncHTTPTimeout
+		cloned.DisableCompression = true
+		tr = cloned
+	}
+	return &http.Client{
+		Timeout:   0,
+		Transport: tr,
+	}
+}
+
+func (b *mobileSyncBridge) isControlPlaneSyncEnabled(networkID string) bool {
+	if b == nil {
+		return false
+	}
+	b.mu.RLock()
+	closed := b.closed
+	r := b.runners[networkID]
+	b.mu.RUnlock()
+	return !closed && r != nil && r.enabled && r.syncAgent != nil
+}
+
+func (b *mobileSyncBridge) activeRunner(networkID string) *netSyncRunner {
+	if b == nil {
+		return nil
+	}
+	b.mu.RLock()
+	closed := b.closed
+	r := b.runners[networkID]
+	b.mu.RUnlock()
+	if closed || r == nil || !r.enabled || r.syncAgent == nil {
+		return nil
+	}
+	return r
+}
+
+func (b *mobileSyncBridge) recordOfflineVerifyResult(networkID string, manifestRev uint64, stale bool, verifiedPins map[string]string, verifyErr error) {
+	b.routeMu.Lock()
+	defer b.routeMu.Unlock()
+
+	st := b.ensureRouteStateLocked(networkID)
+	if verifyErr != nil {
+		st.offlineManifestRev = 0
+		st.offlineStale = false
+		st.offlineVerifiedAssets = nil
+		if errors.Is(verifyErr, os.ErrNotExist) {
+			st.offlineErr = ""
+		} else {
+			st.offlineErr = verifyErr.Error()
+		}
+		return
+	}
+	assets := make([]string, 0, len(verifiedPins))
+	for name := range verifiedPins {
+		assets = append(assets, name)
+	}
+	sort.Strings(assets)
+	st.offlineManifestRev = manifestRev
+	st.offlineStale = stale
+	st.offlineVerifiedAssets = assets
+	st.offlineErr = ""
+}
+
+func (b *mobileSyncBridge) ensureRouteStateLocked(networkID string) *netRouteSetState {
+	st, ok := b.routeStates[networkID]
+	if !ok {
+		st = &netRouteSetState{}
+		b.routeStates[networkID] = st
+	}
+	return st
+}
+
+func cloneNetRouteSetState(st *netRouteSetState) netRouteSetState {
+	if st == nil {
+		return netRouteSetState{}
+	}
+	return netRouteSetState{
+		syncedLiveApplied:     st.syncedLiveApplied,
+		hasSyncedExitGroups:   st.hasSyncedExitGroups,
+		syncedExitGroups:      cloneControlPlaneExitGroups(st.syncedExitGroups),
+		syncedRouteSets:       cloneRouteSetRefs(st.syncedRouteSets),
+		syncedDefaultAction:   st.syncedDefaultAction,
+		hasLocalExitGroups:    st.hasLocalExitGroups,
+		localExitGroups:       cloneControlPlaneExitGroups(st.localExitGroups),
+		localRouteSets:        cloneRouteSetRefs(st.localRouteSets),
+		localDefaultAction:    st.localDefaultAction,
+		appliedDefaultAction:  st.appliedDefaultAction,
+		offlineManifestRev:    st.offlineManifestRev,
+		offlineStale:          st.offlineStale,
+		offlineVerifiedAssets: slices.Clone(st.offlineVerifiedAssets),
+		offlineErr:            st.offlineErr,
+	}
+}
+
+func convertControlPlaneExitGroups(in map[string]controlplane.ExitGroup, selfIP netip.Addr) (map[string][]netip.Addr, error) {
+	out := make(map[string][]netip.Addr, len(in))
+	for rawName, eg := range in {
+		name := strings.TrimSpace(rawName)
+		addrs := make([]netip.Addr, 0, len(eg.Exits))
+		for _, rawIP := range eg.Exits {
+			s := strings.TrimSpace(rawIP)
+			if s == "" {
+				continue
+			}
+			ip, err := netip.ParseAddr(s)
+			if err != nil || !ip.IsValid() {
+				return nil, fmt.Errorf("invalid exit_group %q IP %q", name, rawIP)
+			}
+			ip = ip.Unmap()
+			if selfIP.IsValid() && ip == selfIP.Unmap() {
+				continue
+			}
+			addrs = append(addrs, ip)
+		}
+		out[name] = addrs
+	}
+	return out, nil
+}
+
+func convertRouteSetRefsToExitConfigs(refs []controlplane.RouteSetRef) ([]nebula.ExitRouteSetConfig, error) {
+	out := make([]nebula.ExitRouteSetConfig, 0, len(refs))
+	for _, ref := range refs {
+		var watchInterval time.Duration
+		if raw := strings.TrimSpace(ref.WatchInterval); raw != "" {
+			d, err := time.ParseDuration(raw)
+			if err != nil {
+				return nil, fmt.Errorf("route_set %q invalid watch_interval %q: %w", ref.Name, raw, err)
+			}
+			watchInterval = d
+		}
+		var via []netip.Addr
+		if len(ref.Via) > 0 {
+			via = make([]netip.Addr, 0, len(ref.Via))
+			for _, rawIP := range ref.Via {
+				ip, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+				if err != nil {
+					return nil, fmt.Errorf("route_set %q invalid via IP %q: %w", ref.Name, rawIP, err)
+				}
+				via = append(via, ip.Unmap())
+			}
+		}
+		out = append(out, nebula.ExitRouteSetConfig{
+			Name:          strings.TrimSpace(ref.Name),
+			Type:          strings.TrimSpace(ref.Type),
+			Path:          strings.TrimSpace(ref.Path),
+			Asset:         strings.TrimSpace(ref.Asset),
+			Countries:     slices.Clone(ref.Countries),
+			Action:        strings.TrimSpace(ref.Action),
+			Via:           via,
+			ExitGroup:     strings.TrimSpace(ref.ExitGroup),
+			WatchInterval: watchInterval,
+			Optional:      ref.Optional,
+		})
+	}
+	return out, nil
+}
+
+func mergeRouteSetRefs(localRefs, syncedRefs []controlplane.RouteSetRef) []controlplane.RouteSetRef {
+	localNames := make(map[string]struct{}, len(localRefs))
+	merged := make([]controlplane.RouteSetRef, 0, len(localRefs)+len(syncedRefs))
+	for _, ref := range localRefs {
+		if name := strings.TrimSpace(ref.Name); name != "" {
+			localNames[name] = struct{}{}
+		}
+		merged = append(merged, ref)
+	}
+	for _, ref := range syncedRefs {
+		if name := strings.TrimSpace(ref.Name); name != "" {
+			if _, overridden := localNames[name]; overridden {
+				continue
+			}
+		}
+		merged = append(merged, ref)
+	}
+	return merged
+}
+
+func (b *mobileSyncBridge) applyMergedRouteStateLocked(mn *muxNetwork, next *netRouteSetState) error {
+	if mn == nil || mn.ctrl == nil {
+		return nil
+	}
+	var update nebula.ExitClientUpdate
+
+	if next.hasSyncedExitGroups || next.hasLocalExitGroups {
+		mergedCPGroups := make(map[string]controlplane.ExitGroup, len(next.syncedExitGroups)+len(next.localExitGroups))
+		for k, v := range next.syncedExitGroups {
+			mergedCPGroups[k] = v
+		}
+		for k, v := range next.localExitGroups {
+			mergedCPGroups[k] = v
+		}
+		exitGroups, err := convertControlPlaneExitGroups(mergedCPGroups, mn.vpnIP)
+		if err != nil {
+			return err
+		}
+		update.ExitGroups = &exitGroups
+	}
+
+	mergedRefs := mergeRouteSetRefs(next.localRouteSets, next.syncedRouteSets)
+	exitRouteSets, err := convertRouteSetRefsToExitConfigs(mergedRefs)
+	if err != nil {
+		return err
+	}
+	update.RouteSets = &exitRouteSets
+
+	effAction := strings.TrimSpace(next.localDefaultAction)
+	if effAction == "" {
+		effAction = strings.TrimSpace(next.syncedDefaultAction)
+	}
+	if effAction != "" {
+		update.DefaultAction = &effAction
+		next.appliedDefaultAction = true
+	} else if next.appliedDefaultAction {
+		defaultOn := true
+		update.DefaultEnabled = &defaultOn
+		next.appliedDefaultAction = false
+	}
+
+	return mn.ctrl.ConfigureExitClient(update)
+}
+
+func (b *mobileSyncBridge) referencedAssetsFor(networkID string) []string {
+	if b == nil || b.multi == nil {
+		return nil
+	}
+	mn := b.multi.networkByID(strings.TrimSpace(networkID))
+	if mn == nil || mn.ctrl == nil {
+		return nil
+	}
+	snap, ok := mn.ctrl.ExitClientSnapshot()
+	if !ok || len(snap.RouteSets) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	for _, rs := range snap.RouteSets {
+		if asset := strings.TrimSpace(rs.Asset); asset != "" {
+			seen[asset] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for asset := range seen {
+		out = append(out, asset)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (b *mobileSyncBridge) seedSyncedRouteSets(networkID string, configJSON string) error {
+	netID := strings.TrimSpace(networkID)
+	mn := b.multi.networkByID(netID)
+	if mn == nil || mn.ctrl == nil {
+		return fmt.Errorf("unknown network %q", networkID)
+	}
+
+	payload, hasExitGroups, err := parseRouteSetSeedPayload(configJSON)
+	if err != nil {
+		return err
+	}
+
+	b.routeMu.Lock()
+	defer b.routeMu.Unlock()
+
+	cur := b.ensureRouteStateLocked(netID)
+	if cur.syncedLiveApplied {
+		return nil
+	}
+
+	next := cloneNetRouteSetState(cur)
+	next.syncedRouteSets = cloneRouteSetRefs(payload.RouteSets)
+	next.syncedDefaultAction = strings.TrimSpace(payload.DefaultAction)
+	if hasExitGroups {
+		next.hasSyncedExitGroups = true
+		next.syncedExitGroups = cloneControlPlaneExitGroups(payload.ExitGroups)
+	}
+
+	if err := b.applyMergedRouteStateLocked(mn, &next); err != nil {
+		return err
+	}
+	b.routeStates[netID] = &next
+	return nil
+}
+
+func (b *mobileSyncBridge) setLocalRouteSetOverrides(networkID string, overridesJSON string) error {
+	netID := strings.TrimSpace(networkID)
+	mn := b.multi.networkByID(netID)
+	if mn == nil || mn.ctrl == nil {
+		return fmt.Errorf("unknown network %q", networkID)
+	}
+
+	payload, hasExitGroups, err := parseLocalRouteSetOverridesPayload(overridesJSON)
+	if err != nil {
+		return err
+	}
+
+	cpEnabled := b.isControlPlaneSyncEnabled(netID)
+	if !cpEnabled {
+		for _, rs := range payload.RouteSets {
+			if strings.TrimSpace(rs.Asset) != "" {
+				return fmt.Errorf("route_set %q: asset-backed local overrides are disallowed when control plane sync is disabled", rs.Name)
+			}
+		}
+	}
+
+	b.routeMu.Lock()
+	if !b.isControlPlaneSyncEnabled(netID) {
+		for _, rs := range payload.RouteSets {
+			if strings.TrimSpace(rs.Asset) != "" {
+				b.routeMu.Unlock()
+				return fmt.Errorf("route_set %q: asset-backed local overrides are disallowed when control plane sync is disabled", rs.Name)
+			}
+		}
+	}
+	cur := b.ensureRouteStateLocked(netID)
+	next := cloneNetRouteSetState(cur)
+	next.localRouteSets = cloneRouteSetRefs(payload.RouteSets)
+	next.localDefaultAction = strings.TrimSpace(payload.DefaultAction)
+	if hasExitGroups {
+		next.hasLocalExitGroups = true
+		next.localExitGroups = cloneControlPlaneExitGroups(payload.ExitGroups)
+	}
+	if err := b.applyMergedRouteStateLocked(mn, &next); err != nil {
+		b.routeMu.Unlock()
+		return err
+	}
+	b.routeStates[netID] = &next
+	b.routeMu.Unlock()
+
+	mn.ctrl.ReloadRouteSets()
+	if r := b.activeRunner(netID); r != nil && r.syncAgent != nil {
+		r.syncAgent.TriggerAssetReconcile()
+	}
+	return nil
+}
+
+func (b *mobileSyncBridge) applySyncedBundleRouteState(mn *muxNetwork, bundle *controlplane.SignedConfigBundle) error {
+	if mn == nil || bundle == nil {
+		return nil
+	}
+	b.routeMu.Lock()
+	defer b.routeMu.Unlock()
+
+	cur := b.ensureRouteStateLocked(mn.id)
+	next := cloneNetRouteSetState(cur)
+	next.syncedLiveApplied = true
+	next.syncedRouteSets = cloneRouteSetRefs(bundle.Hot.RouteSets)
+	next.syncedDefaultAction = strings.TrimSpace(bundle.Hot.DefaultAction)
+	if bundle.Hot.ExitGroups != nil {
+		next.hasSyncedExitGroups = true
+		next.syncedExitGroups = cloneControlPlaneExitGroups(bundle.Hot.ExitGroups)
+	} else {
+		next.syncedExitGroups = nil
+	}
+
+	if err := b.applyMergedRouteStateLocked(mn, &next); err != nil {
+		return err
+	}
+	b.routeStates[mn.id] = &next
+	return nil
+}
+
+func (b *mobileSyncBridge) clearSyncedRouteSets(mn *muxNetwork) error {
+	if mn == nil {
+		return nil
+	}
+	b.routeMu.Lock()
+	cur := b.ensureRouteStateLocked(mn.id)
+	next := cloneNetRouteSetState(cur)
+	next.syncedLiveApplied = false
+	next.syncedRouteSets = nil
+	next.syncedDefaultAction = ""
+	next.syncedExitGroups = nil
+	next.offlineManifestRev = 0
+	next.offlineStale = false
+	next.offlineVerifiedAssets = nil
+	next.offlineErr = ""
+
+	if len(next.localRouteSets) > 0 {
+		kept := make([]controlplane.RouteSetRef, 0, len(next.localRouteSets))
+		for _, rs := range next.localRouteSets {
+			if strings.TrimSpace(rs.Asset) == "" {
+				kept = append(kept, rs)
+			}
+		}
+		next.localRouteSets = kept
+	}
+
+	if len(next.localExitGroups) > 0 {
+		validEG := make(map[string]struct{}, len(next.localExitGroups))
+		for name := range next.localExitGroups {
+			if strings.TrimSpace(name) != "" {
+				validEG[name] = struct{}{}
+			}
+		}
+		keptRS := make([]controlplane.RouteSetRef, 0, len(next.localRouteSets))
+		for _, rs := range next.localRouteSets {
+			eg := strings.TrimSpace(rs.ExitGroup)
+			if eg == "" {
+				keptRS = append(keptRS, rs)
+				continue
+			}
+			if _, ok := validEG[eg]; ok {
+				keptRS = append(keptRS, rs)
+			}
+		}
+		next.localRouteSets = keptRS
+	}
+
+	if err := b.applyMergedRouteStateLocked(mn, &next); err != nil {
+		b.routeMu.Unlock()
+		return err
+	}
+	b.routeStates[mn.id] = &next
+	b.routeMu.Unlock()
+
+	if mn.ctrl != nil {
+		mn.ctrl.ReloadRouteSets()
+	}
+	return nil
+}
+
+func (b *mobileSyncBridge) removeRouteSetOwner(ownerID string) error {
+	id := strings.TrimSpace(ownerID)
+	if id == "" {
+		return errors.New("owner_id must not be empty")
+	}
+
+	b.configMu.Lock()
+	defer b.configMu.Unlock()
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return errors.New("sync bridge is closed")
+	}
+	prev := b.runners[id]
+	if prev != nil {
+		delete(b.runners, id)
+	}
+	b.mu.Unlock()
+
+	if prev != nil {
+		_ = prev.Close()
+	}
+
+	if mn := b.multi.networkByID(id); mn != nil {
+		if err := b.clearSyncedRouteSets(mn); err != nil {
+			return err
+		}
+	} else {
+		b.routeMu.Lock()
+		delete(b.routeStates, id)
+		b.routeMu.Unlock()
+	}
+
+	if b.multi != nil && b.multi.blobStore != nil {
+		return b.multi.blobStore.RemoveOwner(id)
+	}
+	return nil
+}
+
+func (b *mobileSyncBridge) pruneRouteSetOwners(activeIDsJSON string) error {
+	activeIDs, err := parseOwnerIDsArrayJSON(activeIDsJSON)
+	if err != nil {
+		return err
+	}
+
+	b.configMu.Lock()
+	defer b.configMu.Unlock()
+
+	activeSet := make(map[string]struct{}, len(activeIDs))
+	for _, id := range activeIDs {
+		activeSet[id] = struct{}{}
+	}
+
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return errors.New("sync bridge is closed")
+	}
+	var toStop []*netSyncRunner
+	var stoppedIDs []string
+	for id, r := range b.runners {
+		if _, ok := activeSet[id]; !ok {
+			toStop = append(toStop, r)
+			stoppedIDs = append(stoppedIDs, id)
+			delete(b.runners, id)
+		}
+	}
+	b.mu.Unlock()
+
+	b.routeMu.Lock()
+	for id := range b.routeStates {
+		if _, ok := activeSet[id]; !ok {
+			found := false
+			for _, sid := range stoppedIDs {
+				if sid == id {
+					found = true
+					break
+				}
+			}
+			if !found {
+				stoppedIDs = append(stoppedIDs, id)
+			}
+		}
+	}
+	b.routeMu.Unlock()
+
+	for _, r := range toStop {
+		_ = r.Close()
+	}
+	for _, id := range stoppedIDs {
+		if mn := b.multi.networkByID(id); mn != nil {
+			if err := b.clearSyncedRouteSets(mn); err != nil {
+				return err
+			}
+		} else {
+			b.routeMu.Lock()
+			delete(b.routeStates, id)
+			b.routeMu.Unlock()
+		}
+	}
+
+	if b.multi != nil && b.multi.blobStore != nil {
+		return b.multi.blobStore.PruneOwners(activeIDs)
+	}
+	return nil
+}
+
+func (b *mobileSyncBridge) routeSetStatusJSON(networkID string) string {
+	id := strings.TrimSpace(networkID)
+	out := mobileRouteSetStatusJSON{
+		NetworkID:         id,
+		BlockingRouteSets: []string{},
+		RouteSets:         []mobileRouteSetSummaryJSON{},
+		VerifiedAssets:    []string{},
+	}
+	if b == nil || b.multi == nil || id == "" {
+		raw, _ := json.Marshal(out)
+		return string(raw)
+	}
+
+	if mn := b.multi.networkByID(id); mn != nil && mn.ctrl != nil {
+		if snap, ok := mn.ctrl.ExitClientSnapshot(); ok {
+			out.PendingSync = snap.PendingSync
+			out.DirectSuppressed = snap.DirectSuppressed
+			out.DefaultAction = snap.DefaultAction
+			if len(snap.BlockingRouteSets) > 0 {
+				out.BlockingRouteSets = slices.Clone(snap.BlockingRouteSets)
+			}
+			if len(snap.RouteSets) > 0 {
+				out.RouteSets = make([]mobileRouteSetSummaryJSON, 0, len(snap.RouteSets))
+				for _, rs := range snap.RouteSets {
+					var via []string
+					if len(rs.Via) > 0 {
+						via = make([]string, 0, len(rs.Via))
+						for _, ip := range rs.Via {
+							via = append(via, ip.String())
+						}
+					}
+					out.RouteSets = append(out.RouteSets, mobileRouteSetSummaryJSON{
+						Name:      rs.Name,
+						Type:      rs.Type,
+						Action:    rs.Action,
+						Path:      rs.Path,
+						Asset:     rs.Asset,
+						Countries: slices.Clone(rs.Countries),
+						Via:       via,
+						ExitGroup: rs.ExitGroup,
+						Optional:  rs.Optional,
+					})
+				}
+			}
+		}
+	}
+
+	b.routeMu.Lock()
+	var offlineRev uint64
+	var offlineStale bool
+	var offlineAssets []string
+	var offlineErr string
+	if st := b.routeStates[id]; st != nil {
+		offlineRev = st.offlineManifestRev
+		offlineStale = st.offlineStale
+		offlineAssets = slices.Clone(st.offlineVerifiedAssets)
+		offlineErr = st.offlineErr
+	}
+	b.routeMu.Unlock()
+
+	if r := b.activeRunner(id); r != nil && r.syncAgent != nil {
+		rsSync := r.syncAgent.RouteSetSyncStatus()
+		if rsSync.ManifestRev > 0 || !rsSync.LastSyncAt.IsZero() || rsSync.LastError != "" {
+			out.ManifestRev = rsSync.ManifestRev
+			out.Stale = rsSync.Stale
+			out.LastSyncAt = rsSync.LastSyncAt
+			out.LastError = rsSync.LastError
+			if len(rsSync.VerifiedAssets) > 0 {
+				out.VerifiedAssets = slices.Clone(rsSync.VerifiedAssets)
+			}
+		} else {
+			out.ManifestRev = offlineRev
+			out.Stale = offlineStale
+			out.LastError = offlineErr
+			if len(offlineAssets) > 0 {
+				out.VerifiedAssets = offlineAssets
+			}
+		}
+	} else {
+		out.ManifestRev = offlineRev
+		out.Stale = offlineStale
+		out.LastError = offlineErr
+		if len(offlineAssets) > 0 {
+			out.VerifiedAssets = offlineAssets
+		}
+	}
+
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return defaultRouteSetStatusJSON(id)
+	}
+	return string(raw)
 }

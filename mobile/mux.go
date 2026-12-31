@@ -18,6 +18,7 @@ import (
 
 	"github.com/slackhq/nebula"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/controlplane"
 	"github.com/slackhq/nebula/udp"
 )
 
@@ -316,6 +317,7 @@ type MultiNode struct {
 	flowTable  *flowTable
 	stats      *statsCollector
 	directFwd  *nebula.DirectForwarder
+	blobStore  *controlplane.RouteSetBlobStore
 	dnsBridge  atomic.Pointer[mobileDNSBridge]
 	syncBridge atomic.Pointer[mobileSyncBridge]
 	toTunCh    chan []byte
@@ -387,6 +389,17 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 	logger := newCallbackLogger(cb)
 	protectToken := acquireProtect(cb)
 
+	var blobStore *controlplane.RouteSetBlobStore
+	if trimmedDataDir != "" {
+		var bsErr error
+		blobStore, bsErr = controlplane.NewRouteSetBlobStore(filepath.Join(trimmedDataDir, "route_sets"))
+		if bsErr != nil {
+			releaseProtect(protectToken)
+			_ = tun.Close()
+			return nil, fmt.Errorf("init route_set blob store: %w", bsErr)
+		}
+	}
+
 	m := &MultiNode{
 		cb:               cb,
 		tun:              tun,
@@ -400,6 +413,7 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 		appNetworkMap:    make(map[int32]string),
 		flowTable:        newFlowTable(maxFlowEntries, flowIdleTTL),
 		stats:            newStatsCollector(time.Now),
+		blobStore:        blobStore,
 		toTunCh:          make(chan []byte, muxToTunQueueCap),
 		stopCh:           make(chan struct{}),
 		nowFn:            time.Now,
@@ -431,6 +445,9 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 		}
 		if m.directFwd != nil {
 			_ = m.directFwd.Close()
+		}
+		if m.blobStore != nil {
+			_ = m.blobStore.Close()
 		}
 		releaseProtect(m.protectToken)
 		_ = m.tun.Close()
@@ -500,6 +517,9 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 		}
 
 		netID := netCfg.id
+		if m.blobStore != nil {
+			ctrl.SetRouteSetResolver(m.blobStore.ResolverFor(netID))
+		}
 		ctrl.SetConnectionUIDResolver(m.makeUIDResolver(cb))
 		ctrl.SetTrafficSampleCallback(func(outbound bool, peerIP netip.Addr, pkt []byte) {
 			m.recordTrafficSample(netID, outbound, peerIP, pkt)
@@ -717,6 +737,9 @@ func (m *MultiNode) Stop() error {
 		}
 		if db := m.dnsBridge.Swap(nil); db != nil {
 			_ = db.Close()
+		}
+		if m.blobStore != nil {
+			_ = m.blobStore.Close()
 		}
 
 		m.wg.Wait()
@@ -1211,6 +1234,72 @@ func (m *MultiNode) GetSyncStatusJSON(networkID string) string {
 		return defaultSyncStatusJSON()
 	}
 	return sb.statusJSON(networkID)
+}
+
+// SeedSyncedRouteSets applies cached synced route_sets, default_action, and
+// exit_groups on cold boot before the Control Plane delivers a live bundle.
+// Once SyncAgent has applied a live bundle revision for networkID, this is a no-op.
+func (m *MultiNode) SeedSyncedRouteSets(networkID string, configJSON string) error {
+	if err := m.ensureRunning(); err != nil {
+		return err
+	}
+	sb := m.syncBridge.Load()
+	if sb == nil {
+		return errors.New("sync bridge is unavailable")
+	}
+	return sb.seedSyncedRouteSets(networkID, configJSON)
+}
+
+// SetLocalRouteSetOverrides stores user-configured local route-set overrides
+// separately from Control Plane synced route sets and applies the merged policy.
+func (m *MultiNode) SetLocalRouteSetOverrides(networkID string, overridesJSON string) error {
+	if err := m.ensureRunning(); err != nil {
+		return err
+	}
+	sb := m.syncBridge.Load()
+	if sb == nil {
+		return errors.New("sync bridge is unavailable")
+	}
+	return sb.setLocalRouteSetOverrides(networkID, overridesJSON)
+}
+
+// GetRouteSetStatusJSON returns route-set policy and asset sync status for
+// networkID as JSON.
+func (m *MultiNode) GetRouteSetStatusJSON(networkID string) string {
+	if m == nil {
+		return defaultRouteSetStatusJSON("")
+	}
+	sb := m.syncBridge.Load()
+	if sb == nil {
+		return defaultRouteSetStatusJSON(strings.TrimSpace(networkID))
+	}
+	return sb.routeSetStatusJSON(networkID)
+}
+
+// RemoveRouteSetOwner stops/disables any sync runner for ownerID, clears its
+// synced route sets, and removes its owner manifest and unreferenced blobs.
+func (m *MultiNode) RemoveRouteSetOwner(ownerID string) error {
+	if err := m.ensureRunning(); err != nil {
+		return err
+	}
+	sb := m.syncBridge.Load()
+	if sb == nil {
+		return errors.New("sync bridge is unavailable")
+	}
+	return sb.removeRouteSetOwner(ownerID)
+}
+
+// PruneRouteSetOwners removes route-set blob store owners not listed in the
+// JSON array activeIDsJSON.
+func (m *MultiNode) PruneRouteSetOwners(activeIDsJSON string) error {
+	if err := m.ensureRunning(); err != nil {
+		return err
+	}
+	sb := m.syncBridge.Load()
+	if sb == nil {
+		return errors.New("sync bridge is unavailable")
+	}
+	return sb.pruneRouteSetOwners(activeIDsJSON)
 }
 
 func (m *MultiNode) ensureRunning() error {
