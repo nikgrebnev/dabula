@@ -528,7 +528,8 @@ func (p *vpnPanel) refreshOSOnExitChange() {
 		return
 	}
 	applyReq := p.buildOSApplyRequest(snap, ks, v6, mdns, dns, bypass)
-	if err := p.applyOS(applyReq); err != nil {
+	policy := p.buildOSRoutePolicy(ec, snap, v6, mdns, dns)
+	if err := p.applyOSWithPolicy(applyReq, policy); err != nil {
 		p.mu.Lock()
 		p.pendingNetReapply = true
 		p.mu.Unlock()
@@ -684,7 +685,8 @@ func (p *vpnPanel) reapplyOSOnNetworkChange() bool {
 	p.mu.Unlock()
 
 	var snap ExitClientSnapshot
-	if ec := p.exitClient(); ec != nil {
+	ec := p.exitClient()
+	if ec != nil {
 		snap = ec.Snapshot(time.Now())
 	}
 	req := p.buildOSApplyRequest(snap, ks, v6, mdns, dns, bypass)
@@ -694,7 +696,8 @@ func (p *vpnPanel) reapplyOSOnNetworkChange() bool {
 		p.mu.Unlock()
 		return false
 	}
-	if err := p.applyOS(req); err != nil {
+	policy := p.buildOSRoutePolicy(ec, snap, v6, mdns, dns)
+	if err := p.applyOSWithPolicy(req, policy); err != nil {
 		p.mu.Lock()
 		p.pendingNetReapply = true
 		p.mu.Unlock()
@@ -912,6 +915,8 @@ func (p *vpnPanel) applyVpnUpdateLocked(ec *exitClient, req vpnPanelUpdateReques
 	nextManageDNS := p.manageDNS
 	nextDNS := slices.Clone(p.dnsServers)
 	nextBypass := slices.Clone(p.bypassCIDRs)
+	prevManageDNSInitial := p.manageDNS
+	prevDNSInitial := slices.Clone(p.dnsServers)
 	prevPendingNetReapply := p.pendingNetReapply
 	p.mu.Unlock()
 
@@ -955,12 +960,24 @@ func (p *vpnPanel) applyVpnUpdateLocked(ec *exitClient, req vpnPanelUpdateReques
 		}
 		return http.StatusBadRequest, errors.New("cannot set default_action to \"direct\" without exit_client.direct_mode configured")
 	}
+	if newSnap.DefaultAction == "direct" && nextManageDNS && len(newSnap.Exits) == 0 {
+		if rolledGen, rbErr := ec.configureWithGen(rollbackUpdateFromSnapshot(prevSnap)); rbErr == nil {
+			p.lastAppliedExitGen = rolledGen
+		}
+		return http.StatusBadRequest, errors.New("cannot enable manage_dns under default_action \"direct\" without at least one exit node")
+	}
+
+	prevPinnedDNS := desiredPinnedDNSIPs(prevSnap.DefaultAction, prevManageDNSInitial, prevDNSInitial)
+	ec.SetPinnedViaIPs(desiredPinnedDNSIPs(newSnap.DefaultAction, nextManageDNS, nextDNS))
+	newSnap = ec.Snapshot(time.Now())
 
 	applyReq := p.buildOSApplyRequest(newSnap, nextKS, nextV6, nextManageDNS, nextDNS, nextBypass)
-	if err := p.applyOS(applyReq); err != nil {
+	policy := p.buildOSRoutePolicy(ec, newSnap, nextV6, nextManageDNS, nextDNS)
+	if err := p.applyOSWithPolicy(applyReq, policy); err != nil {
 		p.mu.Lock()
 		p.pendingNetReapply = prevPendingNetReapply
 		p.mu.Unlock()
+		ec.SetPinnedViaIPs(prevPinnedDNS)
 		if rolledGen, rbErr := ec.configureWithGen(rollbackUpdateFromSnapshot(prevSnap)); rbErr == nil {
 			p.lastAppliedExitGen = rolledGen
 		}
@@ -993,11 +1010,13 @@ func (p *vpnPanel) applyVpnUpdateLocked(ec *exitClient, req vpnPanelUpdateReques
 			p.dnsServers = prevDNS
 			p.bypassCIDRs = prevBypass
 			p.mu.Unlock()
+			ec.SetPinnedViaIPs(prevPinnedDNS)
 			rolledGen, rbErr := ec.configureWithGen(rollbackUpdateFromSnapshot(prevSnap))
 			if rbErr == nil {
 				p.lastAppliedExitGen = rolledGen
 			}
-			if osErr := p.applyOS(p.buildOSApplyRequest(prevSnap, prevKS, prevV6, prevManageDNS, prevDNS, prevBypass)); osErr != nil {
+			rbPolicy := p.buildOSRoutePolicy(ec, prevSnap, prevV6, prevManageDNS, prevDNS)
+			if osErr := p.applyOSWithPolicy(p.buildOSApplyRequest(prevSnap, prevKS, prevV6, prevManageDNS, prevDNS, prevBypass), rbPolicy); osErr != nil {
 				p.mu.Lock()
 				p.pendingNetReapply = prevPendingNetReapply
 				p.mu.Unlock()
@@ -1276,7 +1295,8 @@ func (p *vpnPanel) applySplitRoutesLocked(ec *exitClient, routes []ExitSplitRout
 
 	newSnap := ec.Snapshot(time.Now())
 	applyReq := p.buildOSApplyRequest(newSnap, ks, v6, mdns, dns, bypass)
-	if err := p.applyOS(applyReq); err != nil {
+	policy := p.buildOSRoutePolicy(ec, newSnap, v6, mdns, dns)
+	if err := p.applyOSWithPolicy(applyReq, policy); err != nil {
 		p.mu.Lock()
 		p.pendingNetReapply = prevPendingNetReapply
 		p.mu.Unlock()
@@ -1704,6 +1724,10 @@ func (p *vpnPanel) servePhonesSync(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *vpnPanel) applyOS(req vpnOSApplyRequest) error {
+	return p.applyOSWithPolicy(req, vpnOSRoutePolicy{})
+}
+
+func (p *vpnPanel) applyOSWithPolicy(req vpnOSApplyRequest, policy vpnOSRoutePolicy) error {
 	if p.driver == nil {
 		p.mu.Lock()
 		p.osActive = !req.isEmpty()
@@ -1725,7 +1749,13 @@ func (p *vpnPanel) applyOS(req vpnOSApplyRequest) error {
 		}
 		return err
 	}
-	if err := p.driver.Apply(req); err != nil {
+	var err error
+	if pd, ok := p.driver.(vpnOSRoutePolicyDriver); ok {
+		err = pd.ApplyWithPolicy(req, policy)
+	} else {
+		err = p.driver.Apply(req)
+	}
+	if err != nil {
 		if errors.Is(err, errNoPhysicalGateway) {
 			p.mu.Lock()
 			p.pendingNetReapply = true
@@ -1741,6 +1771,17 @@ func (p *vpnPanel) applyOS(req vpnOSApplyRequest) error {
 	p.pendingNetReapply = false
 	p.mu.Unlock()
 	return nil
+}
+
+func desiredPinnedDNSIPs(defaultAction string, manageDNS bool, dns []netip.Addr) []netip.Addr {
+	if defaultAction == "direct" && manageDNS && len(dns) > 0 {
+		return dns
+	}
+	return nil
+}
+
+func (p *vpnPanel) buildOSRoutePolicy(ec *exitClient, snap ExitClientSnapshot, v6, manageDNS bool, dns []netip.Addr) vpnOSRoutePolicy {
+	return collectExitClientPFRoutePolicy(ec, snap, manageDNS, dns, !v6)
 }
 
 func (p *vpnPanel) buildOSApplyRequest(snap ExitClientSnapshot, ks, v6, manageDNS bool, dns []netip.Addr, bypass []netip.Prefix) vpnOSApplyRequest {
@@ -1760,7 +1801,7 @@ func (p *vpnPanel) buildOSApplyRequest(snap ExitClientSnapshot, ks, v6, manageDN
 		ManageDNS:        manageDNS,
 		DNSServers:       slices.Clone(dns),
 		BypassCIDRs:      slices.Clone(bypass),
-		UnderlayPeers:    collectUnderlayPrefixes(p.ctrl),
+		UnderlayPeers:    collectUnderlayPrefixesWithConfig(p.ctrl, p.c, !v6),
 		SplitTunnelCIDRs: splitTunnel,
 		SplitDirectCIDRs: splitDirect,
 	}
@@ -2479,10 +2520,13 @@ func (p *vpnPanel) applyDesiredStateLocked(ds vpnPanelDesiredState) {
 	}
 
 	var snap ExitClientSnapshot
-	if ec := p.exitClient(); ec != nil {
+	ec := p.exitClient()
+	if ec != nil {
 		if err := configureExitClientFromDesired(ec, ds); err != nil {
 			p.l.Warn("Failed to restore exit_client from desired.json", "error", err)
 		}
+		snap = ec.Snapshot(time.Now())
+		ec.SetPinnedViaIPs(desiredPinnedDNSIPs(snap.DefaultAction, ds.ManageDNS, dns))
 		snap = ec.Snapshot(time.Now())
 	} else {
 		act := ds.DefaultAction
@@ -2510,7 +2554,8 @@ func (p *vpnPanel) applyDesiredStateLocked(ds vpnPanelDesiredState) {
 	p.mu.Unlock()
 
 	applyReq := p.buildOSApplyRequest(snap, ds.Killswitch, ds.BlockIPv6, ds.ManageDNS, dns, bypass)
-	if err := p.applyOS(applyReq); err != nil {
+	policy := p.buildOSRoutePolicy(ec, snap, ds.BlockIPv6, ds.ManageDNS, dns)
+	if err := p.applyOSWithPolicy(applyReq, policy); err != nil {
 		if errors.Is(err, errNoPhysicalGateway) {
 			p.mu.Lock()
 			p.osActive = true

@@ -16,12 +16,17 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/gaissmai/bart"
 )
 
 const (
-	darwinPFConfName  = "pf.conf"
-	darwinPFTokenName = "pf.token"
-	darwinStateName   = "os_state.json"
+	darwinPFConfName          = "pf.conf"
+	darwinPFTokenName         = "pf.token"
+	darwinStateName           = "os_state.json"
+	darwinPFDirectNetsName    = "pf_direct_nets.table"
+	darwinPFViaStaticNetsName = "pf_via_static_nets.table"
+	darwinPFViaNetsName       = "pf_via_nets.table"
 )
 
 type darwinPersistedState struct {
@@ -75,12 +80,20 @@ type darwinVpnOSDriver struct {
 	runCmd   func(name string, args ...string) (string, error)
 	isRoot   func() bool
 
-	mu             sync.Mutex
-	active         bool
-	hasLastApplied bool
-	lastAppliedReq vpnOSApplyRequest
-	state          darwinPersistedState
-	lastError      string
+	mu                sync.Mutex
+	active            bool
+	hasLastApplied    bool
+	lastAppliedReq    vpnOSApplyRequest
+	lastAppliedPolicy vpnOSRoutePolicy
+	state             darwinPersistedState
+	lastError         string
+
+	hasLastPFPolicy      bool
+	hasLastDirectDynamic bool
+	lastDefaultAction    string
+	lastPendingSync      bool
+	lastDirectAllowed    *bart.Lite
+	lastViaBlocked       *bart.Lite
 }
 
 func newVpnOSDriver(l *slog.Logger, stateDir string) vpnOSDriver {
@@ -115,6 +128,15 @@ func (d *darwinVpnOSDriver) Capabilities() vpnOSCapabilities {
 func (d *darwinVpnOSDriver) pfConfPath() string  { return filepath.Join(d.stateDir, darwinPFConfName) }
 func (d *darwinVpnOSDriver) pfTokenPath() string { return filepath.Join(d.stateDir, darwinPFTokenName) }
 func (d *darwinVpnOSDriver) statePath() string   { return filepath.Join(d.stateDir, darwinStateName) }
+func (d *darwinVpnOSDriver) pfDirectNetsPath() string {
+	return filepath.Join(d.stateDir, darwinPFDirectNetsName)
+}
+func (d *darwinVpnOSDriver) pfViaStaticNetsPath() string {
+	return filepath.Join(d.stateDir, darwinPFViaStaticNetsName)
+}
+func (d *darwinVpnOSDriver) pfViaNetsPath() string {
+	return filepath.Join(d.stateDir, darwinPFViaNetsName)
+}
 
 // Recover inspects stateDir for leftover artifacts from an unclean shutdown and
 // cleanly releases any saved PF token, routes, and DNS changes.
@@ -145,8 +167,18 @@ func (d *darwinVpnOSDriver) Recover() error {
 }
 
 func (d *darwinVpnOSDriver) Apply(req vpnOSApplyRequest) error {
+	return d.ApplyWithPolicy(req, vpnOSRoutePolicy{})
+}
+
+func (d *darwinVpnOSDriver) ApplyWithPolicy(req vpnOSApplyRequest, policy vpnOSRoutePolicy) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+
+	// On macOS under default_action: direct, OS routes are IPv4-only, so always
+	// enforce IPv6 blocking via PF to prevent en0 IPv6 bypass.
+	if policy.DefaultAction == "direct" {
+		req.BlockIPv6 = true
+	}
 
 	if req.isEmpty() {
 		return d.restoreLocked()
@@ -176,7 +208,7 @@ func (d *darwinVpnOSDriver) Apply(req vpnOSApplyRequest) error {
 		return err
 	}
 
-	if err := d.applySequenceLocked(req); err != nil {
+	if err := d.applySequenceLocked(req, policy); err != nil {
 		d.lastError = err.Error()
 		keepFailClosed := hadToken || d.state.KillswitchOn || req.Killswitch
 		if wasActive {
@@ -192,6 +224,7 @@ func (d *darwinVpnOSDriver) Apply(req vpnOSApplyRequest) error {
 	d.active = true
 	d.hasLastApplied = true
 	d.lastAppliedReq = req.clone()
+	d.lastAppliedPolicy = policy.clone()
 	d.lastError = ""
 	return d.persistStateLocked()
 }
@@ -223,7 +256,7 @@ func validateApplyTunDev(req vpnOSApplyRequest) error {
 // When keepFailClosed is true it never tears down PF or tunnel default routes.
 func (d *darwinVpnOSDriver) rollbackToLastAppliedLocked(prevState darwinPersistedState, keepFailClosed bool) {
 	if d.hasLastApplied && !d.lastAppliedReq.isEmpty() {
-		if err := d.applySequenceLocked(d.lastAppliedReq); err == nil {
+		if err := d.applySequenceLocked(d.lastAppliedReq, d.lastAppliedPolicy); err == nil {
 			_ = d.persistStateLocked()
 			return
 		} else if keepFailClosed {
@@ -262,7 +295,7 @@ func (d *darwinVpnOSDriver) restoreFailClosedStateLocked(prevState darwinPersist
 	}
 }
 
-func (d *darwinVpnOSDriver) applySequenceLocked(req vpnOSApplyRequest) error {
+func (d *darwinVpnOSDriver) applySequenceLocked(req vpnOSApplyRequest, policy vpnOSRoutePolicy) error {
 	if err := validateApplyTunDev(req); err != nil {
 		return err
 	}
@@ -272,12 +305,16 @@ func (d *darwinVpnOSDriver) applySequenceLocked(req vpnOSApplyRequest) error {
 	}
 
 	// 1. Activate or update PF killswitch FIRST (fail-closed zero-leak order).
-	if err := d.applyPFLocked(req, origGW); err != nil {
+	if err := d.applyPFLocked(req, policy, origGW); err != nil {
 		return err
 	}
 
-	// 2. Install underlay routes (bypass + Nebula peers + split-direct) via physical GW.
-	underlayTargets := mergeIPv4Prefixes(req.BypassCIDRs, req.UnderlayPeers, req.SplitDirectCIDRs)
+	// 2. Install underlay routes (bypass + Nebula peers; split-direct only when not using userspace direct_mode).
+	var underlayDirect []netip.Prefix
+	if policy.DirectMode != "userspace" {
+		underlayDirect = req.SplitDirectCIDRs
+	}
+	underlayTargets := mergePrefixes(req.BypassCIDRs, req.UnderlayPeers, underlayDirect, false)
 	if err := d.reconcileUnderlayRoutesLocked(underlayTargets, origGW); err != nil {
 		return err
 	}
@@ -333,7 +370,10 @@ func (d *darwinVpnOSDriver) refreshUnderlayLocked(tunDev string) error {
 	return nil
 }
 
-func (d *darwinVpnOSDriver) applyPFLocked(req vpnOSApplyRequest, origGW netip.Addr) error {
+func (d *darwinVpnOSDriver) applyPFLocked(req vpnOSApplyRequest, policy vpnOSRoutePolicy, origGW netip.Addr) error {
+	if policy.DefaultAction == "direct" {
+		req.BlockIPv6 = true
+	}
 	if !req.Killswitch && !req.BlockIPv6 {
 		if d.state.PFActive || fileExists(d.pfTokenPath()) {
 			d.disablePFLocked()
@@ -341,19 +381,55 @@ func (d *darwinVpnOSDriver) applyPFLocked(req vpnOSApplyRequest, origGW netip.Ad
 		return nil
 	}
 
-	bypassAll := mergeIPv4Prefixes(req.BypassCIDRs, req.SplitDirectCIDRs, nil)
-	conf, err := generateDarwinPFConf(vpnPFConfig{
-		TunDev:      req.TunDev,
-		Killswitch:  req.Killswitch,
-		BlockIPv6:   req.BlockIPv6,
-		UnderlayGW:  origGW,
-		BypassCIDRs: bypassAll,
-		PeerCIDRs:   req.UnderlayPeers,
-	})
+	includeV6 := !req.BlockIPv6
+	var bypassAll []netip.Prefix
+	if policy.DirectMode == "userspace" {
+		bypassAll = normalizePrefixes(req.BypassCIDRs, netip.Addr{}, includeV6)
+	} else {
+		bypassAll = mergePrefixes(req.BypassCIDRs, req.SplitDirectCIDRs, nil, includeV6)
+	}
+	directNets := normalizePrefixes(policy.DirectNets, netip.Addr{}, includeV6)
+	viaStaticNets := normalizePrefixes(policy.ViaStaticNets, netip.Addr{}, includeV6)
+	viaNets := normalizePrefixes(policy.ViaNets, netip.Addr{}, includeV6)
+	directDynamic := normalizePrefixes(policy.DirectDynamicNets, netip.Addr{}, includeV6)
+	pendingSync := policy.PendingSync || policy.DirectSuppressed
+
+	pfCfg := vpnPFConfig{
+		TunDev:             req.TunDev,
+		Killswitch:         req.Killswitch,
+		BlockIPv6:          req.BlockIPv6,
+		DefaultAction:      policy.DefaultAction,
+		PendingSync:        pendingSync,
+		UnderlayGW:         origGW,
+		BypassCIDRs:        bypassAll,
+		PeerCIDRs:          req.UnderlayPeers,
+		DirectNets:         directNets,
+		ViaStaticNets:      viaStaticNets,
+		ViaNets:            viaNets,
+		DirectDynamicNets:  directDynamic,
+		DirectDynamicCount: len(directDynamic),
+	}
+
+	if req.Killswitch {
+		if err := writeDarwinPFTableFile(d.pfDirectNetsPath(), directNets); err != nil {
+			return fmt.Errorf("write PF direct_nets table: %w", err)
+		}
+		if err := writeDarwinPFTableFile(d.pfViaStaticNetsPath(), viaStaticNets); err != nil {
+			return fmt.Errorf("write PF via_static_nets table: %w", err)
+		}
+		if err := writeDarwinPFTableFile(d.pfViaNetsPath(), viaNets); err != nil {
+			return fmt.Errorf("write PF via_nets table: %w", err)
+		}
+		pfCfg.DirectNetsFile = d.pfDirectNetsPath()
+		pfCfg.ViaStaticNetsFile = d.pfViaStaticNetsPath()
+		pfCfg.ViaNetsFile = d.pfViaNetsPath()
+	}
+
+	conf, err := generateDarwinPFConf(pfCfg)
 	if err != nil {
 		return fmt.Errorf("generate PF rules: %w", err)
 	}
-	if err := os.WriteFile(d.pfConfPath(), []byte(conf), 0o600); err != nil {
+	if err := writeFileAtomic(d.pfConfPath(), []byte(conf), 0o600); err != nil {
 		return fmt.Errorf("write PF config: %w", err)
 	}
 	if out, err := d.runCmd("pfctl", "-n", "-f", d.pfConfPath()); err != nil {
@@ -386,14 +462,92 @@ func (d *darwinVpnOSDriver) applyPFLocked(req vpnOSApplyRequest, origGW netip.Ad
 			return fmt.Errorf("write PF token: %w", err)
 		}
 	}
-	// Only flush PF states when PF/killswitch was not already active so live
-	// underlay/Always-On rule reloads never sever active VPN TCP sessions.
+
+	// Reconcile memory-only <direct_dynamic> table via pfctl -T replace so
+	// pfctl -f reloads never wipe live dynamic entries while stale entries are pruned.
+	if req.Killswitch {
+		if len(directDynamic) > 0 {
+			args := make([]string, 0, 4+len(directDynamic))
+			args = append(args, "-t", "direct_dynamic", "-T", "replace")
+			for _, p := range directDynamic {
+				args = append(args, p.String())
+			}
+			_, _ = d.runCmd("pfctl", args...)
+			d.hasLastDirectDynamic = true
+		} else if d.hasLastDirectDynamic {
+			_, _ = d.runCmd("pfctl", "-t", "direct_dynamic", "-T", "replace")
+			d.hasLastDirectDynamic = false
+		}
+	}
+
+	newDirectAllowed := prefixesToBartLite(directNets, directDynamic)
+	newViaBlocked := prefixesToBartLite(viaStaticNets, viaNets)
+
+	// Flush states on initial killswitch activation; on in-place reloads only
+	// kill targeted states for prefixes that moved from direct -> via.
 	if req.Killswitch && (!alreadyEnabled || !wasKillswitchActive) {
 		_, _ = d.runCmd("pfctl", "-F", "states")
+	} else if req.Killswitch && alreadyEnabled && wasKillswitchActive && d.hasLastPFPolicy {
+		if d.lastDefaultAction == "direct" && !d.lastPendingSync && (policy.DefaultAction != "direct" || pendingSync) {
+			_, _ = d.runCmd("pfctl", "-F", "states")
+		} else {
+			moved := new(bart.Lite)
+			if newViaBlocked.Size() > 0 {
+				if d.lastViaBlocked != nil && d.lastViaBlocked.Size() > 0 {
+					moved = moved.UnionPersist(newViaBlocked.DifferencePersist(d.lastViaBlocked))
+				} else {
+					moved = moved.UnionPersist(newViaBlocked)
+				}
+			}
+			if d.lastDirectAllowed != nil && d.lastDirectAllowed.Size() > 0 {
+				if newDirectAllowed.Size() > 0 {
+					moved = moved.UnionPersist(d.lastDirectAllowed.DifferencePersist(newDirectAllowed))
+				} else {
+					moved = moved.UnionPersist(d.lastDirectAllowed)
+				}
+			}
+			if moved.Size() > 0 {
+				_ = d.killPFStatesForPrefixes(context.Background(), moved.AggregatePersist())
+			}
+		}
 	}
+
+	d.hasLastPFPolicy = req.Killswitch
+	d.lastDefaultAction = policy.DefaultAction
+	d.lastPendingSync = pendingSync
+	d.lastDirectAllowed = newDirectAllowed
+	d.lastViaBlocked = newViaBlocked
+
 	d.state.PFActive = true
 	d.state.KillswitchOn = req.Killswitch
 	d.state.IPv6Blocked = req.BlockIPv6
+	return nil
+}
+
+func (d *darwinVpnOSDriver) killPFStatesForPrefixes(ctx context.Context, moved *bart.Lite) error {
+	return killPFStatesForPrefixes(ctx, moved, func(_ context.Context, name string, args ...string) (string, error) {
+		return d.runCmd(name, args...)
+	})
+}
+
+func writeDarwinPFTableFile(path string, prefixes []netip.Prefix) error {
+	var b strings.Builder
+	for _, p := range prefixes {
+		b.WriteString(p.String())
+		b.WriteByte('\n')
+	}
+	return writeFileAtomic(path, []byte(b.String()), 0o600)
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
 	return nil
 }
 
@@ -415,6 +569,7 @@ func readDarwinPFToken(path string) string {
 
 func (d *darwinVpnOSDriver) disablePFLocked() {
 	_, _ = d.runCmd("pfctl", "-f", "/etc/pf.conf")
+	_, _ = d.runCmd("pfctl", "-t", "direct_dynamic", "-T", "kill")
 	if raw, err := os.ReadFile(d.pfTokenPath()); err == nil {
 		if token := strings.TrimSpace(string(raw)); token != "" {
 			_, _ = d.runCmd("pfctl", "-X", token)
@@ -422,6 +577,15 @@ func (d *darwinVpnOSDriver) disablePFLocked() {
 	}
 	_ = os.Remove(d.pfTokenPath())
 	_ = os.Remove(d.pfConfPath())
+	_ = os.Remove(d.pfDirectNetsPath())
+	_ = os.Remove(d.pfViaStaticNetsPath())
+	_ = os.Remove(d.pfViaNetsPath())
+	d.hasLastPFPolicy = false
+	d.hasLastDirectDynamic = false
+	d.lastDefaultAction = ""
+	d.lastPendingSync = false
+	d.lastDirectAllowed = nil
+	d.lastViaBlocked = nil
 	d.state.PFActive = false
 	d.state.KillswitchOn = false
 	d.state.IPv6Blocked = false
@@ -693,6 +857,7 @@ func (d *darwinVpnOSDriver) restoreLocked() error {
 	d.active = false
 	d.hasLastApplied = false
 	d.lastAppliedReq = vpnOSApplyRequest{}
+	d.lastAppliedPolicy = vpnOSRoutePolicy{}
 	d.state = darwinPersistedState{}
 	return nil
 }
@@ -781,14 +946,6 @@ func (d *darwinVpnOSDriver) queryDarwinRoutes() darwinRouteSnapshot {
 		return darwinRouteSnapshot{}
 	}
 	return parseDarwinRoutes(out)
-}
-
-func mergeIPv4Prefixes(a, b, c []netip.Prefix) []netip.Prefix {
-	all := make([]netip.Prefix, 0, len(a)+len(b)+len(c))
-	all = append(all, a...)
-	all = append(all, b...)
-	all = append(all, c...)
-	return normalizeIPv4Prefixes(all, netip.Addr{})
 }
 
 func fileExists(path string) bool {

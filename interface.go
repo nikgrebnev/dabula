@@ -85,6 +85,8 @@ type Interface struct {
 	handshakeManager      *HandshakeManager
 	dnsServer             *dnsServer
 	exitNat               *exitNat
+	directFwd             *DirectForwarder
+	ownsDirectFwd         bool
 	egressProxy           *egressProxy
 	proxyRouter           *proxyRouter
 	exitClient            *exitClient
@@ -867,6 +869,16 @@ type shutdowner interface {
 }
 
 // readerShutdownTimeout bounds how long Close waits on woken readers before releasing their fds anyway
+// SetDirectForwarder attaches a userspace direct forwarder to the interface.
+// When owned is true, Interface.Close closes df during teardown.
+func (f *Interface) SetDirectForwarder(df *DirectForwarder, owned bool) {
+	if f == nil {
+		return
+	}
+	f.directFwd = df
+	f.ownsDirectFwd = owned
+}
+
 const readerShutdownTimeout = 5 * time.Second
 
 // Close releases the interface's resources: the udp sockets and the tun device.
@@ -927,29 +939,30 @@ func (f *Interface) Close() error {
 			closeUplink()
 		}
 	}
-	if s, ok := f.inside.(shutdowner); ok {
-		if err := s.Shutdown(); err != nil {
-			errs = append(errs, err)
+	if f.inside != nil {
+		if s, ok := f.inside.(shutdowner); ok {
+			if err := s.Shutdown(); err != nil {
+				errs = append(errs, err)
+			}
+			deferred = append(deferred, closeTun)
+		} else {
+			closeTun()
 		}
-		deferred = append(deferred, closeTun)
-	} else {
-		closeTun()
 	}
 
-	if len(deferred) > 0 {
-		readersDone := make(chan struct{})
-		go func() {
-			f.readers.Wait()
-			close(readersDone)
-		}()
-		select {
-		case <-readersDone:
-		case <-time.After(readerShutdownTimeout):
-			f.l.Warn("Readers did not stop, closing their fds anyway", "timeout", readerShutdownTimeout)
-		}
-		for _, closeFn := range deferred {
-			closeFn()
-		}
+	// Always wait for reader goroutines to exit before tearing down exitNat or
+	// closing deferred fds so nothing writes to a torn-down netstack or recycled fd.
+	readersDone := make(chan struct{})
+	go func() {
+		f.readers.Wait()
+		close(readersDone)
+	}()
+	timer := time.NewTimer(readerShutdownTimeout)
+	select {
+	case <-readersDone:
+		timer.Stop()
+	case <-timer.C:
+		f.l.Warn("Readers did not stop, closing their fds anyway", "timeout", readerShutdownTimeout)
 	}
 
 	if f.vpnPanel != nil {
@@ -964,6 +977,12 @@ func (f *Interface) Close() error {
 		}
 	}
 
+	if f.directFwd != nil && f.ownsDirectFwd {
+		if err := f.directFwd.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	if f.egressProxy != nil {
 		if err := f.egressProxy.Close(); err != nil {
 			errs = append(errs, err)
@@ -974,6 +993,10 @@ func (f *Interface) Close() error {
 		if err := f.proxyRouter.Close(); err != nil {
 			errs = append(errs, err)
 		}
+	}
+
+	for _, closeFn := range deferred {
+		closeFn()
 	}
 
 	// Release the construction token so waiters know the resources are gone

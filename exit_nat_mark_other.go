@@ -1,9 +1,10 @@
-//go:build !linux
+//go:build (!linux && !darwin) || android || ios
 
 package nebula
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"sync"
@@ -27,12 +28,17 @@ func exitNatDialControl(l *slog.Logger, mark int) func(network, address string, 
 	return nil
 }
 
-func listenICMPv4Datagram(l *slog.Logger, mark int) (net.PacketConn, error) {
-	_ = exitNatDialControl(l, mark)
+func listenICMPv4Datagram(dialControl func(network, address string, c syscall.RawConn) error) (net.PacketConn, error) {
+	if dialControl != nil {
+		return nil, errors.New("exit_nat datagram icmpv4 dialControl is unsupported on this platform")
+	}
 	return icmp.ListenPacket("udp4", "0.0.0.0")
 }
 
-func listenICMPv4Raw(_ context.Context, l *slog.Logger, mark int) (net.PacketConn, error) {
-	_ = exitNatDialControl(l, mark)
+func listenICMPv4Raw(ctx context.Context, dialControl func(network, address string, c syscall.RawConn) error) (net.PacketConn, error) {
+	if dialControl != nil {
+		lc := net.ListenConfig{Control: dialControl}
+		return lc.ListenPacket(ctx, "ip4:icmp", "0.0.0.0")
+	}
 	return icmp.ListenPacket("ip4:icmp", "0.0.0.0")
 }

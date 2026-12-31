@@ -1,4 +1,4 @@
-//go:build !e2e_testing
+//go:build android && !e2e_testing
 
 package udp
 
@@ -28,6 +28,16 @@ func RegisterProtectFn(fn func(fd int) bool) {
 		return
 	}
 	protectFn.Store(&protectHolder{fn: fn})
+}
+
+// ProtectSocket calls the currently registered protectFn (loaded atomically),
+// returning false if unset or if the callback returns false.
+func ProtectSocket(fd int) bool {
+	h := protectFn.Load()
+	if h == nil || h.fn == nil {
+		return false
+	}
+	return h.fn(fd)
 }
 
 func NewListener(l *slog.Logger, s Settings) (Conn, error) {

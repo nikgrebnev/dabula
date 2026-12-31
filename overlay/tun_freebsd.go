@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -95,74 +96,101 @@ type tun struct {
 	linkAddr    *netroute.LinkAddr
 	l           *slog.Logger
 
-	fd        int
-	shutdownR int // read end of the shutdown pipe; closing the write end wakes blocked polls
-	shutdownW int // write end of the shutdown pipe; closing this signals shutdown to any blocked reader/writer
-	readPoll  [2]unix.PollFd
-	writePoll [2]unix.PollFd
-	closed    atomic.Bool
+	fdMu         sync.RWMutex
+	fd           int
+	shutdownR    int // read end of the shutdown pipe; closing the write end wakes blocked polls
+	shutdownW    int // write end of the shutdown pipe; closing this signals shutdown to any blocked reader/writer
+	shutdownOnce sync.Once
+	shutdown     atomic.Bool
+	closed       bool
 }
 
-// blockOnRead waits until the tun fd is readable or shutdown has been signaled.
-// Returns os.ErrClosed if Close was called.
-func (t *tun) blockOnRead() error {
+var _ interface {
+	Device
+	Shutdown() error
+} = (*tun)(nil)
+
+// blockOnRead waits until fd is readable or shutdown has been signaled.
+// Caller must hold t.fdMu.RLock() so fd and shutdownR remain valid across unix.Poll.
+// Returns os.ErrClosed if Shutdown or Close was called.
+func (t *tun) blockOnRead(fd, shutdownR int) error {
 	const problemFlags = unix.POLLHUP | unix.POLLNVAL | unix.POLLERR
+	pfds := [2]unix.PollFd{
+		{Fd: int32(fd), Events: unix.POLLIN},
+		{Fd: int32(shutdownR), Events: unix.POLLIN},
+	}
 	var err error
 	for {
-		_, err = unix.Poll(t.readPoll[:], -1)
+		pfds[0].Revents = 0
+		pfds[1].Revents = 0
+		_, err = unix.Poll(pfds[:], -1)
 		if err != unix.EINTR {
 			break
 		}
 	}
-	tunEvents := t.readPoll[0].Revents
-	shutdownEvents := t.readPoll[1].Revents
-	t.readPoll[0].Revents = 0
-	t.readPoll[1].Revents = 0
 	if err != nil {
 		return err
 	}
-	if shutdownEvents&(unix.POLLIN|problemFlags) != 0 {
+	if pfds[1].Revents&(unix.POLLIN|problemFlags) != 0 {
 		return os.ErrClosed
 	}
-	if tunEvents&problemFlags != 0 {
+	if pfds[0].Revents&problemFlags != 0 {
 		return os.ErrClosed
 	}
 	return nil
 }
 
-func (t *tun) blockOnWrite() error {
+// blockOnWrite waits until fd is writable or shutdown has been signaled.
+// Caller must hold t.fdMu.RLock() so fd and shutdownR remain valid across unix.Poll.
+// Returns os.ErrClosed if Shutdown or Close was called.
+func (t *tun) blockOnWrite(fd, shutdownR int) error {
 	const problemFlags = unix.POLLHUP | unix.POLLNVAL | unix.POLLERR
+	pfds := [2]unix.PollFd{
+		{Fd: int32(fd), Events: unix.POLLOUT},
+		{Fd: int32(shutdownR), Events: unix.POLLIN},
+	}
 	var err error
 	for {
-		_, err = unix.Poll(t.writePoll[:], -1)
+		pfds[0].Revents = 0
+		pfds[1].Revents = 0
+		_, err = unix.Poll(pfds[:], -1)
 		if err != unix.EINTR {
 			break
 		}
 	}
-	tunEvents := t.writePoll[0].Revents
-	shutdownEvents := t.writePoll[1].Revents
-	t.writePoll[0].Revents = 0
-	t.writePoll[1].Revents = 0
 	if err != nil {
 		return err
 	}
-	if shutdownEvents&(unix.POLLIN|problemFlags) != 0 {
+	if pfds[1].Revents&(unix.POLLIN|problemFlags) != 0 {
 		return os.ErrClosed
 	}
-	if tunEvents&problemFlags != 0 {
+	if pfds[0].Revents&problemFlags != 0 {
 		return os.ErrClosed
 	}
 	return nil
 }
 
 func (t *tun) Read(to []byte) (int, error) {
+	if t.shutdown.Load() {
+		return 0, os.ErrClosed
+	}
+
+	t.fdMu.RLock()
+	defer t.fdMu.RUnlock()
+	if t.closed || t.fd < 0 {
+		return 0, os.ErrClosed
+	}
+
 	// first 4 bytes is protocol family, in network byte order
 	var head [4]byte
 	iovecs := [2]syscall.Iovec{
-		{&head[0], 4},
-		{&to[0], uint64(len(to))},
+		{Base: &head[0], Len: 4},
+		{Base: &to[0], Len: uint64(len(to))},
 	}
 	for {
+		if t.shutdown.Load() {
+			return 0, os.ErrClosed
+		}
 		n, _, errno := syscall.Syscall(syscall.SYS_READV, uintptr(t.fd), uintptr(unsafe.Pointer(&iovecs[0])), 2)
 		if errno == 0 {
 			bytesRead := int(n)
@@ -173,7 +201,7 @@ func (t *tun) Read(to []byte) (int, error) {
 		}
 		switch errno {
 		case unix.EAGAIN:
-			if err := t.blockOnRead(); err != nil {
+			if err := t.blockOnRead(t.fd, t.shutdownR); err != nil {
 				return 0, err
 			}
 		case unix.EINTR:
@@ -186,7 +214,7 @@ func (t *tun) Read(to []byte) (int, error) {
 	}
 }
 
-// Write is only valid for single threaded use
+// Write is safe for concurrent use.
 func (t *tun) Write(from []byte) (int, error) {
 	if len(from) <= 1 {
 		return 0, syscall.EIO
@@ -204,9 +232,15 @@ func (t *tun) Write(from []byte) (int, error) {
 		return 0, fmt.Errorf("unable to determine IP version from packet")
 	}
 
+	t.fdMu.RLock()
+	defer t.fdMu.RUnlock()
+	if t.closed || t.fd < 0 {
+		return 0, os.ErrClosed
+	}
+
 	iovecs := [2]syscall.Iovec{
-		{&head[0], 4},
-		{&from[0], uint64(len(from))},
+		{Base: &head[0], Len: 4},
+		{Base: &from[0], Len: uint64(len(from))},
 	}
 	for {
 		n, _, errno := syscall.Syscall(syscall.SYS_WRITEV, uintptr(t.fd), uintptr(unsafe.Pointer(&iovecs[0])), 2)
@@ -215,7 +249,7 @@ func (t *tun) Write(from []byte) (int, error) {
 		}
 		switch errno {
 		case unix.EAGAIN:
-			if err := t.blockOnWrite(); err != nil {
+			if err := t.blockOnWrite(t.fd, t.shutdownR); err != nil {
 				return 0, err
 			}
 		case unix.EINTR:
@@ -228,18 +262,32 @@ func (t *tun) Write(from []byte) (int, error) {
 	}
 }
 
-func (t *tun) Close() error {
-	if t.closed.Swap(true) {
-		return nil
-	}
-
+// Shutdown wakes any blocked Read or Write without releasing t.fd or t.shutdownR.
+// Safe to call multiple times and concurrently with Read, Write, and Close.
+func (t *tun) Shutdown() error {
+	t.shutdown.Store(true)
 	// Closing the write end of the shutdown pipe causes any blocked Poll to
 	// return with POLLHUP on the shutdown fd, so readers/writers wake up and
 	// exit with os.ErrClosed.
-	if t.shutdownW >= 0 {
-		_ = unix.Close(t.shutdownW)
-		t.shutdownW = -1
+	t.shutdownOnce.Do(func() {
+		if t.shutdownW >= 0 {
+			_ = unix.Close(t.shutdownW)
+			t.shutdownW = -1
+		}
+	})
+	return nil
+}
+
+func (t *tun) Close() error {
+	// Wake blocked readers/writers before taking fdMu.Lock so they release fdMu.RLock.
+	_ = t.Shutdown()
+
+	t.fdMu.Lock()
+	if t.closed {
+		t.fdMu.Unlock()
+		return nil
 	}
+	t.closed = true
 
 	if t.fd >= 0 {
 		if err := unix.Close(t.fd); err != nil {
@@ -252,6 +300,7 @@ func (t *tun) Close() error {
 		_ = unix.Close(t.shutdownR)
 		t.shutdownR = -1
 	}
+	t.fdMu.Unlock()
 
 	c := make(chan struct{})
 	go func() {
@@ -375,14 +424,6 @@ func newTun(c *config.C, l *slog.Logger, vpnNetworks []netip.Prefix, _ bool) (*t
 		fd:          fd,
 		shutdownR:   shutdownR,
 		shutdownW:   shutdownW,
-		readPoll: [2]unix.PollFd{
-			{Fd: int32(fd), Events: unix.POLLIN},
-			{Fd: int32(shutdownR), Events: unix.POLLIN},
-		},
-		writePoll: [2]unix.PollFd{
-			{Fd: int32(fd), Events: unix.POLLOUT},
-			{Fd: int32(shutdownR), Events: unix.POLLIN},
-		},
 	}
 
 	err = t.reload(c, true, nil)

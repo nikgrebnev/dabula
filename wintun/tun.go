@@ -39,16 +39,24 @@ type rateJuggler struct {
 }
 
 type NativeTun struct {
-	wt        *wintun.Adapter
-	name      string
-	handle    windows.Handle
-	rate      rateJuggler
-	session   wintun.Session
-	readWait  windows.Handle
-	running   sync.WaitGroup
-	closeOnce sync.Once
-	close     int32
+	wt         *wintun.Adapter
+	name       string
+	handle     windows.Handle
+	rate       rateJuggler
+	session    wintun.Session
+	readWait   windows.Handle
+	closeMu    sync.RWMutex
+	writeMu    sync.Mutex
+	closeOnce  sync.Once
+	readClosed atomic.Bool
+	closed     atomic.Bool
 }
+
+var _ interface {
+	Device
+	Shutdown() error
+	LUID() uint64
+} = (*NativeTun)(nil)
 
 var WintunTunnelType = "Nebula"
 var WintunStaticRequestedGUID *windows.GUID
@@ -96,33 +104,51 @@ func (tun *NativeTun) File() *os.File {
 	return nil
 }
 
+// Shutdown wakes any blocked Read without ending the wintun session or closing
+// the adapter. Safe to call multiple times and concurrently with Read, Write,
+// LUID, and Close.
+func (tun *NativeTun) Shutdown() error {
+	tun.readClosed.Store(true)
+	tun.closeMu.RLock()
+	if !tun.closed.Load() && tun.readWait != 0 && tun.readWait != windows.InvalidHandle {
+		_ = windows.SetEvent(tun.readWait)
+	}
+	tun.closeMu.RUnlock()
+	return nil
+}
+
 func (tun *NativeTun) Close() error {
 	var err error
 	tun.closeOnce.Do(func() {
-		atomic.StoreInt32(&tun.close, 1)
-		windows.SetEvent(tun.readWait)
-		tun.running.Wait()
+		_ = tun.Shutdown()
+		tun.closeMu.Lock()
+		tun.closed.Store(true)
 		tun.session.End()
 		if tun.wt != nil {
 			tun.wt.Close()
 		}
+		tun.closeMu.Unlock()
 	})
 	return err
 }
 
-// Note: Read() and Write() assume the caller comes only from a single thread; there's no locking.
+// Note: Read() assumes a single reader; Write() is serialized by writeMu so
+// concurrent writers do not corrupt the wintun send ring.
 
 func (tun *NativeTun) Read(buff []byte, offset int) (int, error) {
-	tun.running.Add(1)
-	defer tun.running.Done()
+	if tun.readClosed.Load() || tun.closed.Load() {
+		return 0, os.ErrClosed
+	}
+	tun.closeMu.RLock()
+	defer tun.closeMu.RUnlock()
 retry:
-	if atomic.LoadInt32(&tun.close) == 1 {
+	if tun.readClosed.Load() || tun.closed.Load() {
 		return 0, os.ErrClosed
 	}
 	start := nanotime()
 	shouldSpin := atomic.LoadUint64(&tun.rate.current) >= spinloopRateThreshold && uint64(start-atomic.LoadInt64(&tun.rate.nextStartTime)) <= rateMeasurementGranularity*2
 	for {
-		if atomic.LoadInt32(&tun.close) == 1 {
+		if tun.readClosed.Load() || tun.closed.Load() {
 			return 0, os.ErrClosed
 		}
 		packet, err := tun.session.ReceivePacket()
@@ -135,7 +161,13 @@ retry:
 			return packetSize, nil
 		case windows.ERROR_NO_MORE_ITEMS:
 			if !shouldSpin || uint64(nanotime()-start) >= spinloopDuration {
+				if tun.readClosed.Load() || tun.closed.Load() {
+					return 0, os.ErrClosed
+				}
 				windows.WaitForSingleObject(tun.readWait, windows.INFINITE)
+				if tun.readClosed.Load() && !tun.closed.Load() {
+					_ = windows.SetEvent(tun.readWait)
+				}
 				goto retry
 			}
 			procyield(1)
@@ -154,11 +186,17 @@ func (tun *NativeTun) Flush() error {
 }
 
 func (tun *NativeTun) Write(buff []byte, offset int) (int, error) {
-	tun.running.Add(1)
-	defer tun.running.Done()
-	if atomic.LoadInt32(&tun.close) == 1 {
+	if tun.closed.Load() {
 		return 0, os.ErrClosed
 	}
+	tun.closeMu.RLock()
+	defer tun.closeMu.RUnlock()
+	if tun.closed.Load() {
+		return 0, os.ErrClosed
+	}
+
+	tun.writeMu.Lock()
+	defer tun.writeMu.Unlock()
 
 	packetSize := len(buff) - offset
 	tun.rate.update(uint64(packetSize))
@@ -180,9 +218,12 @@ func (tun *NativeTun) Write(buff []byte, offset int) (int, error) {
 
 // LUID returns Windows interface instance ID.
 func (tun *NativeTun) LUID() uint64 {
-	tun.running.Add(1)
-	defer tun.running.Done()
-	if atomic.LoadInt32(&tun.close) == 1 {
+	if tun.closed.Load() {
+		return 0
+	}
+	tun.closeMu.RLock()
+	defer tun.closeMu.RUnlock()
+	if tun.closed.Load() || tun.wt == nil {
 		return 0
 	}
 	return tun.wt.LUID()

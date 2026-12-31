@@ -39,6 +39,7 @@ var (
 	exitNatLoopbackTable    = mustBuildPrefixTable([]string{"127.0.0.0/8", "::1/128"})
 	exitNatAlwaysDenyTable  = mustBuildPrefixTable([]string{"0.0.0.0/8", "::/128", "224.0.0.0/4", "ff00::/8", "255.255.255.255/32"})
 	exitNatDefaultDenyTable = mustBuildPrefixTable(defaultExitNatDenyCIDRs)
+	exitNatDirectDenyTable  = mustBuildPrefixTable([]string{"169.254.0.0/16", "fe80::/10"})
 )
 
 // exitNatPolicy holds the reloadable runtime policy for userspace exit NAT.

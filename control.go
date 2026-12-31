@@ -423,11 +423,33 @@ func (c *Control) rebindLocked() error {
 	if c.f != nil && c.f.exitClient != nil {
 		c.f.exitClient.NotifyRebind()
 	}
+	if c.f != nil && c.f.directFwd != nil && c.f.ownsDirectFwd {
+		c.f.directFwd.NotifyRebind()
+	}
 
 	// Immediately wake direct-path recovery and path probes for active/relay-only peers.
 	c.f.ResetDirectRecoveryAndWakePathProbes()
 
 	return errors.Join(errs...)
+}
+
+// SetDirectForwarder attaches a userspace direct forwarder to the underlying
+// interface. When owned is false, a shared forwarder is not closed or rebound
+// by this Control.
+func (c *Control) SetDirectForwarder(df *DirectForwarder, owned bool) {
+	if c == nil || c.f == nil {
+		return
+	}
+	c.f.SetDirectForwarder(df, owned)
+}
+
+// DirectForwarder returns the direct forwarder attached to the underlying
+// interface, or nil if none is configured.
+func (c *Control) DirectForwarder() *DirectForwarder {
+	if c == nil || c.f == nil {
+		return nil
+	}
+	return c.f.directFwd
 }
 
 // ControlDetour describes one detour computed from this host's local link map:

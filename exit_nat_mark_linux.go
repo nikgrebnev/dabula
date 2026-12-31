@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux && !android
 
 package nebula
 
@@ -35,8 +35,8 @@ func exitNatDialControl(_ *slog.Logger, mark int) func(network, address string, 
 }
 
 // listenICMPv4Datagram opens a Linux unprivileged datagram ICMPv4 socket and
-// applies SO_MARK via exitNatDialControl when mark != 0.
-func listenICMPv4Datagram(l *slog.Logger, mark int) (net.PacketConn, error) {
+// applies dialControl when non-nil.
+func listenICMPv4Datagram(dialControl func(network, address string, c syscall.RawConn) error) (net.PacketConn, error) {
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.IPPROTO_ICMP)
 	if err != nil {
 		return nil, os.NewSyscallError("socket", err)
@@ -51,8 +51,8 @@ func listenICMPv4Datagram(l *slog.Logger, mark int) (net.PacketConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if ctrl := exitNatDialControl(l, mark); ctrl != nil {
-		if err := applyPacketConnControl(pc, "udp4", "0.0.0.0", ctrl); err != nil {
+	if dialControl != nil {
+		if err := applyPacketConnControl(pc, "udp4", "0.0.0.0", dialControl); err != nil {
 			_ = pc.Close()
 			return nil, err
 		}
@@ -60,21 +60,9 @@ func listenICMPv4Datagram(l *slog.Logger, mark int) (net.PacketConn, error) {
 	return pc, nil
 }
 
-// listenICMPv4Raw opens a Linux raw ip4:icmp socket with SO_MARK applied via
-// net.ListenConfig.Control when mark != 0.
-func listenICMPv4Raw(ctx context.Context, l *slog.Logger, mark int) (net.PacketConn, error) {
-	lc := net.ListenConfig{Control: exitNatDialControl(l, mark)}
+// listenICMPv4Raw opens a Linux raw ip4:icmp socket with dialControl applied
+// via net.ListenConfig.Control when non-nil.
+func listenICMPv4Raw(ctx context.Context, dialControl func(network, address string, c syscall.RawConn) error) (net.PacketConn, error) {
+	lc := net.ListenConfig{Control: dialControl}
 	return lc.ListenPacket(ctx, "ip4:icmp", "0.0.0.0")
-}
-
-func applyPacketConnControl(pc net.PacketConn, network, address string, ctrl func(string, string, syscall.RawConn) error) error {
-	sc, ok := pc.(syscall.Conn)
-	if !ok {
-		return fmt.Errorf("exit_nat %s socket does not expose syscall.Conn", network)
-	}
-	raw, err := sc.SyscallConn()
-	if err != nil {
-		return err
-	}
-	return ctrl(network, address, raw)
 }

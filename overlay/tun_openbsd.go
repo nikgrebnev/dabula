@@ -106,9 +106,6 @@ func (t *tun) Close() error {
 		if err := t.f.Close(); err != nil {
 			return fmt.Errorf("error closing tun file: %w", err)
 		}
-
-		// t.f.Close should have handled it for us but let's be extra sure
-		_ = unix.Close(t.fd)
 	}
 	return nil
 }

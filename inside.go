@@ -106,13 +106,28 @@ func (f *Interface) consumeInsidePacket(pkt tio.Packet, fwPacket *firewall.Parse
 	})
 
 	if routeDec == exitRouteDirect {
-		// Phase 3A plugs directFwd forwarding here before returning.
-		f.rejectInside(packet, rejectBuf, q)
-		if f.l.Enabled(context.Background(), slog.LevelDebug) {
-			f.l.Debug("dropping direct-routed outbound packet, no direct forwarder configured",
-				"vpnAddr", fwPacket.RemoteAddr,
-				"fwPacket", fwPacket,
-			)
+		if f.directFwd == nil {
+			f.rejectInside(packet, rejectBuf, q)
+			if f.l.Enabled(context.Background(), slog.LevelDebug) {
+				f.l.Debug("dropping direct-routed outbound packet, no direct forwarder configured",
+					"vpnAddr", fwPacket.RemoteAddr,
+					"fwPacket", fwPacket,
+				)
+			}
+			return
+		}
+		if pkt.GSO.IsSuperpacket() {
+			if err := tio.SegmentSuperpacket(pkt, func(seg []byte) error {
+				f.directFwd.HandlePacket(seg)
+				return nil
+			}); err != nil && f.l.Enabled(context.Background(), slog.LevelDebug) {
+				f.l.Debug("Failed to segment superpacket for direct forwarder",
+					"error", err,
+					"vpnAddr", fwPacket.RemoteAddr,
+				)
+			}
+		} else {
+			f.directFwd.HandlePacket(packet)
 		}
 		return
 	}

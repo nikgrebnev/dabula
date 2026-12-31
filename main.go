@@ -476,6 +476,32 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		}()
 		ifce.exitClient.SetRouteTableRegistry(routeTableReg)
 
+		if ifce.exitClient != nil && exitClientCfg.DirectMode == "userspace" {
+			df, err := NewDirectForwarder(DirectForwarderOptions{
+				Logger:        l,
+				VPNNetworks:   ifce.myVpnNetworks,
+				FallbackMTU:   c.GetInt("tun.mtu", overlay.DefaultMTU),
+				MetricsPrefix: "directfwd.",
+				Device:        ifce.inside,
+				SendReply: func(_ netip.Addr, raw []byte) {
+					if len(ifce.queues) > 0 && ifce.queues[0] != nil {
+						if _, werr := ifce.queues[0].Write(raw); werr != nil && l != nil {
+							l.Debug("Failed to write direct_fwd reply to tun", "error", werr)
+						}
+					}
+				},
+			})
+			if err != nil {
+				return nil, util.ContextualizeIfNeeded("Failed to initialize direct_fwd", err)
+			}
+			ifce.SetDirectForwarder(df, true)
+			defer func() {
+				if reterr != nil && ifce.directFwd != nil && ifce.ownsDirectFwd {
+					_ = ifce.directFwd.Close()
+				}
+			}()
+		}
+
 		ifce.RegisterConfigChangeCallbacks(c)
 		// These are only read at startup
 		c.RegisterReloadCallback(func(c *config.C, r *config.Reload) {
@@ -640,6 +666,9 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 			}
 			if ifce.lightHouse != nil {
 				ifce.lightHouse.SendUpdate()
+			}
+			if ifce.directFwd != nil && ifce.ownsDirectFwd {
+				ifce.directFwd.NotifyRebind()
 			}
 			ifce.rebindEpoch.Add(1)
 			ifce.ResetDirectRecoveryAndWakePathProbes()

@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,27 +18,34 @@ import (
 
 	"github.com/slackhq/nebula"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/udp"
 )
 
 const (
-	defaultMuxTunIP     = "100.64.250.2"
-	maxMuxNetworks      = 8
-	maxMuxNetworkIDLen  = 64
-	maxFlowEntries      = 4096
-	flowIdleTTL         = 60 * time.Second
-	flowUnresolvedTTL   = 2 * time.Second
-	flowRefreshThrottle = int64(time.Second)
-	muxTunReadBufSize   = 65536
-	muxToTunQueueCap    = 512
-	muxBindWaitTimeout  = 500 * time.Millisecond
-	muxBindWaitInterval = 10 * time.Millisecond
+	defaultMuxTunIP            = "100.64.250.2"
+	maxMuxNetworks             = 8
+	maxMuxNetworkIDLen         = 64
+	maxFlowEntries             = 4096
+	flowIdleTTL                = 60 * time.Second
+	flowUnresolvedTTL          = 2 * time.Second
+	flowRefreshThrottle        = int64(time.Second)
+	muxTunReadBufSize          = 65536
+	muxToTunQueueCap           = 512
+	muxBindWaitTimeout         = 500 * time.Millisecond
+	muxBindWaitInterval        = 10 * time.Millisecond
+	muxDirectFwdMaxTCPConns    = 256
+	muxDirectFwdMaxUDPSessions = 256
+	muxDirectFwdChannelSize    = 256
+	muxDirectFwdMaxInFlight    = 512
 )
 
+var testOnMultiNodeInit func(*MultiNode)
+
 type rawMuxConfig struct {
-	TunIP            string            `json:"tun_ip"`
-	DefaultNetworkID string            `json:"default_network_id"`
-	Networks         []rawMuxNetwork   `json:"networks"`
-	AppRoutes        []rawMuxAppRoute  `json:"app_routes"`
+	TunIP            string           `json:"tun_ip"`
+	DefaultNetworkID string           `json:"default_network_id"`
+	Networks         []rawMuxNetwork  `json:"networks"`
+	AppRoutes        []rawMuxAppRoute `json:"app_routes"`
 }
 
 type rawMuxNetwork struct {
@@ -307,13 +315,15 @@ type MultiNode struct {
 
 	flowTable  *flowTable
 	stats      *statsCollector
+	directFwd  *nebula.DirectForwarder
 	dnsBridge  atomic.Pointer[mobileDNSBridge]
 	syncBridge atomic.Pointer[mobileSyncBridge]
 	toTunCh    chan []byte
-	stopCh    chan struct{}
-	stopOnce  sync.Once
-	wg        sync.WaitGroup
-	nowFn     func() time.Time
+	stopCh     chan struct{}
+	stopChOnce sync.Once
+	stopOnce   sync.Once
+	wg         sync.WaitGroup
+	nowFn      func() time.Time
 }
 
 // StartMultiNode parses the multi-network JSON configuration, attaches the
@@ -395,8 +405,12 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 		nowFn:            time.Now,
 	}
 	m.syncBridge.Store(newMobileSyncBridge(m))
+	if hook := testOnMultiNodeInit; hook != nil {
+		hook(m)
+	}
 
 	rollback := func() {
+		m.closeStopCh()
 		if sb := m.syncBridge.Swap(nil); sb != nil {
 			_ = sb.Close()
 		}
@@ -414,6 +428,9 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 			if mn.waitCh != nil {
 				<-mn.waitCh
 			}
+		}
+		if m.directFwd != nil {
+			_ = m.directFwd.Close()
 		}
 		releaseProtect(m.protectToken)
 		_ = m.tun.Close()
@@ -510,6 +527,55 @@ func startMultiNodeWithIO(configJSON string, tun io.ReadWriteCloser, dataDir str
 	if err := m.initDNSBridge(); err != nil {
 		rollback()
 		return nil, err
+	}
+
+	directVPNNets := make([]netip.Prefix, 0, len(m.networks)+1)
+	seenVPNNet := make(map[netip.Prefix]struct{}, len(m.networks)+1)
+	addDirectVPNNet := func(p netip.Prefix) {
+		if !p.IsValid() {
+			return
+		}
+		p = p.Masked()
+		if _, ok := seenVPNNet[p]; ok {
+			return
+		}
+		seenVPNNet[p] = struct{}{}
+		directVPNNets = append(directVPNNets, p)
+	}
+	for _, mn := range m.networks {
+		for _, pfx := range mn.vpnNetworks {
+			addDirectVPNNet(pfx)
+		}
+	}
+	if m.tunIP.IsValid() {
+		tunAddr := m.tunIP.Unmap()
+		addDirectVPNNet(netip.PrefixFrom(tunAddr, tunAddr.BitLen()))
+	}
+
+	directFwd, err := nebula.NewDirectForwarder(nebula.DirectForwarderOptions{
+		Logger:         logger,
+		VPNNetworks:    directVPNNets,
+		FallbackMTU:    defaultMobileMTU,
+		MaxTCPConns:    muxDirectFwdMaxTCPConns,
+		MaxUDPSessions: muxDirectFwdMaxUDPSessions,
+		ChannelSize:    muxDirectFwdChannelSize,
+		MaxInFlight:    muxDirectFwdMaxInFlight,
+		DisableMetrics: true,
+		DialControl:    makeMobileDirectDialControl(cb),
+		SendReply: func(dstVpnIP netip.Addr, raw []byte) {
+			m.onFromNebulaNet(m.networkForDirectReply(dstVpnIP), raw)
+		},
+	})
+	if err != nil {
+		rollback()
+		return nil, fmt.Errorf("init direct forwarder: %w", err)
+	}
+	m.directFwd = directFwd
+	for _, mn := range m.networks {
+		if prev := mn.ctrl.DirectForwarder(); prev != nil && prev != m.directFwd {
+			_ = prev.Close()
+		}
+		mn.ctrl.SetDirectForwarder(m.directFwd, false)
 	}
 
 	for i, mn := range m.networks {
@@ -627,7 +693,7 @@ func (m *MultiNode) Stop() error {
 		m.stopped = true
 		m.mu.Unlock()
 
-		close(m.stopCh)
+		m.closeStopCh()
 		_ = m.tun.Close()
 
 		for _, mn := range m.networks {
@@ -642,6 +708,9 @@ func (m *MultiNode) Stop() error {
 			if mn.waitCh != nil {
 				<-mn.waitCh
 			}
+		}
+		if m.directFwd != nil {
+			_ = m.directFwd.Close()
 		}
 		if sb := m.syncBridge.Swap(nil); sb != nil {
 			_ = sb.Close()
@@ -665,6 +734,80 @@ func (m *MultiNode) Stop() error {
 	return nil
 }
 
+func (m *MultiNode) closeStopCh() {
+	if m == nil || m.stopCh == nil {
+		return
+	}
+	m.stopChOnce.Do(func() {
+		close(m.stopCh)
+	})
+}
+
+func makeMobileDirectDialControl(cb PlatformCallback) func(network, address string, c syscall.RawConn) error {
+	if cb != nil {
+		return func(network, address string, c syscall.RawConn) error {
+			if c == nil {
+				return errors.New("mobile direct_fwd dial control received nil raw conn")
+			}
+			var protectErr error
+			if err := c.Control(func(fd uintptr) {
+				if !cb.ProtectSocket(int(fd)) {
+					protectErr = fmt.Errorf("mobile direct_fwd ProtectSocket failed (%s %s, fd=%d)", network, address, int(fd))
+				}
+			}); err != nil {
+				return err
+			}
+			return protectErr
+		}
+	}
+	if runtime.GOOS == "android" {
+		return func(network, address string, c syscall.RawConn) error {
+			if c == nil {
+				return errors.New("android direct_fwd dial control received nil raw conn")
+			}
+			var protectErr error
+			if err := c.Control(func(fd uintptr) {
+				if !udp.ProtectSocket(int(fd)) {
+					protectErr = fmt.Errorf("android VpnService.protect failed for direct_fwd socket (%s %s, fd=%d)", network, address, int(fd))
+				}
+			}); err != nil {
+				return err
+			}
+			return protectErr
+		}
+	}
+	return nil
+}
+
+func (m *MultiNode) networkForDirectReply(dstVpnIP netip.Addr) *muxNetwork {
+	if m == nil || len(m.networks) == 0 {
+		return nil
+	}
+	if dstVpnIP.IsValid() {
+		dst := dstVpnIP.Unmap()
+		if dst.Is4() {
+			dst4 := dst.As4()
+			for _, mn := range m.networks {
+				if mn.vpnIP4 == dst4 {
+					return mn
+				}
+			}
+		}
+		for _, mn := range m.networks {
+			if mn.containsOverlay(dst) {
+				return mn
+			}
+		}
+	}
+	m.mu.RLock()
+	defID := m.defaultNetworkID
+	m.mu.RUnlock()
+	if mn := m.networkByID(defID); mn != nil {
+		return mn
+	}
+	return m.networks[0]
+}
+
 // Rebind rebinds underlay UDP sockets across all active networks.
 func (m *MultiNode) Rebind() error {
 	if err := m.ensureRunning(); err != nil {
@@ -677,6 +820,9 @@ func (m *MultiNode) Rebind() error {
 				errs = append(errs, fmt.Errorf("network %s: %w", mn.id, err))
 			}
 		}
+	}
+	if m.directFwd != nil {
+		m.directFwd.NotifyRebind()
 	}
 	return errors.Join(errs...)
 }

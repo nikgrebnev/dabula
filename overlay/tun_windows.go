@@ -48,6 +48,12 @@ type winTun struct {
 	tun *wintun.NativeTun
 }
 
+var _ interface {
+	Device
+	Shutdown() error
+	LUID() uint64
+} = (*winTun)(nil)
+
 func (t *winTun) Read(b []byte) (int, error) {
 	return t.tun.Read(b, 0)
 }
@@ -339,18 +345,37 @@ func (t *winTun) Queues(int) ([]tio.Queue, error) {
 	return []tio.Queue{tio.NewSingleQueue(t, defaultBatchBufSize)}, nil
 }
 
+func (t *winTun) Shutdown() error {
+	if t == nil || t.tun == nil {
+		return nil
+	}
+	return t.tun.Shutdown()
+}
+
+func (t *winTun) LUID() uint64 {
+	if t == nil || t.tun == nil {
+		return 0
+	}
+	return t.tun.LUID()
+}
+
 func (t *winTun) Close() error {
+	if t.tun == nil {
+		return nil
+	}
 	// It seems that the Windows networking stack doesn't like it when we destroy interfaces that have active routes,
 	// so to be certain, just remove everything before destroying.
-	luid := winipcfg.LUID(t.tun.LUID())
-	_ = luid.FlushRoutes(windows.AF_INET)
-	_ = luid.FlushIPAddresses(windows.AF_INET)
+	if rawLUID := t.tun.LUID(); rawLUID != 0 {
+		luid := winipcfg.LUID(rawLUID)
+		_ = luid.FlushRoutes(windows.AF_INET)
+		_ = luid.FlushIPAddresses(windows.AF_INET)
 
-	_ = luid.FlushRoutes(windows.AF_INET6)
-	_ = luid.FlushIPAddresses(windows.AF_INET6)
+		_ = luid.FlushRoutes(windows.AF_INET6)
+		_ = luid.FlushIPAddresses(windows.AF_INET6)
 
-	_ = luid.FlushDNS(windows.AF_INET)
-	_ = luid.FlushDNS(windows.AF_INET6)
+		_ = luid.FlushDNS(windows.AF_INET)
+		_ = luid.FlushDNS(windows.AF_INET6)
+	}
 
 	if t.wdfBypass != nil {
 		t.wdfBypass.Close()

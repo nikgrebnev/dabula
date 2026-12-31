@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gaissmai/bart"
@@ -35,6 +36,7 @@ import (
 	gvipv4 "gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	gvipv6 "gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	gvicmp "gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	gvtcp "gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	gvudp "gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -68,15 +70,27 @@ type exitNatClientStats struct {
 }
 
 type exitNatOptions struct {
-	Policy        *exitNatPolicy
-	VpnNetworks   *bart.Lite
-	MTUProvider   overlay.MTUProvider
-	FallbackMTU   int
-	SendReply     func(dstVpnIP netip.Addr, raw []byte)
-	IsolatedExit  *isolatedExitPolicy
-	ResolveClient func(ip netip.Addr) (name string, isPhone bool, nameVersion int64)
-	Logger        *slog.Logger
-	allowLoopback bool // test-only: permits 127.0.0.0/8 & ::1/128 in unit tests
+	Policy             *exitNatPolicy
+	VpnNetworks        *bart.Lite
+	MTUProvider        overlay.MTUProvider
+	FallbackMTU        int
+	SendReply          func(dstVpnIP netip.Addr, raw []byte)
+	IsolatedExit       *isolatedExitPolicy
+	ResolveClient      func(ip netip.Addr) (name string, isPhone bool, nameVersion int64)
+	Logger             *slog.Logger
+	Direct             bool
+	MetricsPrefix      string
+	DisableMetrics     bool
+	DisableClientStats bool
+	DialControl        func(network, address string, c syscall.RawConn) error
+	MaxInFlight        int
+	ChannelSize        int
+	allowLoopback      bool // test-only: permits 127.0.0.0/8 & ::1/128 in unit tests
+}
+
+type exitNatSessionEntry struct {
+	dstIP    netip.Addr
+	teardown func(abort bool)
 }
 
 // exitNat terminates overlay L3/L4 traffic in an embedded gVisor netstack and
@@ -87,6 +101,13 @@ type exitNat struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	sessMu        sync.RWMutex
+	sessCtx       context.Context
+	sessCancel    context.CancelFunc
+	sessClosed    bool
+	nextSessionID uint64
+	sessions      map[uint64]exitNatSessionEntry
+
 	policy               atomic.Pointer[exitNatPolicy]
 	vpnNetworks          *bart.Lite
 	mtuProvider          overlay.MTUProvider
@@ -95,6 +116,12 @@ type exitNat struct {
 	isolatedExit         *isolatedExitPolicy
 	resolveClient        func(ip netip.Addr) (name string, isPhone bool, nameVersion int64)
 	nowFn                func() time.Time
+	direct               bool
+	disableClientStats   bool
+	dialControl          func(network, address string, c syscall.RawConn) error
+	channelSize          int
+	maxInFlight          int
+	linkMTU              uint32
 	allowLoopbackForTest bool
 
 	stack  *stack.Stack
@@ -148,32 +175,76 @@ func newExitNat(parentCtx context.Context, opts exitNatOptions) (*exitNat, error
 		return nil, err
 	}
 
+	channelSize := opts.ChannelSize
+	if channelSize <= 0 {
+		channelSize = exitNatChannelSize
+	}
+	maxInFlight := opts.MaxInFlight
+	if maxInFlight <= 0 {
+		maxInFlight = exitNatMaxInFlight
+	}
+	linkMTU := uint32(overlay.MaxMTU)
+	if opts.Direct && opts.FallbackMTU > 0 {
+		linkMTU = uint32(max(opts.FallbackMTU, exitNatMinIPv6MTU))
+	}
+
 	ctx, cancel := context.WithCancel(parentCtx)
+	sessCtx, sessCancel := context.WithCancel(ctx)
 	e := &exitNat{
 		l:                    opts.Logger,
 		ctx:                  ctx,
 		cancel:               cancel,
+		sessCtx:              sessCtx,
+		sessCancel:           sessCancel,
+		sessions:             make(map[uint64]exitNatSessionEntry),
 		vpnNetworks:          opts.VpnNetworks,
 		mtuProvider:          opts.MTUProvider,
 		sendReply:            opts.SendReply,
 		isolatedExit:         opts.IsolatedExit,
 		resolveClient:        opts.ResolveClient,
+		direct:               opts.Direct,
+		disableClientStats:   opts.DisableClientStats,
+		dialControl:          opts.DialControl,
+		channelSize:          channelSize,
+		maxInFlight:          maxInFlight,
+		linkMTU:              linkMTU,
 		allowLoopbackForTest: opts.allowLoopback,
 		icmpErrLimiter:       icmpLimiter,
 		clients:              make(map[netip.Addr]*exitNatClientStats),
-
-		metricRxPackets:     metrics.GetOrRegisterCounter("exit_nat.rx.packets", nil),
-		metricTxPackets:     metrics.GetOrRegisterCounter("exit_nat.tx.packets", nil),
-		metricRxBytes:       metrics.GetOrRegisterCounter("exit_nat.rx.bytes", nil),
-		metricTxBytes:       metrics.GetOrRegisterCounter("exit_nat.tx.bytes", nil),
-		metricDroppedDenied: metrics.GetOrRegisterCounter("exit_nat.dropped.denied", nil),
-		metricDroppedMTU:    metrics.GetOrRegisterCounter("exit_nat.dropped.mtu", nil),
-		metricTCPActive:     metrics.GetOrRegisterGauge("exit_nat.tcp.active", nil),
-		metricTCPRejected:   metrics.GetOrRegisterCounter("exit_nat.tcp.rejected", nil),
-		metricTCPDialErrors: metrics.GetOrRegisterCounter("exit_nat.tcp.dial_errors", nil),
-		metricUDPActive:     metrics.GetOrRegisterGauge("exit_nat.udp.active", nil),
-		metricUDPRejected:   metrics.GetOrRegisterCounter("exit_nat.udp.rejected", nil),
 	}
+
+	if opts.DisableMetrics || (opts.Direct && opts.MetricsPrefix == "") {
+		e.metricRxPackets = metrics.NilCounter{}
+		e.metricTxPackets = metrics.NilCounter{}
+		e.metricRxBytes = metrics.NilCounter{}
+		e.metricTxBytes = metrics.NilCounter{}
+		e.metricDroppedDenied = metrics.NilCounter{}
+		e.metricDroppedMTU = metrics.NilCounter{}
+		e.metricTCPActive = metrics.NilGauge{}
+		e.metricTCPRejected = metrics.NilCounter{}
+		e.metricTCPDialErrors = metrics.NilCounter{}
+		e.metricUDPActive = metrics.NilGauge{}
+		e.metricUDPRejected = metrics.NilCounter{}
+	} else {
+		prefix := opts.MetricsPrefix
+		if prefix == "" {
+			prefix = "exit_nat."
+		} else if !strings.HasSuffix(prefix, ".") {
+			prefix += "."
+		}
+		e.metricRxPackets = metrics.GetOrRegisterCounter(prefix+"rx.packets", nil)
+		e.metricTxPackets = metrics.GetOrRegisterCounter(prefix+"tx.packets", nil)
+		e.metricRxBytes = metrics.GetOrRegisterCounter(prefix+"rx.bytes", nil)
+		e.metricTxBytes = metrics.GetOrRegisterCounter(prefix+"tx.bytes", nil)
+		e.metricDroppedDenied = metrics.GetOrRegisterCounter(prefix+"dropped.denied", nil)
+		e.metricDroppedMTU = metrics.GetOrRegisterCounter(prefix+"dropped.mtu", nil)
+		e.metricTCPActive = metrics.GetOrRegisterGauge(prefix+"tcp.active", nil)
+		e.metricTCPRejected = metrics.GetOrRegisterCounter(prefix+"tcp.rejected", nil)
+		e.metricTCPDialErrors = metrics.GetOrRegisterCounter(prefix+"tcp.dial_errors", nil)
+		e.metricUDPActive = metrics.GetOrRegisterGauge(prefix+"udp.active", nil)
+		e.metricUDPRejected = metrics.GetOrRegisterCounter(prefix+"udp.rejected", nil)
+	}
+
 	e.policy.Store(opts.Policy)
 	fallback := opts.FallbackMTU
 	if fallback <= 0 {
@@ -182,6 +253,7 @@ func newExitNat(parentCtx context.Context, opts exitNatOptions) (*exitNat, error
 	e.fallbackMTU.Store(int64(fallback))
 
 	if err := e.initStack(); err != nil {
+		sessCancel()
 		cancel()
 		return nil, err
 	}
@@ -191,12 +263,14 @@ func newExitNat(parentCtx context.Context, opts exitNatOptions) (*exitNat, error
 
 func (e *exitNat) initStack() error {
 	v4Proto := gvipv4.NewProtocol
+	v6Proto := gvipv6.NewProtocol
 	if e.allowLoopbackForTest {
 		v4Proto = gvipv4.NewProtocolWithOptions(gvipv4.Options{AllowExternalLoopbackTraffic: true})
+		v6Proto = gvipv6.NewProtocolWithOptions(gvipv6.Options{AllowExternalLoopbackTraffic: true})
 	}
 	s := stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{v4Proto, gvipv6.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{gvtcp.NewProtocol, gvudp.NewProtocol},
+		NetworkProtocols:   []stack.NetworkProtocolFactory{v4Proto, v6Proto},
+		TransportProtocols: []stack.TransportProtocolFactory{gvtcp.NewProtocol, gvudp.NewProtocol, gvicmp.NewProtocol6},
 	})
 	sackOpt := tcpip.TCPSACKEnabled(true)
 	if err := s.SetTransportProtocolOption(gvtcp.ProtocolNumber, &sackOpt); err != nil {
@@ -204,7 +278,7 @@ func (e *exitNat) initStack() error {
 		return fmt.Errorf("exit_nat enable TCP SACK: %v", err)
 	}
 
-	linkEP := channel.New(exitNatChannelSize, uint32(overlay.MaxMTU), "")
+	linkEP := channel.New(e.channelSize, e.linkMTU, "")
 	if err := s.CreateNIC(exitNatNICID, linkEP); err != nil {
 		s.Destroy()
 		return fmt.Errorf("exit_nat create NIC: %v", err)
@@ -225,14 +299,147 @@ func (e *exitNat) initStack() error {
 		{Destination: v6Sub, NIC: exitNatNICID},
 	})
 
-	tcpFwd := gvtcp.NewForwarder(s, 0, exitNatMaxInFlight, e.handleTCPForward)
+	tcpFwd := gvtcp.NewForwarder(s, 0, e.maxInFlight, e.handleTCPForward)
 	s.SetTransportProtocolHandler(gvtcp.ProtocolNumber, tcpFwd.HandlePacket)
 	udpFwd := gvudp.NewForwarder(s, e.handleUDPForward)
 	s.SetTransportProtocolHandler(gvudp.ProtocolNumber, udpFwd.HandlePacket)
+	s.SetTransportProtocolHandler(gvheader.ICMPv6ProtocolNumber, handleICMPv6Default)
 
 	e.stack = s
 	e.linkEP = linkEP
 	return nil
+}
+
+// handleICMPv6Default consumes ICMPv6 Echo Requests so gVisor does not
+// synthesize spoofed 0ms local Echo Replies for unreachable remote IPv6 hosts.
+func handleICMPv6Default(_ stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
+	if pkt == nil {
+		return false
+	}
+	hdr := gvheader.ICMPv6(pkt.TransportHeader().Slice())
+	return len(hdr) >= gvheader.ICMPv6HeaderSize && hdr.Type() == gvheader.ICMPv6EchoRequest
+}
+
+func (e *exitNat) currentSessionContext() context.Context {
+	e.sessMu.RLock()
+	ctx := e.sessCtx
+	e.sessMu.RUnlock()
+	return ctx
+}
+
+func (e *exitNat) registerSession(sessCtx context.Context, dstIP netip.Addr, teardown func(abort bool)) (uint64, bool) {
+	e.sessMu.Lock()
+	defer e.sessMu.Unlock()
+	if e.sessClosed || sessCtx != e.sessCtx || sessCtx.Err() != nil {
+		return 0, false
+	}
+	e.nextSessionID++
+	id := e.nextSessionID
+	e.sessions[id] = exitNatSessionEntry{
+		dstIP:    dstIP.Unmap(),
+		teardown: teardown,
+	}
+	return id, true
+}
+
+func (e *exitNat) unregisterSession(id uint64) {
+	if id == 0 {
+		return
+	}
+	e.sessMu.Lock()
+	delete(e.sessions, id)
+	e.sessMu.Unlock()
+}
+
+// NotifyRebind rotates the session context and aborts all active proxied
+// sessions without stopping egressLoop or tearing down the netstack.
+func (e *exitNat) NotifyRebind() {
+	if e == nil {
+		return
+	}
+	e.sessMu.Lock()
+	if e.sessClosed {
+		e.sessMu.Unlock()
+		return
+	}
+	oldCancel := e.sessCancel
+	e.sessCtx, e.sessCancel = context.WithCancel(e.ctx)
+	toAbort := make([]func(bool), 0, len(e.sessions))
+	for _, entry := range e.sessions {
+		toAbort = append(toAbort, entry.teardown)
+	}
+	clear(e.sessions)
+	e.sessMu.Unlock()
+
+	for _, teardown := range toAbort {
+		teardown(true)
+	}
+	oldCancel()
+}
+
+// AbortMatching aborts active sessions whose remote destination IP satisfies
+// match, leaving non-matching sessions and egressLoop undisturbed.
+func (e *exitNat) AbortMatching(match func(netip.Addr) bool) {
+	if e == nil || match == nil {
+		return
+	}
+	var toAbort []func(bool)
+	e.sessMu.Lock()
+	for id, entry := range e.sessions {
+		if match(entry.dstIP) {
+			toAbort = append(toAbort, entry.teardown)
+			delete(e.sessions, id)
+		}
+	}
+	e.sessMu.Unlock()
+
+	for _, teardown := range toAbort {
+		teardown(true)
+	}
+}
+
+func (e *exitNat) effectiveDialControl(pol *exitNatPolicy) func(network, address string, c syscall.RawConn) error {
+	if e.dialControl != nil {
+		return e.dialControl
+	}
+	if pol == nil {
+		return nil
+	}
+	return exitNatDialControl(e.l, pol.mark)
+}
+
+func makeTCPTeardown(abortFn func(), closeFn func() error, upstream io.Closer) func(abort bool) {
+	var mu sync.Mutex
+	var closed bool
+	return func(abort bool) {
+		mu.Lock()
+		if closed {
+			mu.Unlock()
+			return
+		}
+		closed = true
+		mu.Unlock()
+		if abort {
+			abortFn()
+		} else {
+			_ = closeFn()
+		}
+		if upstream != nil {
+			_ = upstream.Close()
+		}
+	}
+}
+
+func applyPacketConnControl(pc net.PacketConn, network, address string, ctrl func(string, string, syscall.RawConn) error) error {
+	sc, ok := pc.(syscall.Conn)
+	if !ok {
+		return fmt.Errorf("exit_nat %s socket does not expose syscall.Conn", network)
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return err
+	}
+	return ctrl(network, address, raw)
 }
 
 // ReloadConfig validates and swaps reloadable exit_nat policy settings on SIGHUP.
@@ -325,9 +532,11 @@ func (e *exitNat) handleInbound(raw []byte, srcVpnIP, dstIP netip.Addr, isolated
 	e.rxBytes.Add(nBytes)
 	e.metricRxBytes.Inc(nBytes)
 	src := srcVpnIP.Unmap()
-	if cs := e.getOrCreateClientStats(src, isolated || e.isIsolatedClient(src)); cs != nil {
-		cs.rxPackets.Add(1)
-		cs.rxBytes.Add(nBytes)
+	if !e.disableClientStats {
+		if cs := e.getOrCreateClientStats(src, isolated || e.isIsolatedClient(src)); cs != nil {
+			cs.rxPackets.Add(1)
+			cs.rxBytes.Add(nBytes)
+		}
 	}
 
 	ver := raw[0] >> 4
@@ -372,6 +581,7 @@ func (e *exitNat) isDenied(pol *exitNatPolicy, dst netip.Addr) bool {
 	if !dst.IsValid() {
 		return true
 	}
+	dst = dst.Unmap()
 	if !e.allowLoopbackForTest && exitNatLoopbackTable.Contains(dst) {
 		return true
 	}
@@ -381,7 +591,16 @@ func (e *exitNat) isDenied(pol *exitNatPolicy, dst netip.Addr) bool {
 	if e.vpnNetworks != nil && e.vpnNetworks.Contains(dst) {
 		return true
 	}
-	return pol.denyTable != nil && pol.denyTable.Contains(dst)
+	if e.direct {
+		if exitNatDirectDenyTable.Contains(dst) {
+			return true
+		}
+		if pol != nil && pol.denyTable != nil && pol.denyTable != exitNatDefaultDenyTable {
+			return pol.denyTable.Contains(dst)
+		}
+		return false
+	}
+	return pol != nil && pol.denyTable != nil && pol.denyTable.Contains(dst)
 }
 
 func (e *exitNat) effectiveMTU(pol *exitNatPolicy, peerIP netip.Addr, isV6 bool) int {
@@ -483,9 +702,11 @@ func (e *exitNat) sendReplyPacket(dstVpnIP netip.Addr, raw []byte) {
 	e.metricTxPackets.Inc(1)
 	e.txBytes.Add(nBytes)
 	e.metricTxBytes.Inc(nBytes)
-	if cs := e.getOrCreateClientStats(dst, e.isIsolatedClient(dst)); cs != nil {
-		cs.txPackets.Add(1)
-		cs.txBytes.Add(nBytes)
+	if !e.disableClientStats {
+		if cs := e.getOrCreateClientStats(dst, e.isIsolatedClient(dst)); cs != nil {
+			cs.txPackets.Add(1)
+			cs.txBytes.Add(nBytes)
+		}
 	}
 	e.sendReply(dstVpnIP, raw)
 }
@@ -515,6 +736,7 @@ func (e *exitNat) handleTCPForward(r *gvtcp.ForwarderRequest) {
 }
 
 func (e *exitNat) proxyTCP(r *gvtcp.ForwarderRequest) {
+	sessCtx := e.currentSessionContext()
 	pol := e.policy.Load()
 	id := r.ID()
 	if clientIP, ok := netip.AddrFromSlice(id.RemoteAddress.AsSlice()); ok {
@@ -523,20 +745,34 @@ func (e *exitNat) proxyTCP(r *gvtcp.ForwarderRequest) {
 		}
 	}
 	dstIP, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice())
-	if !ok {
+	if !ok || sessCtx.Err() != nil {
 		r.Complete(true)
 		return
 	}
+	dstIP = dstIP.Unmap()
 
 	// Dial upstream before accepting the TCP handshake so unreachable targets
 	// return an honest RST instead of hanging an already-established socket.
-	dialCtx, cancel := context.WithTimeout(e.ctx, pol.tcpDialTimeout)
+	dialCtx, dialCancel := context.WithTimeout(sessCtx, pol.tcpDialTimeout)
+	var dialAborted atomic.Bool
+	dialSessID, ok := e.registerSession(sessCtx, dstIP, func(abort bool) {
+		if abort {
+			dialAborted.Store(true)
+		}
+		dialCancel()
+	})
+	if !ok {
+		dialCancel()
+		r.Complete(true)
+		return
+	}
 	dialer := net.Dialer{
 		Timeout: pol.tcpDialTimeout,
-		Control: exitNatDialControl(e.l, pol.mark),
+		Control: e.effectiveDialControl(pol),
 	}
-	upstream, err := dialer.DialContext(dialCtx, "tcp", netip.AddrPortFrom(dstIP.Unmap(), id.LocalPort).String())
-	cancel()
+	upstream, err := dialer.DialContext(dialCtx, "tcp", netip.AddrPortFrom(dstIP, id.LocalPort).String())
+	e.unregisterSession(dialSessID)
+	dialCancel()
 	if err != nil {
 		e.tcpDialErrors.Add(1)
 		e.metricTCPDialErrors.Inc(1)
@@ -544,7 +780,7 @@ func (e *exitNat) proxyTCP(r *gvtcp.ForwarderRequest) {
 		return
 	}
 
-	if e.ctx.Err() != nil {
+	if sessCtx.Err() != nil || dialAborted.Load() {
 		_ = upstream.Close()
 		r.Complete(true)
 		return
@@ -561,13 +797,17 @@ func (e *exitNat) proxyTCP(r *gvtcp.ForwarderRequest) {
 	ep.SocketOptions().SetKeepAlive(true)
 	client := gonet.NewTCPConn(&wq, ep)
 
-	stopCancel := context.AfterFunc(e.ctx, func() {
-		_ = client.Close()
-		_ = upstream.Close()
-	})
+	teardown := makeTCPTeardown(ep.Abort, client.Close, upstream)
+	sessID, ok := e.registerSession(sessCtx, dstIP, teardown)
+	if !ok {
+		teardown(true)
+		return
+	}
+	defer teardown(false)
+	defer e.unregisterSession(sessID)
+
+	stopCancel := context.AfterFunc(sessCtx, func() { teardown(true) })
 	defer stopCancel()
-	defer client.Close()
-	defer upstream.Close()
 
 	e.relayTCP(client, upstream)
 }
@@ -656,7 +896,7 @@ func (e *exitNat) handleUDPForward(r *gvudp.ForwarderRequest) bool {
 }
 
 func (e *exitNat) proxyUDP(id stack.TransportEndpointID, client net.Conn) {
-	defer client.Close()
+	sessCtx := e.currentSessionContext()
 	if clientIP, ok := netip.AddrFromSlice(id.RemoteAddress.AsSlice()); ok {
 		if cs := e.enterClientSession(clientIP, true); cs != nil {
 			defer cs.udpActive.Add(-1)
@@ -664,24 +904,45 @@ func (e *exitNat) proxyUDP(id stack.TransportEndpointID, client net.Conn) {
 	}
 	pol := e.policy.Load()
 	dstIP, ok := netip.AddrFromSlice(id.LocalAddress.AsSlice())
-	if !ok {
+	if !ok || sessCtx.Err() != nil {
+		_ = client.Close()
 		return
 	}
+	dstIP = dstIP.Unmap()
 
 	dialer := net.Dialer{
 		Timeout: pol.tcpDialTimeout,
-		Control: exitNatDialControl(e.l, pol.mark),
+		Control: e.effectiveDialControl(pol),
 	}
-	upstream, err := dialer.DialContext(e.ctx, "udp", netip.AddrPortFrom(dstIP.Unmap(), id.LocalPort).String())
+	upstream, err := dialer.DialContext(sessCtx, "udp", netip.AddrPortFrom(dstIP, id.LocalPort).String())
 	if err != nil {
+		_ = client.Close()
 		return
 	}
-	defer upstream.Close()
 
-	stopCancel := context.AfterFunc(e.ctx, func() {
+	var teardownMu sync.Mutex
+	var teardownClosed bool
+	teardown := func(_ bool) {
+		teardownMu.Lock()
+		if teardownClosed {
+			teardownMu.Unlock()
+			return
+		}
+		teardownClosed = true
+		teardownMu.Unlock()
 		_ = client.Close()
 		_ = upstream.Close()
-	})
+	}
+
+	sessID, ok := e.registerSession(sessCtx, dstIP, teardown)
+	if !ok {
+		teardown(true)
+		return
+	}
+	defer teardown(false)
+	defer e.unregisterSession(sessID)
+
+	stopCancel := context.AfterFunc(sessCtx, func() { teardown(true) })
 	defer stopCancel()
 
 	var lastActive atomic.Int64
@@ -690,17 +951,15 @@ func (e *exitNat) proxyUDP(id stack.TransportEndpointID, client net.Conn) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		e.relayUDPDirection(upstream, client, &lastActive)
-		_ = upstream.Close()
-		_ = client.Close()
+		e.relayUDPDirection(sessCtx, upstream, client, &lastActive)
+		teardown(false)
 	}()
-	e.relayUDPDirection(client, upstream, &lastActive)
-	_ = client.Close()
-	_ = upstream.Close()
+	e.relayUDPDirection(sessCtx, client, upstream, &lastActive)
+	teardown(false)
 	wg.Wait()
 }
 
-func (e *exitNat) relayUDPDirection(dst, src net.Conn, lastActive *atomic.Int64) {
+func (e *exitNat) relayUDPDirection(sessCtx context.Context, dst, src net.Conn, lastActive *atomic.Int64) {
 	bufPtr := exitNatUDPBufPool.Get().(*[]byte)
 	defer exitNatUDPBufPool.Put(bufPtr)
 	buf := *bufPtr
@@ -717,7 +976,7 @@ func (e *exitNat) relayUDPDirection(dst, src net.Conn, lastActive *atomic.Int64)
 		}
 		if err != nil {
 			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() && e.ctx.Err() == nil {
+			if errors.As(err, &ne) && ne.Timeout() && sessCtx.Err() == nil {
 				if time.Since(time.Unix(0, lastActive.Load())) < e.policy.Load().udpIdleTimeout {
 					continue
 				}
@@ -757,6 +1016,10 @@ func (e *exitNat) dispatchICMPv4Echo(pol *exitNatPolicy, raw []byte, srcVpnIP, d
 }
 
 func (e *exitNat) handleICMPv4Echo(req []byte, srcVpnIP, dstIP netip.Addr) {
+	sessCtx := e.currentSessionContext()
+	if sessCtx.Err() != nil {
+		return
+	}
 	ihl := int(req[0]&0x0f) << 2
 	total := int(binary.BigEndian.Uint16(req[2:4]))
 	msg, err := icmp.ParseMessage(iputil.IPProtocolICMP, req[ihl:total])
@@ -769,15 +1032,36 @@ func (e *exitNat) handleICMPv4Echo(req []byte, srcVpnIP, dstIP netip.Addr) {
 	}
 
 	pol := e.policy.Load()
-	pc, network, err := e.listenICMPv4(pol.mark)
+	pc, network, err := e.listenICMPv4(sessCtx, e.effectiveDialControl(pol))
 	if err != nil {
 		if l, ok := logging.RateLimited(e.l, e.icmpErrLimiter); ok && l != nil {
 			l.Warn("exit_nat failed to open host ICMP socket; dropping echo", "error", err)
 		}
 		return
 	}
-	defer pc.Close()
-	stopCancel := context.AfterFunc(e.ctx, func() { _ = pc.Close() })
+
+	var teardownMu sync.Mutex
+	var teardownClosed bool
+	teardown := func(_ bool) {
+		teardownMu.Lock()
+		if teardownClosed {
+			teardownMu.Unlock()
+			return
+		}
+		teardownClosed = true
+		teardownMu.Unlock()
+		_ = pc.Close()
+	}
+
+	sessID, ok := e.registerSession(sessCtx, dstIP, teardown)
+	if !ok {
+		teardown(true)
+		return
+	}
+	defer teardown(false)
+	defer e.unregisterSession(sessID)
+
+	stopCancel := context.AfterFunc(sessCtx, func() { teardown(true) })
 	defer stopCancel()
 
 	wb, err := (&icmp.Message{
@@ -803,7 +1087,7 @@ func (e *exitNat) handleICMPv4Echo(req []byte, srcVpnIP, dstIP netip.Addr) {
 	}
 
 	replyData, ok := readMatchingICMPv4Reply(pc, network, dstIP, echo.ID, echo.Seq)
-	if !ok {
+	if !ok || sessCtx.Err() != nil {
 		return
 	}
 	replyPkt := buildICMPv4EchoReply(req, replyData, uint16(echo.ID), uint16(echo.Seq))
@@ -813,11 +1097,11 @@ func (e *exitNat) handleICMPv4Echo(req []byte, srcVpnIP, dstIP netip.Addr) {
 	e.deliverICMPv4Reply(srcVpnIP, replyPkt)
 }
 
-func (e *exitNat) listenICMPv4(mark int) (net.PacketConn, string, error) {
-	if pc, err := listenICMPv4Datagram(e.l, mark); err == nil {
+func (e *exitNat) listenICMPv4(ctx context.Context, dialControl func(network, address string, c syscall.RawConn) error) (net.PacketConn, string, error) {
+	if pc, err := listenICMPv4Datagram(dialControl); err == nil {
 		return pc, "udp4", nil
 	}
-	pc, err := listenICMPv4Raw(e.ctx, e.l, mark)
+	pc, err := listenICMPv4Raw(ctx, dialControl)
 	return pc, "ip4:icmp", err
 }
 
@@ -913,7 +1197,7 @@ func (e *exitNat) enterClientSession(ip netip.Addr, isUDP bool) *exitNatClientSt
 }
 
 func (e *exitNat) touchClientStats(ip netip.Addr, isolated, enterSession, isUDP bool) *exitNatClientStats {
-	if e == nil || !ip.IsValid() {
+	if e == nil || e.disableClientStats || !ip.IsValid() {
 		return nil
 	}
 	ip = ip.Unmap()
@@ -1090,6 +1374,24 @@ func (e *exitNat) Close() error {
 	e.closeMu.Unlock()
 
 	e.cancel()
+
+	e.sessMu.Lock()
+	e.sessClosed = true
+	sessCancel := e.sessCancel
+	toAbort := make([]func(bool), 0, len(e.sessions))
+	for _, entry := range e.sessions {
+		toAbort = append(toAbort, entry.teardown)
+	}
+	clear(e.sessions)
+	e.sessMu.Unlock()
+
+	for _, teardown := range toAbort {
+		teardown(true)
+	}
+	if sessCancel != nil {
+		sessCancel()
+	}
+
 	e.linkEP.Close()
 	e.wg.Wait()
 	_ = e.stack.RemoveNIC(exitNatNICID)
