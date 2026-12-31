@@ -3,7 +3,7 @@ module github.com/slackhq/nebula
 go 1.27.5
 
 require (
-	dario.cat/mergo v1.0.2
+	dario.cat/mergo v1.1.0
 	filippo.io/bigmod v0.1.0
 	github.com/DefinedNet/dnsconfig v0.0.0-20261028201825-617c971e7a6a
 	github.com/Microsoft/go-winio v0.6.4
