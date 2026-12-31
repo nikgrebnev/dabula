@@ -89,10 +89,16 @@ exit_nat:
 
 ```yaml
 exit_client:
-  default_enabled: true
+  # default_enabled: true       # Взаимоисключающе с default_action
+  default_action: exit          # exit | direct | drop (взаимоисключающе с default_enabled)
+  direct_mode: userspace        # userspace | os (только при старте для обвязки DirectForwarder)
   exits:
     - 10.100.0.1
     - 10.100.0.2
+  exit_groups:
+    eu-exits:
+      - 10.100.0.1
+      - 10.100.0.2
   pin_manual_exit: false        # Если true, ручной выбор выхода сохраняется даже при кратковременных сбоях
   auto_failover: true           # По умолчанию true
   auto_failback: false          # По умолчанию false (липкий standby предотвращает переключения туда-сюда)
@@ -107,16 +113,42 @@ exit_client:
     - cidr: 203.0.113.0/24
       via: 10.100.0.2
       comment: "pin prefix to secondary exit"
+  route_sets:
+    - name: geo-ru
+      type: mmdb                # cidr | mmdb
+      asset: country-mmdb       # Ассет Control Plane (либо path: /etc/nebula/Country.mmdb)
+      countries: ["RU"]
+      action: direct            # via | direct | drop
+      optional: false
+    - name: blocked-ips
+      type: cidr
+      path: /etc/nebula/blocked.lst
+      action: via               # Привязка к via[] или exit_group
+      exit_group: eu-exits
+      watch_interval: 1m
+      bounds:
+        min_prefixes: 10
+        max_prefixes: 500000
+        min_v4_bits: 8
+        min_v6_bits: 16
 ```
 
-### Фейловер, гистерезис, прогрев резервов и split-маршруты
+### Фейловер, гистерезис, прогрев, 7-слойный порядок маршрутизации и `route_sets`
 
 - **Выбор при фейловере:** после `failover_threshold` подряд нездоровых тиков (при `auto_failover: true`) переключается на здорового кандидата с наименьшим измеренным RTT (при равенстве или отсутствии замеров RTT — в порядке списка `exits`).
 - **Авто-возврат (auto-failback) и гистерезис:** при `auto_failback: true` в автоматическом режиме через `failover_threshold` здоровых тиков происходит возврат, если более приоритетный выход имеет не худший RTT либо любой здоровый измеренный выход выигрывает у активного с учётом гистерезиса:
   $$\text{candRTT} + \max(10\,\text{ms},\; \text{activeRTT} / 5) < \text{activeRTT}$$
   Явный ручной выбор (`SelectActiveExit` / `pin_manual_exit`) остаётся активным, пока здоров, и возвращается на прежний выход после его восстановления.
 - **Прогрев standby-туннелей и мгновенное пробуждение:** периодически зондирует до `standby_warmup_count` (по умолчанию `2`, макс. `3`) резервных выходов каждые `standby_warmup_interval` (по умолчанию `20s`) лёгкими 0-байтовыми пакетами `TestRequest`, чтобы исключить задержку рукопожатия при переключении. Кроме того, `connection_manager` мгновенно будит монитор через `NotifyPeerDegraded`, если активный выход переходит в `pendingDeletion` или фиксирует результат `bulk=cut`/`fail`.
-- **`split_routes` по самому длинному префиксу:** переопределяет выходной маршрут по умолчанию по правилам longest-prefix match (`via: <exit-ip>` привязывает префикс к конкретному выходу; `direct: true` пускает трафик в обход `exit_nat` через физический шлюз).
+- **7-слойный приоритет маршрутизации пакетов:** исходящие пакеты в `inside.go` / `exit_client` проверяются строго по порядку:
+  1. **Собственные / mesh VPN-сети** (локальный хост или прямой пир Nebula).
+  2. **Переопределения портов проб** (per-source-port active/standby path probes).
+  3. **Статические `split_routes` + закреплённые DNS IP** (longest-prefix match; `via: <exit-ip>` или `direct: true`).
+  4. **Динамические split-маршруты `mesh_dns`** (ограниченные по TTL записи `/32` и `/128` по LPM).
+  5. **`route_sets` (в порядке объявления):** сопоставляет крупные списки CIDR (`type: cidr`) или GeoIP MMDB (`type: mmdb` с `countries`) из локального `path:` (автоперезагрузка по `watch_interval`) или ассета Control Plane (`asset:`). Действия: `via` (`via:` или `exit_group`), `direct` или `drop`. `bounds` (`min_prefixes`, `max_prefixes`, `min_v4_bits`, `min_v6_bits`) отклоняет битые или усечённые перезагрузки, сохраняя прошлую рабочую таблицу.
+  6. **Специфичные `tun.unsafe_routes`** (`SpecificRoutesFor` с длиной префикса `> 0`).
+  7. **Правила по UID приложений (mobile) и `default_action`:** `exit` (через активный выход), `direct` (userspace `DirectForwarder` при `direct_mode: userspace`) или `drop`.
+- **Семантика fail-closed при `pending_sync`:** если хотя бы один обязательный (`optional: false`) набор `via`/`drop` ещё не загружен или не синхронизирован, `exit_client` переходит в `pending_sync: true` (`direct_suppressed: true`, список в `blocking_route_sets`), подавляя нижестоящие правила `direct` в 5-м слое и `default_action: direct` в 7-м слое (трафик отбрасывается до готовности таблиц).
 
 ---
 
@@ -177,9 +209,10 @@ exit_client:
 | Эндпоинт | Метод | Назначение |
 | --- | --- | --- |
 | `/` | `GET` | Автономный HTML/JS интерфейс панели управления со встроенным CSRF-токеном. |
-| `/api/state` | `GET` | Живой снимок `vpnPanelState` (`exit_client`, статус ОС, флаги защиты, split-маршруты, аплинки, маяки, прямые/релейные пиры, bypass-маршруты, сводка по телефонам). |
-| `/api/vpn` | `POST` | Атомарно обновляет `defaultEnabled`, `exits`, `activeExit`, `autoFailover`, `autoFailback`, `alwaysOn`, `killswitch`, `blockIPv6`, `manageDNS`, `dnsServers`, `bypassCIDRs` с откатом при ошибке ОС. |
+| `/api/state` | `GET` | Живой снимок `vpnPanelState` (`exit_client`, включая `default_action`, `route_sets`, `pending_sync`, `direct_suppressed`, `blocking_route_sets`, статус ОС, флаги защиты, split-маршруты, аплинки, маяки, прямые/релейные пиры, bypass-маршруты, сводка по телефонам). |
+| `/api/vpn` | `POST` | Атомарно обновляет `defaultEnabled`/`defaultAction`, `exits`, `activeExit`, `autoFailover`, `autoFailback`, `alwaysOn`, `killswitch`, `blockIPv6`, `manageDNS`, `dnsServers`, `bypassCIDRs` с откатом при ошибке ОС. |
 | `/api/exit/select` | `POST` | Переключает активный выход (`{"exit": "<vpn_ip>"}`) в userspace, не затрагивая маршруты хоста, PF или DNS. |
+| `/api/exit/explain` | `GET`, `HEAD` | Объясняет решение 7-слойной маршрутизации для `?ip=<addr>` без DNS-запросов (`layer`, `decision`, `target`, `rule`, `pending_sync`, `skipped_layers`). |
 | `/api/split` | `POST` | Заменяет `splitRoutes` (`{"splitRoutes": [{"cidr", "via", "direct", "comment"}]}`), синхронизируя `exit_client`, маршруты ОС и `desired.json`. |
 | `/api/external-ip` | `POST` | Проверяет внешний IP выхода и задержку (таймаут 4s) -> `{"ip", "endpoint", "elapsedMs", "error"}`. |
 | `/api/load-test` | `POST` | Запускает тест пропускной способности/задержки выхода (если настроен). |
@@ -217,7 +250,7 @@ vpn_panel:
   ```sh
   sudo nebula -vpn-restore -config /etc/nebula/config.yml
   ```
-- **Автоперепривязка при смене сети и переключение без утечек:** получает сглаженные (`1s`) события `OnNetworkChange()` плюс опрашивает **физический шлюз каждые 2 секунды** (`pollPhysicalGateway`). Если `route -n get default` временно не видит шлюза, PF и туннельные маршруты остаются активными (fail-closed) до возвращения шлюза. Активные `0.0.0.0/1`, `128.0.0.0/1` и неизменившиеся split-маршруты остаются на месте без перемаршрутизации, а более узкие `via:` split-маршруты перекрывают широкие `bypass_cidrs` по longest-prefix match.
+- **Автоперепривязка при смене сети, таблицы PF и закрепление DNS:** получает сглаженные (`1s`) события `OnNetworkChange()` плюс опрашивает **физический шлюз каждые 2 секунды** (`pollPhysicalGateway`). Если `route -n get default` временно не видит шлюза, PF и туннельные маршруты остаются активными (fail-closed) до возвращения шлюза. Активные `0.0.0.0/1`, `128.0.0.0/1` и неизменившиеся split-маршруты остаются на месте без перемаршрутизации, а более узкие `via:` split-маршруты перекрывают широкие `bypass_cidrs` по longest-prefix match. При активных `route_sets` или `default_action: direct` под PF killswitch заполняются постоянные таблицы `<via_static_nets>` (3-й слой `via` + закреплённые DNS), `<direct_dynamic>` (4-й слой прямых `mesh_dns`), `<direct_nets>` (5-й слой `direct` за вычетом пересечений с `via`/`drop`) и `<via_nets>` (5-й слой `via`/`drop`), при этом финальное правило `block drop out quick all` остаётся включённым, если `default_action != "direct"` или активно `pending_sync`. При `default_action: direct` и `manageDNS` IP-адреса DNS-серверов закрепляются через `SetPinnedViaIPs` в 3-м слое и `<via_static_nets>` во избежание утечек DNS.
 - **Предупреждение о приоритете macOS LaunchDaemon:** устанавливайте `/Library/LaunchDaemons/net.defined.nebula.plist` с `<key>ProcessType</key><string>Interactive</string>` и `<key>Nice</key><integer>-10</integer>` (как в `examples/service_scripts/nebula.plist` и `nebula.service`).
   > **Внимание:** никогда не задавайте `ProcessType=Background` на macOS (особенно на Apple Silicon) — Background QoS (`PRI 4T`) прибивает Nebula к энергоэффективным ядрам, вызывая многосекундные задержки планировщика, потери UDP, таймауты `path_probe`/`bulk_probe` и ложные переключения `exit_client`.
   Проверяйте командой: `ps -eo pid,ni,pri,comm | grep '[n]ebula'` (ожидается `NI -10` и `PRI` отличный от `4`).
@@ -228,7 +261,7 @@ vpn_panel:
 
 ```sh
 nebula ctl vpn-status -pretty
-nebula ctl vpn-on -exits 10.100.0.1,10.100.0.2 -exit 10.100.0.1 -killswitch -always-on -dns -dns-servers 1.1.1.1,8.8.8.8
+nebula ctl vpn-on -exits 10.100.0.1,10.100.0.2 -exit 10.100.0.1 -default-action exit -killswitch -always-on -dns -dns-servers 1.1.1.1,8.8.8.8
 nebula ctl vpn-exit 10.100.0.2
 nebula ctl vpn-split-add -cidr 192.168.15.0/24 -via 10.100.0.30 -comment "Office LAN"
 nebula ctl vpn-split-del 192.168.15.0/24
@@ -266,6 +299,7 @@ phone_vpn:
 
 - **Репозиторий:** [nikgrebnev/dabula-android](https://github.com/nikgrebnev/dabula-android)
 - **Ядро библиотеки (`mobile/` -> `dabula.aar`):** собирается через `mobile/build-aar.sh` (`-trimpath -ldflags="-s -w"`, по умолчанию `--target android/arm64 --api 26 --javapkg org.dabula.vpn.core`).
-- **Мультиплексирование нескольких сетей (`MultiNode`):** обслуживает до **8 одновременных сетей Nebula** (`maxMuxNetworks = 8`) поверх одного дескриптора Android `VpnService` TUN (`defaultMuxTunIP = 100.64.250.2`) с userspace NAT на gVisor, защитой сокетов (`PlatformCallback`) и живой интеграцией `ControlPlaneSync` (`ConfigureControlPlaneSync`, `TriggerSyncNow`, `SetSyncAutoApply`, `ApprovePendingSync`, `GetSyncStatusJSON`).
+- **Мультиплексирование нескольких сетей (`MultiNode`) и userspace direct:** обслуживает до **8 одновременных сетей Nebula** (`maxMuxNetworks = 8`) поверх одного дескриптора Android `VpnService` TUN (`defaultMuxTunIP = 100.64.250.2`) с userspace NAT на gVisor, общим userspace `DirectForwarder` (`direct_mode: userspace` автоматически прописывается в `phone_profile`), защитой сокетов (`PlatformCallback`) и живой интеграцией `ControlPlaneSync` (`ConfigureControlPlaneSync`, `TriggerSyncNow`, `SetSyncAutoApply`, `ApprovePendingSync`, `GetSyncStatusJSON`).
+- **Наборы маршрутов, локальные переопределения и офлайн-кэш (`RouteSetBlobStore`):** использует общий контентно-адресуемый `RouteSetBlobStore` между сетями `MultiNode`, синхронно проверяет офлайн-пины владельцев до `ctrl.Start()` и экспортирует gomobile-методы (`SeedSyncedRouteSets`, `SetLocalRouteSetOverrides`, `GetRouteSetStatusJSON`, `RemoveRouteSetOwner`, `PruneRouteSetOwners`) для чистого слияния синхронизированной политики с локальными переопределениями и отображением `pending_sync`.
 - **Маршрутизация по UID приложений:** `SetAppRoutes` / `SetDefaultNetwork` / `SelectExit` / `SetExitPool` привязывают конкретные Android-приложения (по UID) к определённой сети Nebula и пулу выходов.
 - **Встроенный мобильный MeshDNS (`100.64.250.53:53`):** перехватывает DNS-трафик на `100.64.250.53:53` внутри мобильного TUN, локально отвечает на записи `*.mesh` (`UpdateMeshHosts`, `SetDomainRoutes`, `UpdateExitGroups`) и вставляет ограниченные по TTL split-маршруты в активный `exit_client`.

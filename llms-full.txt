@@ -25,9 +25,9 @@
 - [Architecture](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/architecture.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/architecture)): Overview of multi-uplink sockets, 32 KB bulk probes, 2-hop relays, gVisor `exit_nat`, dual-contour Control Plane, and PQC FEC.
 - [10 Real-World Scenarios](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/scenarios.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/scenarios)): Production recipes for anti-DPI multi-port, dual-WAN Linux, relays, exit VPN, `vpn_panel`, `phone_vpn`, `proxy_router`, Control Plane, and PQC.
 - [Config Constructors](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/constructor.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/constructor)): Guide to the embedded 4-tab Control Plane constructor and standalone browser constructor.
-- [Control Plane, Live Sync & Split-DNS](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/control-plane.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/control-plane)): 3-layer `topology.yaml`, dual-contour security, `sync_agent` 45s Dead Man's Switch, in-mesh renewal, `mesh_dns`, and 1-command bootstrap.
-- [Exit NAT, VPN Panel & Phone VPN](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/exit-and-vpn-panel.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/exit-and-vpn-panel)): Embedded gVisor `exit_nat`, Active-Standby `exit_client`, `isolated_exit_cidrs`, loopback `vpn_panel` with macOS PF killswitch, and `phone_vpn`.
-- [Egress Proxy & Proxy Router](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/egress-proxy.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/egress-proxy)): Server-side SOCKS5/HTTP CONNECT `egress_proxy` and client-side multi-pool domain-routing `proxy_router`.
+- [Control Plane, Live Sync & Split-DNS](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/control-plane.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/control-plane)): 3-layer `topology.yaml`, `route_set_sources` mirror & `RouteSetBlobStore`, dual-contour security, `sync_agent` 45s Dead Man's Switch, in-mesh renewal, `mesh_dns`, and 1-command bootstrap.
+- [Exit NAT, VPN Panel & Phone VPN](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/exit-and-vpn-panel.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/exit-and-vpn-panel)): Embedded gVisor `exit_nat`, Active-Standby `exit_client` (7-layer routing, GeoIP/CIDR `route_sets`, `direct_mode: userspace`, fail-closed `pending_sync`), `isolated_exit_cidrs`, loopback `vpn_panel` with macOS PF killswitch, and `phone_vpn`.
+- [Egress Proxy & Proxy Router](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/egress-proxy.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/egress-proxy)): Server-side SOCKS5/HTTP CONNECT `egress_proxy` and client-side multi-pool domain/CIDR/GeoIP `route_sets` router `proxy_router`.
 - [Transport, Multi-WAN, Relays & PQC](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/transport-and-tuning.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/transport-and-tuning)): `listen.uplinks`, 32 KB bulk probing, 2-hop relay chains, Linux BBR/offloads/CPU pinning, and Reed-Solomon GF(2^8) PQC handshakes.
 - [Config Reference](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/config-reference.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/config-reference)): Exhaustive YAML stanza reference with defaults, SIGHUP reloadability, and hard validation constraints.
 - [CLI & HTTP/Metrics API](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/en/cli-and-api.md) ([Pages](https://nikgrebnev.github.io/dabula/#/en/cli-and-api)): Flags for `nebula`, `nebula ctl`, `nebula-cert`, `nebula-service`, Control Plane/VPN Panel/Status HTTP APIs, and Prometheus metrics.
@@ -39,9 +39,9 @@
 - [Архитектура](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/architecture.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/architecture)): Обзор мульти-аплинков, 32 КБ bulk-проб, 2-hop релеев, gVisor `exit_nat`, двухконтурного Control Plane и PQC FEC.
 - [10 практических сценариев](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/scenarios.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/scenarios)): Готовые рецепты для anti-DPI, dual-WAN Linux, релеев, exit VPN, `vpn_panel`, `phone_vpn`, `proxy_router`, Control Plane и PQC.
 - [Конструкторы конфигов](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/constructor.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/constructor)): Работа со встроенным 4-вкладочным конструктором Control Plane и автономным веб-конструктором.
-- [Control Plane, Live Sync и Split-DNS](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/control-plane.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/control-plane)): 3-слойная `topology.yaml`, двухконтурная безопасность, 45s Dead Man's Switch, автообновление сертификатов, `mesh_dns` и bootstrap.
-- [Exit NAT, VPN Panel и Phone VPN](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/exit-and-vpn-panel.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/exit-and-vpn-panel)): Встроенный gVisor `exit_nat`, Active-Standby `exit_client`, `isolated_exit_cidrs`, `vpn_panel` с PF killswitch на macOS и `phone_vpn`.
-- [Egress Proxy и Proxy Router](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/egress-proxy.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/egress-proxy)): Серверный SOCKS5/HTTP CONNECT `egress_proxy` и клиентский мульти-пул роутер `proxy_router`.
+- [Control Plane, Live Sync и Split-DNS](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/control-plane.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/control-plane)): 3-слойная `topology.yaml`, зеркало `route_set_sources` и `RouteSetBlobStore`, двухконтурная безопасность, 45s Dead Man's Switch, автообновление сертификатов, `mesh_dns` и bootstrap.
+- [Exit NAT, VPN Panel и Phone VPN](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/exit-and-vpn-panel.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/exit-and-vpn-panel)): Встроенный gVisor `exit_nat`, Active-Standby `exit_client` (7-слойная маршрутизация, GeoIP/CIDR `route_sets`, `direct_mode: userspace`, `pending_sync`), `isolated_exit_cidrs`, `vpn_panel` с PF killswitch на macOS и `phone_vpn`.
+- [Egress Proxy и Proxy Router](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/egress-proxy.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/egress-proxy)): Серверный SOCKS5/HTTP CONNECT `egress_proxy` и клиентский роутер `proxy_router` по доменам, CIDR и GeoIP `route_sets`.
 - [Транспорт, Multi-WAN, релеи и PQC](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/transport-and-tuning.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/transport-and-tuning)): `listen.uplinks`, 32 КБ пробы, 2-hop цепочки, тюнинг Linux BBR/offloads/CPU pinning и Reed-Solomon PQC-хендшейки.
 - [Справочник конфигурации](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/config-reference.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/config-reference)): Полный справочник секций YAML, значений по умолчанию, перезагрузки по SIGHUP и ограничений валидации.
 - [CLI и HTTP/Metrics API](https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/ru/cli-and-api.md) ([Pages](https://nikgrebnev.github.io/dabula/#/ru/cli-and-api)): Флаги `nebula`, `nebula ctl`, `nebula-cert`, `nebula-service`, HTTP API и метрики Prometheus.
@@ -135,9 +135,10 @@ Startup and `nebula -test` reject violations of these exact runtime rules:
 8. **Exit isolation modifier:** `firewall.inbound[].exit_nat_only: true` must be boolean, is **only** valid on `firewall.inbound` rules (rejected on `outbound`), and in `topology.yaml` requires `exit_nat` enabled on that node.
 9. **Mesh-wide cipher & cert family match:** `cipher` (`aes` or `chachapoly`) **MUST** match across all nodes and lighthouses. Post-quantum v2 hybrid curves (`Ed25519-MLKEM768-MLDSA65`, `P384-MLKEM1024-MLDSA87`, `MLKEM1024-MLDSA87`) require all nodes in the mesh to use v2 certs from that CA.
 10. **Pre-flight config test mandatory:** `nebula -test -config <file>` **MUST** return exit code `0` before starting, restarting, or committing any configuration.
-11. **Non-reloadable keys (`RestartRequired`):** `SIGHUP` / `nebula ctl reload` **DOES NOT** reload `listen.uplinks`, `routines`, `listen.host`, `listen.port`, `listen.batch`, `listen.udp_offloads`, `cipher`, `lighthouse.am_lighthouse`, `lighthouse.interval`, `lighthouse.serve_dns`, `tun.disabled`, `tun.dev`, `tun.tx_queue`, `tun.use_offloads`, `tun.pin_threads`, `tun.mtu` (non-Linux), `handshakes.{try_interval,retries,cached_packets,max_pending_responders,max_responders_per_peer}`, `status.listen`, `exit_nat.enabled`, `egress_proxy.{enabled,listen}`, `proxy_router.{enabled,listeners[].listen}`, `vpn_panel.{enabled,listen,state_dir}`, `phone_vpn.{enabled,state_file}`, `control_plane.*`, or `sync_agent.*`. Restart the process when changing any of these.
+11. **Non-reloadable keys (`RestartRequired`):** `SIGHUP` / `nebula ctl reload` **DOES NOT** reload `listen.uplinks`, `routines`, `listen.host`, `listen.port`, `listen.batch`, `listen.udp_offloads`, `cipher`, `lighthouse.am_lighthouse`, `lighthouse.interval`, `lighthouse.serve_dns`, `tun.disabled`, `tun.dev`, `tun.tx_queue`, `tun.use_offloads`, `tun.pin_threads`, `tun.mtu` (non-Linux), `handshakes.{try_interval,retries,cached_packets,max_pending_responders,max_responders_per_peer}`, `status.listen`, `exit_nat.enabled`, `exit_client.direct_mode`, `egress_proxy.{enabled,listen}`, `proxy_router.{enabled,listeners[].listen}`, `vpn_panel.{enabled,listen,state_dir}`, `phone_vpn.{enabled,state_file}`, `control_plane.*`, or `sync_agent.*`. Restart the process when changing any of these.
 12. **macOS LaunchDaemon QoS invariant:** On macOS, the LaunchDaemon plist **MUST** set `<key>ProcessType</key><string>Interactive</string>` and `<key>Nice</key><integer>-10</integer>` (see `examples/service_scripts/nebula.plist`). **NEVER** use `ProcessType=Background` — Background QoS (`PRI 4T`) pins Nebula to Efficiency cores, causing multi-second stalls, UDP packet drops, and false `exit_client` failovers.
 13. **Never stripe a single TCP flow across multiple UDP ports:** Per-packet multi-port UDP striping causes packet reordering across paths, duplicate ACKs, spurious TCP fast retransmits, and `cwnd` collapse. Dabula's `listen.uplinks` pins each tunnel to **one active winning uplink** via `path_probe` + `bulk_probe_gate`. When single-stream TCP (`iperf3`) gets ~20–30 Mbps while `iperf3 -P 5` gets 100+ Mbps, the cause is ~0.1% background loss + Linux TCP `CUBIC` — enable **`net.core.default_qdisc=fq`** and **`net.ipv4.tcp_congestion_control=bbr`** on both endpoints.
+14. **Route-set & split-routing invariants:** `exit_client.default_enabled` and `exit_client.default_action` are mutually exclusive; `proxy_router` listener rules cannot combine `domains` with `cidrs`/`route_sets`/`match_resolved_ip`; `topology.yaml` `route_set_sources[].url` **MUST NOT** embed userinfo or secret query parameters (use `url_env`/`auth_env` or a `0600` creds file). Non-`optional` unloaded `via`/`drop` route sets fail closed (`pending_sync: true`, suppressing `direct`).
 
 ---
 
@@ -998,7 +999,8 @@ Top-level keys in `topology.yaml`:
 | `exit_groups` | `map[string]ExitGroup` | Named ordered pools of exit nodes (`label`, `exits` by node ID or VPN IP). |
 | `domain_routes` | `[]DomainRoute` | Global domain suffix rules (`pattern`, `exit_group`, `exit_ip`, `action`) compiled into `mesh_dns`. |
 | `firewall_policies` | `map[string]FirewallPolicy` | Reusable inbound/outbound firewall rule sets (`outbound_action`, `inbound_action`, `exit_nat_only_default`, `inbound`, `outbound`). |
-| `proxy_routers` | `map[string]ProxyRouterProfile` | Named `proxy_router` templates with static `upstreams` or dynamic DC/group resolution (`dc`, `node_groups`, `port`). |
+| `proxy_routers` | `map[string]ProxyRouterProfile` | Named `proxy_router` templates with static `upstreams` or dynamic DC/group resolution (`dc`, `node_groups`, `port`), `route_sets`, and rule `cidrs`/`route_sets`/`match_resolved_ip`. |
+| `route_set_sources` | `map[string]RouteSetSourceSpec` | Control-plane-managed CIDR/MMDB upstream sources (`type`, `url`/`url_env`, `auth_env`, `format`, `archive_member`, `refresh_interval`, sanity gates). |
 | `pair_mtu` | `[]PairMTUSpec` | Symmetric `/32` `tun.routes` MTU overrides between node pairs (`nodes: [idA, idB]`, `mtu`). |
 | `relay_chains` | `[][]string` | 2-hop relay chain pairs (`[r1, r2]`) compiled into bidirectional `relay.chain_peers`. |
 | `nodes` | `[]NodeSpec` | Per-node declarations (`id`, `name`, `vpn_ip`, `role`, `profile`/`profiles`, `platform`, `dc`, `groups`, `cert_subnets`, endpoints, and overrides). |
@@ -1105,7 +1107,7 @@ nodes:
 ## 4. Dual-Contour Security Model
 
 1. **Contour separation:**
-   - **Admin & Mesh Sync contour (`control_plane.listen`):** Serves `GET /`, `/api/cp/topology*`, `/api/cp/history*`, `/api/cp/rollback/*`, `/api/cp/nodes/*`, `/api/cp/fleet`, `/api/cp/bootstrap/token*` (admin-authenticated) and `/api/cp/sync/*`, `/api/cp/renew*` (mesh-peer verified). Refuses non-loopback, non-mesh addresses unless `allow_non_loopback_admin: true`.
+   - **Admin & Mesh Sync contour (`control_plane.listen`):** Serves `GET /`, `/api/cp/topology*`, `/api/cp/history*`, `/api/cp/rollback/*`, `/api/cp/nodes/*`, `/api/cp/fleet`, `/api/cp/bootstrap/token*`, `/api/cp/route-sets/{status,refresh}` (admin-authenticated) and `/api/cp/sync/*`, `/api/cp/renew*` (mesh-peer verified). Refuses non-loopback, non-mesh addresses unless `allow_non_loopback_admin: true`.
    - **External Bootstrap contour (`control_plane.bootstrap_listen`):** Optional separate HTTP listener mounting **only** `POST /api/cp/enroll`, `GET /bootstrap/install.sh`, `GET /bootstrap/install.ps1`, `GET /bootstrap/docker-compose.yml`, and `GET/HEAD /bootstrap/bin/*`. Admin endpoints are never mounted here.
 2. **Admin authentication & CSRF:** All admin `/api/cp/*` endpoints require `X-Dabula-Admin-Token` (constant-time comparison). State-changing requests with an `Origin` header must also match `Host`.
 3. **Mesh Sync peer verification:** `/api/cp/sync/bundle` and `/api/cp/sync/ack` verify that the HTTP client source IP matches the node's declared `vpn_ip` in `topology.yaml` (and reject `offline` or `revoked` nodes with `403`).
@@ -1135,13 +1137,21 @@ sync_agent:
 
 ### Hot Reload vs Dead Man's Switch Rollback
 
-- **Hot-reloadable changes** (e.g., firewall rules, `exit_client` exits, `mesh_dns`, `timers`, `pki.blocklist`) are applied in-process without dropping active tunnels.
-- **Structural changes** (listener ports, `tun`, cipher, `uplinks`) trigger the Dead Man's Switch:
+- **Hot-reloadable changes** (e.g., firewall rules, `exit_client` exits/`exit_groups`/`default_action`/`route_sets`, `proxy_router` `route_sets`/rules, `mesh_dns`, `timers`, `pki.blocklist`) are applied in-process without dropping active tunnels. (`exit_client.direct_mode` remains structural.) Note that `exit_groups` with all members filtered out by self-IP preserve non-nil empty `[]` (never `null`) to prevent accidental fallback.
+- **Structural changes** (listener ports, `tun`, cipher, `uplinks`, `exit_client.direct_mode`) trigger the Dead Man's Switch:
   1. `sync_agent` saves the working config to `<state_dir>/last_known_good.yml` and writes `<state_dir>/pending_rollback.json` (`0600`) **before** applying the new config.
   2. During `rollback_timeout` (default `45s`), a connectivity probe polls Control Plane reachability every `3s`.
   3. If reachability succeeds, `pending_rollback.json` is cleared and `last_good_rev` advances in `sync_state.json`.
   4. If the timer expires without reachability—or if the process crash-restarts under **Docker**, **systemd**, or **launchd**—the Dead Man's Switch and `nebula` pre-boot startup recovery automatically restore `last_known_good.yml` and mark `failed_rev` so the node does not boot-loop on a broken revision.
 - When `auto_apply: false`, verified bundles are buffered until approved manually (e.g. via `ApprovePendingSync` on mobile).
+
+### Route-Set Mirror, Ed25519 Manifest & Content-Addressed `RouteSetBlobStore`
+
+For large GeoIP/CIDR routing tables (`exit_client.route_sets` and `proxy_router.route_sets` referencing `asset: <name>`), the Control Plane acts as a single SSRF-hardened mirror and signer so managed nodes never fetch untrusted external URLs directly:
+
+1. **Secret-free `route_set_sources` in `topology.yaml`:** Declare sources with `type: cidr|mmdb`, `format: raw|gz|tar.gz` (plus optional `archive_member`), `refresh_interval`, and sanity gates (`min_prefixes`, `max_prefixes`, `must_match`, `must_not_match`). Raw credentials/userinfo or secret query parameters in `url` are rejected—use `url_env` / `auth_env` backed by environment variables or a `0600` credentials file (`RouteSetCredsPath`).
+2. **Signed manifest & mesh distribution (`:4299`):** `RouteSetMirror` validates upstream fetches against CIDR/MMDB bounds, stores content-addressed `.gz`/raw blobs, and signs a strictly monotonic `SignedRouteSetManifest` with Ed25519 domain prefix `"dabula-routeset-manifest-v1\n"`. Nodes poll `GET /api/cp/sync/route-sets/manifest` (with ETag/`304`) and stream only referenced assets via `GET /api/cp/sync/route-sets/files/{name}`. Admins inspect or trigger updates via `GET /api/cp/route-sets/status` and `POST /api/cp/route-sets/refresh`.
+3. **Decoupled `SyncAgent` reconciler & `RouteSetBlobStore`:** `sync_agent` runs asset reconciliation asynchronously outside config locks, verifies SHA-256 digests and monotonic `manifest_rev` anti-replay, and writes into `<state_dir>/route_sets/` (`blobs/<sha256>` + `owners/<ownerID>.json`). On cold boot and Android `MultiNode` startup, `VerifyOfflineOwner` verifies cached blobs before `Start()` so previously synced route sets load offline while cross-owner refcount GC safely cleans up unreferenced blobs.
 
 ---
 
@@ -1304,10 +1314,16 @@ For every packet, `exit_nat` resolves `peerMTU` from the peer's overlay `MTUProv
 
 ```yaml
 exit_client:
-  default_enabled: true
+  # default_enabled: true       # Mutually exclusive with default_action
+  default_action: exit          # exit | direct | drop (mutually exclusive with default_enabled)
+  direct_mode: userspace        # userspace | os (startup-only for userspace DirectForwarder wiring)
   exits:
     - 10.100.0.1
     - 10.100.0.2
+  exit_groups:
+    eu-exits:
+      - 10.100.0.1
+      - 10.100.0.2
   pin_manual_exit: false        # When true, keeps a manual exit selection sticky even on transient blips
   auto_failover: true           # Default true
   auto_failback: false          # Default false (sticky standby prevents flapping)
@@ -1322,16 +1338,42 @@ exit_client:
     - cidr: 203.0.113.0/24
       via: 10.100.0.2
       comment: "pin prefix to secondary exit"
+  route_sets:
+    - name: geo-ru
+      type: mmdb                # cidr | mmdb
+      asset: country-mmdb       # CP-synced asset (or path: /etc/nebula/Country.mmdb)
+      countries: ["RU"]
+      action: direct            # via | direct | drop
+      optional: false
+    - name: blocked-ips
+      type: cidr
+      path: /etc/nebula/blocked.lst
+      action: via               # pins to via[] or exit_group
+      exit_group: eu-exits
+      watch_interval: 1m
+      bounds:
+        min_prefixes: 10
+        max_prefixes: 500000
+        min_v4_bits: 8
+        min_v6_bits: 16
 ```
 
-### Failover, Hysteresis, Warm-Up & Split Routes
+### Failover, Hysteresis, Warm-Up, 7-Layer Precedence & Route Sets
 
 - **Failover selection:** On `failover_threshold` consecutive unhealthy ticks (when `auto_failover: true`), switches to the healthy candidate with the lowest measured RTT (falling back to `exits` order on ties or when no candidate has a measured RTT).
 - **Auto-failback & hysteresis:** When `auto_failback: true`, automatic mode switches back after `failover_threshold` healthy ticks if a higher-priority exit has no worse RTT or any healthy measured exit beats the active exit beyond hysteresis:
   $$\text{candRTT} + \max(10\,\text{ms},\; \text{activeRTT} / 5) < \text{activeRTT}$$
   Explicit manual selections (`SelectActiveExit` / `pin_manual_exit`) stay active while healthy and recover back after outages.
 - **Standby warm-up & fast wake-up:** Periodically probes up to `standby_warmup_count` (default `2`, max `3`) standby exits every `standby_warmup_interval` (default `20s`) using lightweight 0-byte `TestRequest` packets to eliminate handshake RTT on failover. In addition, `connection_manager` wakes the monitor immediately via `NotifyPeerDegraded` whenever the active exit enters `pendingDeletion` or records a `bulk=cut`/`fail` result.
-- **Longest-prefix `split_routes`:** Overrides default exit routing by longest-prefix match (`via: <exit-ip>` pins to a specific exit; `direct: true` bypasses `exit_nat` via the physical gateway).
+- **7-layer packet routing precedence:** Outbound packets in `inside.go` / `exit_client` are evaluated strictly in order:
+  1. **Self / mesh VPN networks** (local host or direct Nebula peer).
+  2. **Probe port overrides** (per-source-port active/standby path probes).
+  3. **Static `split_routes` + pinned DNS IPs** (longest-prefix match; `via: <exit-ip>` or `direct: true`).
+  4. **Dynamic `mesh_dns` split routes** (TTL-bounded `/32` and `/128` LPM entries).
+  5. **`route_sets` (in declared order):** Matches large CIDR lists (`type: cidr`) or GeoIP MMDBs (`type: mmdb` with `countries`) loaded from local `path:` (hot-watched via `watch_interval`) or Control Plane `asset:`. Actions: `via` (`via:` IPs or `exit_group`), `direct`, or `drop`. `bounds` (`min_prefixes`, `max_prefixes`, `min_v4_bits`, `min_v6_bits`) rejects corrupted/truncated reloads while keeping the prior good table.
+  6. **Specific `tun.unsafe_routes`** (`SpecificRoutesFor` with prefix length `> 0`).
+  7. **Per-app UID rules (mobile) & `default_action`:** `exit` (routes via active exit), `direct` (userspace `DirectForwarder` when `direct_mode: userspace`), or `drop`.
+- **`pending_sync` fail-closed semantics:** If any non-`optional` `via`/`drop` route set has not finished loading/syncing yet, `exit_client` enters `pending_sync: true` (`direct_suppressed: true`, listing `blocking_route_sets`), suppressing lower-priority Layer 5 `direct` rules and Layer 7 `default_action: direct` to fail closed (`drop`) until required tables load.
 
 ---
 
@@ -1390,9 +1432,10 @@ All `POST` endpoints require `X-Nebula-Token` and matching loopback `Host` / `Or
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/` | `GET` | Self-contained HTML/JS control panel UI with embedded CSRF token. |
-| `/api/state` | `GET` | Live `vpnPanelState` snapshot (exit client, OS status, protection flags, split routes, uplinks, lighthouses, direct/relayed peers, bypass routes, phone summary). |
-| `/api/vpn` | `POST` | Atomically updates `defaultEnabled`, `exits`, `activeExit`, `autoFailover`, `autoFailback`, `alwaysOn`, `killswitch`, `blockIPv6`, `manageDNS`, `dnsServers`, `bypassCIDRs` with rollback on OS failure. |
+| `/api/state` | `GET` | Live `vpnPanelState` snapshot (exit client including `default_action`, `route_sets`, `pending_sync`, `direct_suppressed`, `blocking_route_sets`, OS status, protection flags, split routes, uplinks, lighthouses, direct/relayed peers, bypass routes, phone summary). |
+| `/api/vpn` | `POST` | Atomically updates `defaultEnabled`/`defaultAction`, `exits`, `activeExit`, `autoFailover`, `autoFailback`, `alwaysOn`, `killswitch`, `blockIPv6`, `manageDNS`, `dnsServers`, `bypassCIDRs` with rollback on OS failure. |
 | `/api/exit/select` | `POST` | Switches active exit (`{"exit": "<vpn_ip>"}`) in userspace without touching host routes, PF, or DNS. |
+| `/api/exit/explain` | `GET`, `HEAD` | Evaluates 7-layer routing for `?ip=<addr>` without DNS lookups, returning `layer`, `decision`, `target`, `rule`, `pending_sync`, and `skipped_layers`. |
 | `/api/split` | `POST` | Replaces `splitRoutes` (`{"splitRoutes": [{"cidr", "via", "direct", "comment"}]}`), reconciling `exit_client`, OS routes, and `desired.json`. |
 | `/api/external-ip` | `POST` | Probes external egress IP & latency (4s timeout) -> `{"ip", "endpoint", "elapsedMs", "error"}`. |
 | `/api/load-test` | `POST` | Runs an exit throughput/latency load test (when configured). |
@@ -1430,7 +1473,7 @@ On macOS (`darwin`), changing system routes (`route`), loading PF rules (`pfctl`
   ```sh
   sudo nebula -vpn-restore -config /etc/nebula/config.yml
   ```
-- **Network-change auto-rebind & fail-closed switching:** Receives debounced (`1s`) `OnNetworkChange()` events plus a **2-second physical gateway watcher** (`pollPhysicalGateway`). If `route -n get default` temporarily reports no gateway, PF and tunnel routes remain active (fail-closed) until a gateway returns. Active `0.0.0.0/1`, `128.0.0.0/1`, and unchanged split-tunnel routes stay in-place without flapping, and narrow `via:` split routes override broader `bypass_cidrs` by longest-prefix match.
+- **Network-change auto-rebind, PF route tables & DNS pinning:** Receives debounced (`1s`) `OnNetworkChange()` events plus a **2-second physical gateway watcher** (`pollPhysicalGateway`). If `route -n get default` temporarily reports no gateway, PF and tunnel routes remain active (fail-closed) until a gateway returns. Active `0.0.0.0/1`, `128.0.0.0/1`, and unchanged split-tunnel routes stay in-place without flapping, and narrow `via:` split routes override broader `bypass_cidrs` by longest-prefix match. When `route_sets` or `default_action: direct` are active under PF killswitch, PF populates persistent tables `<via_static_nets>` (Layer 3 static `via` + pinned DNS), `<direct_dynamic>` (Layer 4 `mesh_dns` direct hits), `<direct_nets>` (Layer 5 active `direct` prefixes minus overlapping `via`/`drop` prefixes), and `<via_nets>` (Layer 5 `via`/`drop` prefixes), keeping the catch-all `block drop out quick all` armed whenever `default_action != "direct"` or `pending_sync` is true. With `default_action: direct` and `manageDNS`, configured DNS server IPs are pinned via `SetPinnedViaIPs` in Layer 3 + `<via_static_nets>` so DNS never leaks outside the tunnel.
 - **macOS LaunchDaemon priority warning:** Install `/Library/LaunchDaemons/net.defined.nebula.plist` with `<key>ProcessType</key><string>Interactive</string>` and `<key>Nice</key><integer>-10</integer>` (matching `examples/service_scripts/nebula.plist` and `nebula.service`).
   > **Warning:** Never set `ProcessType=Background` on macOS (especially Apple Silicon)—Background QoS (`PRI 4T`) pins Nebula to Efficiency cores, causing multi-second scheduler stalls, UDP drops, `path_probe`/`bulk_probe` timeouts, and false `exit_client` failovers.
   Verify with: `ps -eo pid,ni,pri,comm | grep '[n]ebula'` (expect `NI -10` and non-4 `PRI`).
@@ -1441,7 +1484,7 @@ All VPN actions work over `/var/run/nebula/ctl.sock` (with `-json` / `-pretty` s
 
 ```sh
 nebula ctl vpn-status -pretty
-nebula ctl vpn-on -exits 10.100.0.1,10.100.0.2 -exit 10.100.0.1 -killswitch -always-on -dns -dns-servers 1.1.1.1,8.8.8.8
+nebula ctl vpn-on -exits 10.100.0.1,10.100.0.2 -exit 10.100.0.1 -default-action exit -killswitch -always-on -dns -dns-servers 1.1.1.1,8.8.8.8
 nebula ctl vpn-exit 10.100.0.2
 nebula ctl vpn-split-add -cidr 192.168.15.0/24 -via 10.100.0.30 -comment "Office LAN"
 nebula ctl vpn-split-del 192.168.15.0/24
@@ -1479,7 +1522,8 @@ All phone management operations (list, issue with optional custom TTL, reissue, 
 
 - **Repository:** [nikgrebnev/dabula-android](https://github.com/nikgrebnev/dabula-android)
 - **Core library (`mobile/` -> `dabula.aar`):** Built with `mobile/build-aar.sh` (`-trimpath -ldflags="-s -w"`, defaults `--target android/arm64 --api 26 --javapkg org.dabula.vpn.core`).
-- **Multi-Network Multiplexing (`MultiNode`):** Manages up to **8 concurrent Nebula networks** (`maxMuxNetworks = 8`) over a single Android `VpnService` TUN descriptor (`defaultMuxTunIP = 100.64.250.2`) with gVisor userspace NAT, socket protection (`PlatformCallback`), and live `ControlPlaneSync` integration (`ConfigureControlPlaneSync`, `TriggerSyncNow`, `SetSyncAutoApply`, `ApprovePendingSync`, `GetSyncStatusJSON`).
+- **Multi-Network Multiplexing (`MultiNode`) & Userspace Direct:** Manages up to **8 concurrent Nebula networks** (`maxMuxNetworks = 8`) over a single Android `VpnService` TUN descriptor (`defaultMuxTunIP = 100.64.250.2`) with gVisor userspace NAT, shared userspace `DirectForwarder` (`direct_mode: userspace`, emitted automatically in `phone_profile`), socket protection (`PlatformCallback`), and live `ControlPlaneSync` integration (`ConfigureControlPlaneSync`, `TriggerSyncNow`, `SetSyncAutoApply`, `ApprovePendingSync`, `GetSyncStatusJSON`).
+- **Route Sets, Local Overrides & Offline Cache (`RouteSetBlobStore`):** Shares one content-addressed `RouteSetBlobStore` across `MultiNode` networks, verifies offline owner pins synchronously before `ctrl.Start()`, and exports gomobile bindings (`SeedSyncedRouteSets`, `SetLocalRouteSetOverrides`, `GetRouteSetStatusJSON`, `RemoveRouteSetOwner`, `PruneRouteSetOwners`) so synced policies and local overrides merge cleanly with `pending_sync` visibility.
 - **Per-App UID Routing:** `SetAppRoutes` / `SetDefaultNetwork` / `SelectExit` / `SetExitPool` pin individual Android apps (by UID) to a specific Nebula network and exit pool.
 - **Embedded Mobile MeshDNS (`100.64.250.53:53`):** Intercepts DNS traffic addressed to `100.64.250.53:53` inside the mobile TUN, serves `*.mesh` records locally (`UpdateMeshHosts`, `SetDomainRoutes`, `UpdateExitGroups`), and injects TTL-bounded split routes into the active `exit_client`.
 
@@ -1581,11 +1625,14 @@ Every listener auto-detects both **SOCKS5 TCP CONNECT** (`0x05`) and **HTTP CONN
 ### Routing, Self-Pool Short-Circuit & Failover
 
 1. **Private/local listener binding:** Each `listeners[].listen` address is validated at startup and **must** bind to loopback (`127.0.0.0/8`, `::1`), RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), ULA (`fc00::/7`), or one of this node's own overlay VPN IPs. Wildcards (`0.0.0.0`, `::`), public IPs, port `0`, and duplicate listen addresses are rejected.
-2. **Domain suffix rules:** Rules on a listener are evaluated in order for domain targets (case-insensitive, trailing dot stripped, strict DNS label boundary: `"example.org"` matches `"example.org"` and `"api.example.org"`, never `"badexample.org"`). Unmatched domains and literal IP targets fall through to `default_pool` or `default_action` (`"direct"` or `"deny"`, defaulting to `"deny"` when neither is set; setting both is rejected).
+2. **Domain, CIDR & Route-Set Rules:** Rules on a listener are evaluated in declared order:
+   - **Domain suffix rules (`domains`):** Matched case-insensitively (trailing dot stripped, strict DNS label boundary: `"example.org"` matches `"example.org"` and `"api.example.org"`, never `"badexample.org"`).
+   - **IP / GeoIP rules (`cidrs` / `route_sets`):** Matched against literal IP targets, or—when `match_resolved_ip: true` (default `false`)—against a lazy local DNS lookup (bounded by `dial_timeout`) that pins the resolved IP for the winning rule so the dial never re-resolves to a different IP. `domains` cannot be combined with `cidrs`, `route_sets`, or `match_resolved_ip`.
+   - **Fallthrough & `pending_sync`:** Unmatched targets fall through to `default_pool` or `default_action` (`"direct"` or `"deny"`, defaulting to `"deny"` when neither is set; setting both is rejected). If any non-`optional` `route_set` is unloaded, `proxy_router` fails closed (`pending_sync: true`) rather than bypassing unloaded filters.
 3. **Automatic self-pool short-circuit:** If a request resolves to a pool containing any of this node's own overlay VPN IPs (for example, a container on `ru-msk-1` targeting pool `ru`), `proxy_router` immediately short-circuits to **`direct`** local egress without hairpinning over Nebula, enforcing `allow_cidrs`, `deny_cidrs`, unconditional SSRF denials, `net.Dialer.Control`, and `mark`.
 4. **Live peer health selection & failover:** Remote pool upstreams are ranked using Nebula's live peer health (`HostMap`, `path_probe` RTT/loss, `bulk_probe` state): healthy upstreams not in `failure_cooldown` are tried first, ordered by `RTTMs` (`strategy: lowest_rtt`, default) or config order (`strategy: ordered`), with unhealthy/cooled-down upstreams as last-resort fallback. On upstream TCP dial failure, SOCKS5 handshake/protocol failure, timeout, or upstream network/overload failure (never on explicit `0x02` policy denial), the failed upstream enters `failure_cooldown` and `proxy_router` immediately fails over to the next candidate (up to 3 attempts within `dial_timeout`).
 5. **Warm standby tunnels:** When `warm_standby: true` (default) is set on any remote pool, a background goroutine periodically warms up to 2 standby peer tunnels per pool so failover requires zero handshake RTT.
-6. **Live SIGHUP reload:** `pools`, listener `rules`/`default_pool`/`default_action`, `allow_cidrs`, `deny_cidrs`, `mark`, `max_conns`, `dial_timeout`, `idle_timeout`, and `failure_cooldown` reload atomically without dropping active tunnels. Changing `proxy_router.enabled` or adding/removing/changing listener `listen` addresses requires a restart.
+6. **Live SIGHUP reload:** `pools`, `route_sets`, listener `rules`/`default_pool`/`default_action`, `allow_cidrs`, `deny_cidrs`, `mark`, `max_conns`, `dial_timeout`, `idle_timeout`, and `failure_cooldown` reload atomically without dropping active tunnels. Changing `proxy_router.enabled` or adding/removing/changing listener `listen` addresses requires a restart.
 
 ### Multi-Region Fleet Configuration Example
 
@@ -1624,12 +1671,30 @@ proxy_router:
         - "10.100.0.5:4289" # ru-msk-1
         - "10.100.0.6:4289" # ru-msk-2
 
+  # Reloadable route sets (CIDR lists or GeoIP MMDB via path: or CP asset:).
+  route_sets:
+    geo-ru:
+      type: mmdb
+      asset: country-mmdb
+      countries: ["RU"]
+      optional: false
+    corp-cidrs:
+      type: cidr
+      path: /etc/nebula/corp.lst
+      watch_interval: 1m
+      bounds:
+        min_prefixes: 1
+        max_prefixes: 100000
+
   # Listener bind addresses are startup-only; rules and defaults are reloadable.
   listeners:
-    # Smart domain-routing listener for apps/containers on a local Docker bridge:
+    # Smart domain + IP/GeoIP router for apps/containers on a local Docker bridge:
     - listen: "172.18.0.1:4290"
-      default_action: direct
+      default_action: deny
       rules:
+        - action: direct
+          route_sets: ["geo-ru"]
+          match_resolved_ip: true   # lazy DNS + IP pin; default false
         - pool: ru
           domains: ["local-service.example.ru", "portal.example.ru"]
         - pool: de
@@ -1654,7 +1719,7 @@ When managing the fleet declaratively via `control_plane`, define reusable templ
 
 ### Observability (`proxy_router`)
 
-- **`/status.json`:** Exposes `proxyRouter` with `enabled`, `listeners`, `pools` (including per-pool `selfLocal` and per-upstream `healthy`, `hasTunnel`, `inCooldown`, `rttMs`, `lossPct`, `bulkState`), `activeConns`, `totalConns`, `socks5Conns`, `httpConnectConns`, `directConns`, `poolConns`, `selfShortCircuits`, `failovers`, `denied`, `rejected`, `dialErrors`, and `protocolErrors`.
+- **`/status.json`:** Exposes `proxyRouter` with `enabled`, `listeners`, `pools` (including per-pool `selfLocal` and per-upstream `healthy`, `hasTunnel`, `inCooldown`, `rttMs`, `lossPct`, `bulkState`), `activeConns`, `totalConns`, `socks5Conns`, `httpConnectConns`, `directConns`, `poolConns`, `selfShortCircuits`, `failovers`, `denied`, `rejected`, `dialErrors`, `protocolErrors`, `pending_sync`, and `blocking_route_sets`.
 - **Metrics (`go-metrics` / Prometheus):**
   - `proxy_router.conns.active` (gauge)
   - `proxy_router.conns.total` (counter)
@@ -2050,10 +2115,10 @@ lighthouse:
 | Stanza | Restart-Required Keys | Reloadable Keys | Hard Validation Constraints |
 | --- | --- | --- | --- |
 | `exit_nat` | `enabled` | `mtu`, `mark`, `allow_cidrs`, `deny_cidrs`, `max_tcp_conns`, `max_udp_sessions`, `tcp_dial_timeout`, `tcp_idle_timeout`, `udp_idle_timeout`, `icmp_enabled` | Effective MTU clamped `>= 576` (IPv4) / `>= 1280` (IPv6); loopback/unspecified/multicast/own-overlay always denied. |
-| `exit_client` | — (all reloadable) | `default_enabled`, `exits`, `pin_manual_exit`, `auto_failover`, `auto_failback`, `failover_interval`, `failover_threshold`, `standby_warmup_interval`, `standby_warmup_count`, `split_routes` | `standby_warmup_count` default `2`, max `3`; each `split_routes[]` requires `cidr` + (`direct: true` OR `via`). |
+| `exit_client` | `direct_mode` (`userspace`\|`os`) | `default_enabled`, `default_action` (`exit`\|`direct`\|`drop`), `exits`, `exit_groups`, `pin_manual_exit`, `auto_failover`, `auto_failback`, `failover_interval`, `failover_threshold`, `standby_warmup_interval`, `standby_warmup_count`, `split_routes`, `route_sets` | `default_enabled` and `default_action` are mutually exclusive; `standby_warmup_count` default `2`, max `3`; each `split_routes[]` requires `cidr` + (`direct: true` OR `via`); each `route_sets[]` requires `name`, `type` (`cidr`\|`mmdb`), `path` XOR `asset`, `action` (`via`\|`direct`\|`drop`). |
 | `isolated_exit_cidrs` / `isolated_exit_allowed_targets` | — (all reloadable) | Both slices | Valid CIDR prefixes (`isolated_exit_cidrs`) / IPs or CIDRs (`allowed_targets`); IPv4-mapped IPv6 rejected. |
 | `egress_proxy` | `enabled`, `listen` | `allow_socks5`, `allow_http_connect`, `allow_cidrs`, `deny_cidrs`, `mark`, `max_conns`, `dial_timeout`, `idle_timeout` | `listen` **must** be one of this node's own overlay cert IPs; at least one protocol toggle must be `true`. |
-| `proxy_router` | `enabled`, `listeners[].listen` | `pools`, `listeners[].{rules,default_pool,default_action}`, `allow_cidrs`, `deny_cidrs`, `mark`, `max_conns`, `dial_timeout`, `idle_timeout`, `failure_cooldown` | `listeners[].listen` must be loopback, RFC1918, ULA, or own overlay IP (no `0.0.0.0`/port `0`/duplicates); cannot set both `default_pool` and `default_action`. |
+| `proxy_router` | `enabled`, `listeners[].listen` | `pools`, `route_sets`, `listeners[].{rules,default_pool,default_action}`, `allow_cidrs`, `deny_cidrs`, `mark`, `max_conns`, `dial_timeout`, `idle_timeout`, `failure_cooldown` | `listeners[].listen` must be loopback, RFC1918, ULA, or own overlay IP (no `0.0.0.0`/port `0`/duplicates); cannot set both `default_pool` and `default_action`; rule `domains` cannot combine with `cidrs`/`route_sets`/`match_resolved_ip`. |
 | `vpn_panel` | `enabled`, `listen`, `state_dir` | `always_on`, `dns`, `bypass_cidrs` | `listen` **must** resolve strictly to loopback (`127.0.0.0/8`, `::1`, or loopback `localhost`). |
 | `phone_vpn` | `enabled`, `state_file` | `pool_cidr`, `default_ttl`, `admin_groups`, `exits`, `issuer_cert`, `issuer_key`, `root_ca_cert`, `peer_ca_cert` | `pool_cidr` must be `<= /30` (IPv4) or `<= /126` (IPv6), never `/0`; `default_ttl > 0`. |
 | `control_plane` | All (`enabled`, `listen`, `bootstrap_listen`, `public_base_url`, `topology_path`, `signing_key_path`, `admin_token`, `allow_non_loopback_admin`, `releases_dir`, `upstream_releases_url`, `ca_cert`, `ca_key`, `root_ca_cert`) | — | `listen` must be loopback or inside mesh CIDR unless `allow_non_loopback_admin: true`; `public_base_url` requires `bootstrap_listen`; `ca_cert` & `ca_key` must pair; `root_ca_cert` requires both. |
@@ -2126,8 +2191,8 @@ Falls back directly to userspace `exit_client` when `vpn_panel.enabled: false` (
 
 | Subcommand | Flags / Arguments |
 | --- | --- |
-| `vpn-status` | No args. Shows VPN state, active exit, exit queue, protection flags, DNS, physical gateway, split routes, `exit_nat`, and available exits. |
-| `vpn-on` | `-exit`, `-exits`, `-killswitch`, `-always-on`, `-ipv6-block`, `-dns`, `-dns-servers`, `-bypass`, `-auto-failover`, `-auto-failback`. Only passed flags overwrite existing settings. |
+| `vpn-status` | No args. Shows VPN state, active exit, `default_action`, exit queue, protection flags, DNS, physical gateway, split routes, `route_sets`, `pending_sync` / `direct_suppressed` / `blocking_route_sets`, `exit_nat`, and available exits. |
+| `vpn-on` | `-exit`, `-exits`, `-default-action` (`exit`\|`direct`), `-killswitch`, `-always-on`, `-ipv6-block`, `-dns`, `-dns-servers`, `-bypass`, `-auto-failover`, `-auto-failback`. Only passed flags overwrite existing settings. |
 | `vpn-off` | `[-clear-split]`. Disables default VPN, killswitch, always-on, IPv6 block, and managed DNS; keeps split routes unless `-clear-split` is passed. |
 | `vpn-exit` | `<vpn_ip>`. Switches active exit in userspace without disturbing OS routes/PF/DNS. |
 | `vpn-split-add` | `-cidr <cidr> [-via <vpn_ip> \| -direct] [-comment <text>]`. Upserts a split-route rule. |
@@ -2201,6 +2266,10 @@ Admin endpoints require `X-Dabula-Admin-Token` (and matching `Origin`/`Host` whe
 | `/api/cp/bootstrap/tokens/{id}` | `DELETE` | Admin token | Revokes a pending bootstrap token. |
 | `/api/cp/sync/bundle` | `GET` | Mesh peer IP | `?node_id=<id>&current_rev=<rev>` -> `200` signed bundle or `304 Not Modified`. |
 | `/api/cp/sync/ack` | `POST` | Mesh peer IP | Reports applied `rev`, `binary_version`, `cert_not_after`, `rollback_reason`; returns `current_rev` and `force_rotate`. |
+| `/api/cp/sync/route-sets/manifest` | `GET` | Mesh peer IP | Returns Ed25519-signed `SignedRouteSetManifest` (`"dabula-routeset-manifest-v1\n"`), supporting ETag / `304 Not Modified`. |
+| `/api/cp/sync/route-sets/files/{name}` | `GET` | Mesh peer IP | Streams gzip-compressed content-addressed route-set asset (`?node_id=<id>`). |
+| `/api/cp/route-sets/status` | `GET` | Admin token | Returns `RouteSetMirror` manifest revision, asset digests, and refresh status. |
+| `/api/cp/route-sets/refresh` | `POST` | Admin token | Triggers an immediate upstream fetch, sanity check, and manifest re-sign. |
 | `/api/cp/renew/key` | `GET`, `HEAD` | Mesh sync | Returns Ed25519-signed Control Plane X25519 DH public key (`dh_public_key`, `signature`). |
 | `/api/cp/renew` | `POST` | Mesh sync | Verifies PoP (`X25519+HMAC-SHA256` or `P-256` ECDSA), nonce, and clock skew; mints renewed leaf cert. |
 
@@ -2226,9 +2295,10 @@ Enforces loopback-only binding, loopback `Host` validation, and `X-Nebula-Token`
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/` | `GET` | Embedded offline-capable Web UI. |
-| `/api/state` | `GET` | Full live `vpnPanelState` snapshot. |
-| `/api/vpn` | `POST` | Atomic update of `defaultEnabled`, `exits`, `activeExit`, `autoFailover`, `autoFailback`, `alwaysOn`, `killswitch`, `blockIPv6`, `manageDNS`, `dnsServers`, `bypassCIDRs`. |
+| `/api/state` | `GET` | Full live `vpnPanelState` snapshot (including `exitClient.{default_action,route_sets,pending_sync,direct_suppressed,blocking_route_sets}`). |
+| `/api/vpn` | `POST` | Atomic update of `defaultEnabled`/`defaultAction`, `exits`, `activeExit`, `autoFailover`, `autoFailback`, `alwaysOn`, `killswitch`, `blockIPv6`, `manageDNS`, `dnsServers`, `bypassCIDRs`. |
 | `/api/exit/select` | `POST` | Instant userspace exit switch (`{"exit": "<vpn_ip>"}`). |
+| `/api/exit/explain` | `GET`, `HEAD` | Explains routing for `?ip=<addr>` without DNS (`layer`, `decision`, `target`, `rule`, `pending_sync`, `skipped_layers`). |
 | `/api/split` | `POST` | Replaces `splitRoutes` (`[{"cidr", "via", "direct", "comment"}]`). |
 | `/api/external-ip` | `POST` | Probes external egress IP and latency (`4s` timeout). |
 | `/api/load-test` | `POST` | Triggers an exit throughput/latency load test. |

@@ -61,8 +61,8 @@ Falls back directly to userspace `exit_client` when `vpn_panel.enabled: false` (
 
 | Subcommand | Flags / Arguments |
 | --- | --- |
-| `vpn-status` | No args. Shows VPN state, active exit, exit queue, protection flags, DNS, physical gateway, split routes, `exit_nat`, and available exits. |
-| `vpn-on` | `-exit`, `-exits`, `-killswitch`, `-always-on`, `-ipv6-block`, `-dns`, `-dns-servers`, `-bypass`, `-auto-failover`, `-auto-failback`. Only passed flags overwrite existing settings. |
+| `vpn-status` | No args. Shows VPN state, active exit, `default_action`, exit queue, protection flags, DNS, physical gateway, split routes, `route_sets`, `pending_sync` / `direct_suppressed` / `blocking_route_sets`, `exit_nat`, and available exits. |
+| `vpn-on` | `-exit`, `-exits`, `-default-action` (`exit`\|`direct`), `-killswitch`, `-always-on`, `-ipv6-block`, `-dns`, `-dns-servers`, `-bypass`, `-auto-failover`, `-auto-failback`. Only passed flags overwrite existing settings. |
 | `vpn-off` | `[-clear-split]`. Disables default VPN, killswitch, always-on, IPv6 block, and managed DNS; keeps split routes unless `-clear-split` is passed. |
 | `vpn-exit` | `<vpn_ip>`. Switches active exit in userspace without disturbing OS routes/PF/DNS. |
 | `vpn-split-add` | `-cidr <cidr> [-via <vpn_ip> \| -direct] [-comment <text>]`. Upserts a split-route rule. |
@@ -136,6 +136,10 @@ Admin endpoints require `X-Dabula-Admin-Token` (and matching `Origin`/`Host` whe
 | `/api/cp/bootstrap/tokens/{id}` | `DELETE` | Admin token | Revokes a pending bootstrap token. |
 | `/api/cp/sync/bundle` | `GET` | Mesh peer IP | `?node_id=<id>&current_rev=<rev>` -> `200` signed bundle or `304 Not Modified`. |
 | `/api/cp/sync/ack` | `POST` | Mesh peer IP | Reports applied `rev`, `binary_version`, `cert_not_after`, `rollback_reason`; returns `current_rev` and `force_rotate`. |
+| `/api/cp/sync/route-sets/manifest` | `GET` | Mesh peer IP | Returns Ed25519-signed `SignedRouteSetManifest` (`"dabula-routeset-manifest-v1\n"`), supporting ETag / `304 Not Modified`. |
+| `/api/cp/sync/route-sets/files/{name}` | `GET` | Mesh peer IP | Streams gzip-compressed content-addressed route-set asset (`?node_id=<id>`). |
+| `/api/cp/route-sets/status` | `GET` | Admin token | Returns `RouteSetMirror` manifest revision, asset digests, and refresh status. |
+| `/api/cp/route-sets/refresh` | `POST` | Admin token | Triggers an immediate upstream fetch, sanity check, and manifest re-sign. |
 | `/api/cp/renew/key` | `GET`, `HEAD` | Mesh sync | Returns Ed25519-signed Control Plane X25519 DH public key (`dh_public_key`, `signature`). |
 | `/api/cp/renew` | `POST` | Mesh sync | Verifies PoP (`X25519+HMAC-SHA256` or `P-256` ECDSA), nonce, and clock skew; mints renewed leaf cert. |
 
@@ -161,9 +165,10 @@ Enforces loopback-only binding, loopback `Host` validation, and `X-Nebula-Token`
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/` | `GET` | Embedded offline-capable Web UI. |
-| `/api/state` | `GET` | Full live `vpnPanelState` snapshot. |
-| `/api/vpn` | `POST` | Atomic update of `defaultEnabled`, `exits`, `activeExit`, `autoFailover`, `autoFailback`, `alwaysOn`, `killswitch`, `blockIPv6`, `manageDNS`, `dnsServers`, `bypassCIDRs`. |
+| `/api/state` | `GET` | Full live `vpnPanelState` snapshot (including `exitClient.{default_action,route_sets,pending_sync,direct_suppressed,blocking_route_sets}`). |
+| `/api/vpn` | `POST` | Atomic update of `defaultEnabled`/`defaultAction`, `exits`, `activeExit`, `autoFailover`, `autoFailback`, `alwaysOn`, `killswitch`, `blockIPv6`, `manageDNS`, `dnsServers`, `bypassCIDRs`. |
 | `/api/exit/select` | `POST` | Instant userspace exit switch (`{"exit": "<vpn_ip>"}`). |
+| `/api/exit/explain` | `GET`, `HEAD` | Explains routing for `?ip=<addr>` without DNS (`layer`, `decision`, `target`, `rule`, `pending_sync`, `skipped_layers`). |
 | `/api/split` | `POST` | Replaces `splitRoutes` (`[{"cidr", "via", "direct", "comment"}]`). |
 | `/api/external-ip` | `POST` | Probes external egress IP and latency (`4s` timeout). |
 | `/api/load-test` | `POST` | Triggers an exit throughput/latency load test. |

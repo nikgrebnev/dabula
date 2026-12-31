@@ -93,11 +93,14 @@ Every listener auto-detects both **SOCKS5 TCP CONNECT** (`0x05`) and **HTTP CONN
 ### Routing, Self-Pool Short-Circuit & Failover
 
 1. **Private/local listener binding:** Each `listeners[].listen` address is validated at startup and **must** bind to loopback (`127.0.0.0/8`, `::1`), RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), ULA (`fc00::/7`), or one of this node's own overlay VPN IPs. Wildcards (`0.0.0.0`, `::`), public IPs, port `0`, and duplicate listen addresses are rejected.
-2. **Domain suffix rules:** Rules on a listener are evaluated in order for domain targets (case-insensitive, trailing dot stripped, strict DNS label boundary: `"example.org"` matches `"example.org"` and `"api.example.org"`, never `"badexample.org"`). Unmatched domains and literal IP targets fall through to `default_pool` or `default_action` (`"direct"` or `"deny"`, defaulting to `"deny"` when neither is set; setting both is rejected).
+2. **Domain, CIDR & Route-Set Rules:** Rules on a listener are evaluated in declared order:
+   - **Domain suffix rules (`domains`):** Matched case-insensitively (trailing dot stripped, strict DNS label boundary: `"example.org"` matches `"example.org"` and `"api.example.org"`, never `"badexample.org"`).
+   - **IP / GeoIP rules (`cidrs` / `route_sets`):** Matched against literal IP targets, or—when `match_resolved_ip: true` (default `false`)—against a lazy local DNS lookup (bounded by `dial_timeout`) that pins the resolved IP for the winning rule so the dial never re-resolves to a different IP. `domains` cannot be combined with `cidrs`, `route_sets`, or `match_resolved_ip`.
+   - **Fallthrough & `pending_sync`:** Unmatched targets fall through to `default_pool` or `default_action` (`"direct"` or `"deny"`, defaulting to `"deny"` when neither is set; setting both is rejected). If any non-`optional` `route_set` is unloaded, `proxy_router` fails closed (`pending_sync: true`) rather than bypassing unloaded filters.
 3. **Automatic self-pool short-circuit:** If a request resolves to a pool containing any of this node's own overlay VPN IPs (for example, a container on `ru-msk-1` targeting pool `ru`), `proxy_router` immediately short-circuits to **`direct`** local egress without hairpinning over Nebula, enforcing `allow_cidrs`, `deny_cidrs`, unconditional SSRF denials, `net.Dialer.Control`, and `mark`.
 4. **Live peer health selection & failover:** Remote pool upstreams are ranked using Nebula's live peer health (`HostMap`, `path_probe` RTT/loss, `bulk_probe` state): healthy upstreams not in `failure_cooldown` are tried first, ordered by `RTTMs` (`strategy: lowest_rtt`, default) or config order (`strategy: ordered`), with unhealthy/cooled-down upstreams as last-resort fallback. On upstream TCP dial failure, SOCKS5 handshake/protocol failure, timeout, or upstream network/overload failure (never on explicit `0x02` policy denial), the failed upstream enters `failure_cooldown` and `proxy_router` immediately fails over to the next candidate (up to 3 attempts within `dial_timeout`).
 5. **Warm standby tunnels:** When `warm_standby: true` (default) is set on any remote pool, a background goroutine periodically warms up to 2 standby peer tunnels per pool so failover requires zero handshake RTT.
-6. **Live SIGHUP reload:** `pools`, listener `rules`/`default_pool`/`default_action`, `allow_cidrs`, `deny_cidrs`, `mark`, `max_conns`, `dial_timeout`, `idle_timeout`, and `failure_cooldown` reload atomically without dropping active tunnels. Changing `proxy_router.enabled` or adding/removing/changing listener `listen` addresses requires a restart.
+6. **Live SIGHUP reload:** `pools`, `route_sets`, listener `rules`/`default_pool`/`default_action`, `allow_cidrs`, `deny_cidrs`, `mark`, `max_conns`, `dial_timeout`, `idle_timeout`, and `failure_cooldown` reload atomically without dropping active tunnels. Changing `proxy_router.enabled` or adding/removing/changing listener `listen` addresses requires a restart.
 
 ### Multi-Region Fleet Configuration Example
 
@@ -136,12 +139,30 @@ proxy_router:
         - "10.100.0.5:4289" # ru-msk-1
         - "10.100.0.6:4289" # ru-msk-2
 
+  # Reloadable route sets (CIDR lists or GeoIP MMDB via path: or CP asset:).
+  route_sets:
+    geo-ru:
+      type: mmdb
+      asset: country-mmdb
+      countries: ["RU"]
+      optional: false
+    corp-cidrs:
+      type: cidr
+      path: /etc/nebula/corp.lst
+      watch_interval: 1m
+      bounds:
+        min_prefixes: 1
+        max_prefixes: 100000
+
   # Listener bind addresses are startup-only; rules and defaults are reloadable.
   listeners:
-    # Smart domain-routing listener for apps/containers on a local Docker bridge:
+    # Smart domain + IP/GeoIP router for apps/containers on a local Docker bridge:
     - listen: "172.18.0.1:4290"
-      default_action: direct
+      default_action: deny
       rules:
+        - action: direct
+          route_sets: ["geo-ru"]
+          match_resolved_ip: true   # lazy DNS + IP pin; default false
         - pool: ru
           domains: ["local-service.example.ru", "portal.example.ru"]
         - pool: de
@@ -166,7 +187,7 @@ When managing the fleet declaratively via `control_plane`, define reusable templ
 
 ### Observability (`proxy_router`)
 
-- **`/status.json`:** Exposes `proxyRouter` with `enabled`, `listeners`, `pools` (including per-pool `selfLocal` and per-upstream `healthy`, `hasTunnel`, `inCooldown`, `rttMs`, `lossPct`, `bulkState`), `activeConns`, `totalConns`, `socks5Conns`, `httpConnectConns`, `directConns`, `poolConns`, `selfShortCircuits`, `failovers`, `denied`, `rejected`, `dialErrors`, and `protocolErrors`.
+- **`/status.json`:** Exposes `proxyRouter` with `enabled`, `listeners`, `pools` (including per-pool `selfLocal` and per-upstream `healthy`, `hasTunnel`, `inCooldown`, `rttMs`, `lossPct`, `bulkState`), `activeConns`, `totalConns`, `socks5Conns`, `httpConnectConns`, `directConns`, `poolConns`, `selfShortCircuits`, `failovers`, `denied`, `rejected`, `dialErrors`, `protocolErrors`, `pending_sync`, and `blocking_route_sets`.
 - **Metrics (`go-metrics` / Prometheus):**
   - `proxy_router.conns.active` (gauge)
   - `proxy_router.conns.total` (counter)

@@ -216,7 +216,7 @@ Running a personal or team exit VPN node on a VPS or container usually requires 
 
 - **Exit node (`de-fra-1`, `10.100.0.21`):** Runs embedded gVisor `exit_nat` (`enabled: true`). Certificate signed with `-unsafe-networks "0.0.0.0/0,::/0"`. Omitting `deny_cidrs` blocks RFC1918/CGNAT/link-local/ULA behind the exit by default.
 - **Zero lateral pivot (`isolated_exit_cidrs` + `exit_nat_only`):** Peers inside `isolated_exit_cidrs` (`10.100.0.128/25`) cannot talk to general mesh peers—only `isolated_exit_allowed_targets` (`10.100.0.1`, `10.100.0.21`, `10.100.0.22`). Inbound rules with `exit_nat_only: true` guarantee traffic enters `exit_nat` and never reaches the exit host's local TUN/sockets.
-- **Client (`laptop-alice`):** Uses strict single-exit Active-Standby `exit_client` with `standby_warmup_count: 2` (`standby_warmup_interval: 20s`) so failover takes 0 handshake RTTs.
+- **Client (`laptop-alice`):** Uses strict single-exit Active-Standby `exit_client` with `standby_warmup_count: 2` (`standby_warmup_interval: 20s`) so failover takes 0 handshake RTTs. Optionally combine `default_action: direct` (`direct_mode: userspace`) with `route_sets` (CIDR lists or GeoIP MMDB) to route specific countries or blocked prefixes through `exit_group` while keeping other traffic direct.
 
 ### Key YAML
 
@@ -357,7 +357,7 @@ You want browsers, CLI tools, or Docker containers on `ru-msk-1` to egress via `
 ### Architecture Summary
 
 - **Remote exit (`de-fra-1`):** `egress_proxy` binds strictly to its overlay IP (`10.100.0.21:4289`), serving both SOCKS5 TCP CONNECT and HTTP CONNECT with double SSRF validation.
-- **Local client (`ru-msk-1`):** `proxy_router` binds `127.0.0.1:4290` (smart domain router) and dedicated per-pool ports (`4291` -> `eu_egress`, `4292` -> `us_egress`), warms up to 2 standby tunnels per pool (`warm_standby: true`), routes by `lowest_rtt` or `ordered`, and short-circuits self-owned pools directly.
+- **Local client (`ru-msk-1`):** `proxy_router` binds `127.0.0.1:4290` (smart domain + `cidrs`/`route_sets` router, with optional `match_resolved_ip: true` lazy DNS pinning) and dedicated per-pool ports (`4291` -> `eu_egress`, `4292` -> `us_egress`), warms up to 2 standby tunnels per pool (`warm_standby: true`), routes by `lowest_rtt` or `ordered`, and short-circuits self-owned pools directly.
 
 ### Key YAML
 
@@ -415,7 +415,7 @@ Managing dozens of `config.yml` files by hand across regions invites typos that 
 - **Zero-DB Control Plane (`control_plane:`):** Compiles `topology.yaml` (`defaults -> profiles -> nodes`), validates every generated config before saving, writes atomic `history/rev-NNNN.yaml` snapshots, and serves the 4-tab Web Constructor UI on the isolated Admin contour (`control_plane.listen`).
 - **1-Command Enrollment (`bootstrap_listen`):** Serves SHA-256 single-use tokens (`install.sh` / `install.ps1` / `docker-compose.yml`), verifies binary `SHA256SUMS`, generates keys locally via `nebula -keygen`, and applies config via `nebula -enroll-apply`.
 - **Safe Live Sync + 45s Dead Man's Switch (`sync_agent:`):** Polls `Ed25519`-signed bundles; saves `last_known_good.yml` and `pending_rollback.json`, automatically rolling back if Control Plane reachability fails within `45s` or if the process crash-restarts.
-- **In-Mesh Cert Renewal & Split-DNS:** `auto_renew: true` rotates keys locally via Sub-CA Proof-of-Possession; `mesh_dns:` resolves `*.mesh` locally without touching `/etc/resolv.conf`.
+- **In-Mesh Cert Renewal, Split-DNS & Route-Set Mirror:** `auto_renew: true` rotates keys locally via Sub-CA Proof-of-Possession; `mesh_dns:` resolves `*.mesh` locally without touching `/etc/resolv.conf`; `route_set_sources` mirrors and Ed25519-signs CIDR/MMDB assets (`"dabula-routeset-manifest-v1\n"`) for fail-closed distribution to nodes and mobile clients.
 
 ### Key Commands
 

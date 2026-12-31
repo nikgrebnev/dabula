@@ -61,7 +61,8 @@ control_plane:
 | `exit_groups` | `map[string]ExitGroup` | Именованные упорядоченные пулы выходных узлов (`label`, `exits` по ID узла или VPN IP). |
 | `domain_routes` | `[]DomainRoute` | Глобальные правила по суффиксам доменов (`pattern`, `exit_group`, `exit_ip`, `action`), компилируемые в `mesh_dns`. |
 | `firewall_policies` | `map[string]FirewallPolicy` | Переиспользуемые наборы входящих/исходящих правил файрвола (`outbound_action`, `inbound_action`, `exit_nat_only_default`, `inbound`, `outbound`). |
-| `proxy_routers` | `map[string]ProxyRouterProfile` | Именованные шаблоны `proxy_router` со статическими `upstreams` или динамическим разрешением по DC/группам (`dc`, `node_groups`, `port`). |
+| `proxy_routers` | `map[string]ProxyRouterProfile` | Именованные шаблоны `proxy_router` со статическими `upstreams` или динамическим разрешением по DC/группам (`dc`, `node_groups`, `port`), `route_sets` и правилами `cidrs`/`route_sets`/`match_resolved_ip`. |
+| `route_set_sources` | `map[string]RouteSetSourceSpec` | Источники списков CIDR/MMDB, управляемые Control Plane (`type`, `url`/`url_env`, `auth_env`, `format`, `archive_member`, `refresh_interval`, sanity-проверки). |
 | `pair_mtu` | `[]PairMTUSpec` | Симметричные `/32`-переопределения MTU в `tun.routes` между парами узлов (`nodes: [idA, idB]`, `mtu`). |
 | `relay_chains` | `[][]string` | Пары двухпрыжковых релейных цепочек (`[r1, r2]`), компилируемые в двунаправленный `relay.chain_peers`. |
 | `nodes` | `[]NodeSpec` | Описания узлов (`id`, `name`, `vpn_ip`, `role`, `profile`/`profiles`, `platform`, `dc`, `groups`, `cert_subnets`, эндпоинты и переопределения). |
@@ -169,7 +170,7 @@ nodes:
 ## 4. Двухконтурная модель безопасности
 
 1. **Разделение контуров:**
-   - **Контур Admin и Mesh Sync (`control_plane.listen`):** обслуживает `GET /`, `/api/cp/topology*`, `/api/cp/history*`, `/api/cp/rollback/*`, `/api/cp/nodes/*`, `/api/cp/fleet`, `/api/cp/bootstrap/token*` (с админ-аутентификацией) и `/api/cp/sync/*`, `/api/cp/renew*` (с проверкой mesh-пира). Отказывается биндиться на не-loopback и не-mesh адреса, если не задано `allow_non_loopback_admin: true`.
+   - **Контур Admin и Mesh Sync (`control_plane.listen`):** обслуживает `GET /`, `/api/cp/topology*`, `/api/cp/history*`, `/api/cp/rollback/*`, `/api/cp/nodes/*`, `/api/cp/fleet`, `/api/cp/bootstrap/token*`, `/api/cp/route-sets/{status,refresh}` (с админ-аутентификацией) и `/api/cp/sync/*`, `/api/cp/renew*` (с проверкой mesh-пира). Отказывается биндиться на не-loopback и не-mesh адреса, если не задано `allow_non_loopback_admin: true`.
    - **Внешний Bootstrap-контур (`control_plane.bootstrap_listen`):** опциональный отдельный HTTP-слушатель, на котором смонтированы **только** `POST /api/cp/enroll`, `GET /bootstrap/install.sh`, `GET /bootstrap/install.ps1`, `GET /bootstrap/docker-compose.yml` и `GET/HEAD /bootstrap/bin/*`. Админские эндпоинты здесь никогда не публикуются.
 2. **Аутентификация администратора и защита от CSRF:** все админские эндпоинты `/api/cp/*` требуют заголовок `X-Dabula-Admin-Token` (сравнение за постоянное время). Запросы на изменение состояния при наличии заголовка `Origin` также обязаны совпадать с `Host`.
 3. **Проверка пира Mesh Sync:** `/api/cp/sync/bundle` и `/api/cp/sync/ack` проверяют, что IP-адрес источника HTTP-клиента совпадает с объявленным `vpn_ip` узла в `topology.yaml` (а узлы со статусом `offline` или `revoked` отклоняются с `403`).
@@ -199,13 +200,21 @@ sync_agent:
 
 ### Горячая перезагрузка и откат по Dead Man's Switch
 
-- **Изменения с горячей перезагрузкой** (например, правила файрвола, выходы `exit_client`, `mesh_dns`, `timers`, `pki.blocklist`) применяются внутри процесса без разрыва активных туннелей.
-- **Структурные изменения** (порты слушателей, `tun`, шифр, `uplinks`) активируют Dead Man's Switch:
+- **Изменения с горячей перезагрузкой** (например, правила файрвола, выходы `exit_client`/`exit_groups`/`default_action`/`route_sets`, `proxy_router` `route_sets`/правила, `mesh_dns`, `timers`, `pki.blocklist`) применяются внутри процесса без разрыва активных туннелей (`exit_client.direct_mode` остаётся структурным). При этом `exit_groups`, в которых все участники отфильтрованы по собственному IP узла, сохраняют не-nil пустой массив `[]` (никогда не `null`), чтобы исключить случайный откат.
+- **Структурные изменения** (порты слушателей, `tun`, шифр, `uplinks`, `exit_client.direct_mode`) активируют Dead Man's Switch:
   1. `sync_agent` сохраняет рабочий конфиг в `<state_dir>/last_known_good.yml` и записывает `<state_dir>/pending_rollback.json` (`0600`) **до** применения нового конфига.
   2. В течение `rollback_timeout` (по умолчанию `45s`) проба связности проверяет доступность Control Plane каждые `3s`.
   3. Если доступность подтверждена, `pending_rollback.json` удаляется, а `last_good_rev` обновляется в `sync_state.json`.
   4. Если таймер истёк без связи с Control Plane — или процесс упал и перезапустился под **Docker**, **systemd** или **launchd** — Dead Man's Switch и предстартовое восстановление `nebula` автоматически возвращают `last_known_good.yml` и помечают `failed_rev`, чтобы узел не ушёл в цикл падений (boot-loop) на битой ревизии.
 - При `auto_apply: false` проверенные бандлы буферизуются до ручного подтверждения (например, через `ApprovePendingSync` на мобильных устройствах).
+
+### Зеркало Route-Set, манифест Ed25519 и контентно-адресуемое хранилище `RouteSetBlobStore`
+
+Для крупных GeoIP/CIDR таблиц маршрутизации (`exit_client.route_sets` и `proxy_router.route_sets`, ссылающихся на `asset: <name>`) Control Plane выступает единым SSRF-защищённым зеркалом и подписывающим узлом, поэтому управляемые ноды никогда не скачивают внешние URL напрямую:
+
+1. **Безопасное объявление `route_set_sources` в `topology.yaml` (без секретов):** задавайте `type: cidr|mmdb`, `format: raw|gz|tar.gz` (плюс опционально `archive_member`), `refresh_interval` и sanity-ворота (`min_prefixes`, `max_prefixes`, `must_match`, `must_not_match`). Сырые userinfo или секретные query-параметры в `url` отклоняются — используйте `url_env` / `auth_env` через переменные окружения или файл учётных данных с правами `0600` (`RouteSetCredsPath`).
+2. **Подписанный манифест и раздача в mesh (`:4299`):** `RouteSetMirror` валидирует скачанные таблицы по границам CIDR/MMDB, сохраняет контентно-адресуемые `.gz`/raw блобы и подписывает строго монотонный `SignedRouteSetManifest` с доменом Ed25519 `"dabula-routeset-manifest-v1\n"`. Узлы опрашивают `GET /api/cp/sync/route-sets/manifest` (ETag/`304`) и скачивают только используемые ассеты по `GET /api/cp/sync/route-sets/files/{name}`. Администраторы проверяют и обновляют зеркало через `GET /api/cp/route-sets/status` и `POST /api/cp/route-sets/refresh`.
+3. **Развязанный согласователь `SyncAgent` и `RouteSetBlobStore`:** `sync_agent` выполняет синхронизацию ассетов асинхронно вне блокировок конфига, проверяет SHA-256 и анти-откат `manifest_rev` и сохраняет файлы в `<state_dir>/route_sets/` (`blobs/<sha256>` + `owners/<ownerID>.json`). На холодном старте и запуске мобильного `MultiNode` вызов `VerifyOfflineOwner` проверяет кэшированные блобы до `Start()`, а сборщик мусора по счётчикам ссылок владельцев удаляет неиспользуемые блобы.
 
 ---
 

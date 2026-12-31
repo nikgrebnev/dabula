@@ -61,7 +61,8 @@ Top-level keys in `topology.yaml`:
 | `exit_groups` | `map[string]ExitGroup` | Named ordered pools of exit nodes (`label`, `exits` by node ID or VPN IP). |
 | `domain_routes` | `[]DomainRoute` | Global domain suffix rules (`pattern`, `exit_group`, `exit_ip`, `action`) compiled into `mesh_dns`. |
 | `firewall_policies` | `map[string]FirewallPolicy` | Reusable inbound/outbound firewall rule sets (`outbound_action`, `inbound_action`, `exit_nat_only_default`, `inbound`, `outbound`). |
-| `proxy_routers` | `map[string]ProxyRouterProfile` | Named `proxy_router` templates with static `upstreams` or dynamic DC/group resolution (`dc`, `node_groups`, `port`). |
+| `proxy_routers` | `map[string]ProxyRouterProfile` | Named `proxy_router` templates with static `upstreams` or dynamic DC/group resolution (`dc`, `node_groups`, `port`), `route_sets`, and rule `cidrs`/`route_sets`/`match_resolved_ip`. |
+| `route_set_sources` | `map[string]RouteSetSourceSpec` | Control-plane-managed CIDR/MMDB upstream sources (`type`, `url`/`url_env`, `auth_env`, `format`, `archive_member`, `refresh_interval`, sanity gates). |
 | `pair_mtu` | `[]PairMTUSpec` | Symmetric `/32` `tun.routes` MTU overrides between node pairs (`nodes: [idA, idB]`, `mtu`). |
 | `relay_chains` | `[][]string` | 2-hop relay chain pairs (`[r1, r2]`) compiled into bidirectional `relay.chain_peers`. |
 | `nodes` | `[]NodeSpec` | Per-node declarations (`id`, `name`, `vpn_ip`, `role`, `profile`/`profiles`, `platform`, `dc`, `groups`, `cert_subnets`, endpoints, and overrides). |
@@ -168,7 +169,7 @@ nodes:
 ## 4. Dual-Contour Security Model
 
 1. **Contour separation:**
-   - **Admin & Mesh Sync contour (`control_plane.listen`):** Serves `GET /`, `/api/cp/topology*`, `/api/cp/history*`, `/api/cp/rollback/*`, `/api/cp/nodes/*`, `/api/cp/fleet`, `/api/cp/bootstrap/token*` (admin-authenticated) and `/api/cp/sync/*`, `/api/cp/renew*` (mesh-peer verified). Refuses non-loopback, non-mesh addresses unless `allow_non_loopback_admin: true`.
+   - **Admin & Mesh Sync contour (`control_plane.listen`):** Serves `GET /`, `/api/cp/topology*`, `/api/cp/history*`, `/api/cp/rollback/*`, `/api/cp/nodes/*`, `/api/cp/fleet`, `/api/cp/bootstrap/token*`, `/api/cp/route-sets/{status,refresh}` (admin-authenticated) and `/api/cp/sync/*`, `/api/cp/renew*` (mesh-peer verified). Refuses non-loopback, non-mesh addresses unless `allow_non_loopback_admin: true`.
    - **External Bootstrap contour (`control_plane.bootstrap_listen`):** Optional separate HTTP listener mounting **only** `POST /api/cp/enroll`, `GET /bootstrap/install.sh`, `GET /bootstrap/install.ps1`, `GET /bootstrap/docker-compose.yml`, and `GET/HEAD /bootstrap/bin/*`. Admin endpoints are never mounted here.
 2. **Admin authentication & CSRF:** All admin `/api/cp/*` endpoints require `X-Dabula-Admin-Token` (constant-time comparison). State-changing requests with an `Origin` header must also match `Host`.
 3. **Mesh Sync peer verification:** `/api/cp/sync/bundle` and `/api/cp/sync/ack` verify that the HTTP client source IP matches the node's declared `vpn_ip` in `topology.yaml` (and reject `offline` or `revoked` nodes with `403`).
@@ -198,13 +199,21 @@ sync_agent:
 
 ### Hot Reload vs Dead Man's Switch Rollback
 
-- **Hot-reloadable changes** (e.g., firewall rules, `exit_client` exits, `mesh_dns`, `timers`, `pki.blocklist`) are applied in-process without dropping active tunnels.
-- **Structural changes** (listener ports, `tun`, cipher, `uplinks`) trigger the Dead Man's Switch:
+- **Hot-reloadable changes** (e.g., firewall rules, `exit_client` exits/`exit_groups`/`default_action`/`route_sets`, `proxy_router` `route_sets`/rules, `mesh_dns`, `timers`, `pki.blocklist`) are applied in-process without dropping active tunnels. (`exit_client.direct_mode` remains structural.) Note that `exit_groups` with all members filtered out by self-IP preserve non-nil empty `[]` (never `null`) to prevent accidental fallback.
+- **Structural changes** (listener ports, `tun`, cipher, `uplinks`, `exit_client.direct_mode`) trigger the Dead Man's Switch:
   1. `sync_agent` saves the working config to `<state_dir>/last_known_good.yml` and writes `<state_dir>/pending_rollback.json` (`0600`) **before** applying the new config.
   2. During `rollback_timeout` (default `45s`), a connectivity probe polls Control Plane reachability every `3s`.
   3. If reachability succeeds, `pending_rollback.json` is cleared and `last_good_rev` advances in `sync_state.json`.
   4. If the timer expires without reachability—or if the process crash-restarts under **Docker**, **systemd**, or **launchd**—the Dead Man's Switch and `nebula` pre-boot startup recovery automatically restore `last_known_good.yml` and mark `failed_rev` so the node does not boot-loop on a broken revision.
 - When `auto_apply: false`, verified bundles are buffered until approved manually (e.g. via `ApprovePendingSync` on mobile).
+
+### Route-Set Mirror, Ed25519 Manifest & Content-Addressed `RouteSetBlobStore`
+
+For large GeoIP/CIDR routing tables (`exit_client.route_sets` and `proxy_router.route_sets` referencing `asset: <name>`), the Control Plane acts as a single SSRF-hardened mirror and signer so managed nodes never fetch untrusted external URLs directly:
+
+1. **Secret-free `route_set_sources` in `topology.yaml`:** Declare sources with `type: cidr|mmdb`, `format: raw|gz|tar.gz` (plus optional `archive_member`), `refresh_interval`, and sanity gates (`min_prefixes`, `max_prefixes`, `must_match`, `must_not_match`). Raw credentials/userinfo or secret query parameters in `url` are rejected—use `url_env` / `auth_env` backed by environment variables or a `0600` credentials file (`RouteSetCredsPath`).
+2. **Signed manifest & mesh distribution (`:4299`):** `RouteSetMirror` validates upstream fetches against CIDR/MMDB bounds, stores content-addressed `.gz`/raw blobs, and signs a strictly monotonic `SignedRouteSetManifest` with Ed25519 domain prefix `"dabula-routeset-manifest-v1\n"`. Nodes poll `GET /api/cp/sync/route-sets/manifest` (with ETag/`304`) and stream only referenced assets via `GET /api/cp/sync/route-sets/files/{name}`. Admins inspect or trigger updates via `GET /api/cp/route-sets/status` and `POST /api/cp/route-sets/refresh`.
+3. **Decoupled `SyncAgent` reconciler & `RouteSetBlobStore`:** `sync_agent` runs asset reconciliation asynchronously outside config locks, verifies SHA-256 digests and monotonic `manifest_rev` anti-replay, and writes into `<state_dir>/route_sets/` (`blobs/<sha256>` + `owners/<ownerID>.json`). On cold boot and Android `MultiNode` startup, `VerifyOfflineOwner` verifies cached blobs before `Start()` so previously synced route sets load offline while cross-owner refcount GC safely cleans up unreferenced blobs.
 
 ---
 

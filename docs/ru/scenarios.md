@@ -216,7 +216,7 @@ curl -s http://127.0.0.1:4280/map.json | jq '.detours'
 
 - **Exit-узел (`de-fra-1`, `10.100.0.21`):** Запускает встроенный gVisor `exit_nat` (`enabled: true`). Сертификат подписывается с `-unsafe-networks "0.0.0.0/0,::/0"`. Если не переопределять `deny_cidrs`, RFC1918/CGNAT/link-local/ULA за exit-узлом заблокированы по умолчанию.
 - **Нулевой латеральный доступ (`isolated_exit_cidrs` + `exit_nat_only`):** Пиры из `isolated_exit_cidrs` (`10.100.0.128/25`) не могут общаться с обычными пирами mesh — доступны только `isolated_exit_allowed_targets` (`10.100.0.1`, `10.100.0.21`, `10.100.0.22`). Правила inbound с `exit_nat_only: true` гарантируют, что трафик уходит строго в `exit_nat` и никогда не достигает локального TUN и сервисов exit-хоста.
-- **Клиент (`laptop-alice`):** Использует строго одиночный Active-Standby `exit_client` с `standby_warmup_count: 2` (`standby_warmup_interval: 20s`), благодаря чему переключение при отказе занимает 0 RTT на рукопожатие.
+- **Клиент (`laptop-alice`):** Использует строго одиночный Active-Standby `exit_client` с `standby_warmup_count: 2` (`standby_warmup_interval: 20s`), благодаря чему переключение при отказе занимает 0 RTT на рукопожатие. Дополнительно можно комбинировать `default_action: direct` (`direct_mode: userspace`) и `route_sets` (списки CIDR или GeoIP MMDB), направляя нужные страны и заблокированные префиксы в `exit_group`.
 
 ### Ключевой YAML
 
@@ -357,7 +357,7 @@ phone_vpn:
 ### Краткая архитектура
 
 - **Удалённый exit (`de-fra-1`):** `egress_proxy` слушает строго свой overlay IP (`10.100.0.21:4289`), обслуживая SOCKS5 TCP CONNECT и HTTP CONNECT с двойной защитой от SSRF.
-- **Локальный клиент (`ru-msk-1`):** `proxy_router` слушает `127.0.0.1:4290` (умный доменный роутер) и выделенные порты по пулам (`4291` -> `eu_egress`, `4292` -> `us_egress`), держит до 2 прогретых резервных туннелей на пул (`warm_standby: true`), выбирает upstream по `lowest_rtt` или `ordered` и замыкает собственные пулы локально.
+- **Локальный клиент (`ru-msk-1`):** `proxy_router` слушает `127.0.0.1:4290` (умный роутер по доменам и `cidrs`/`route_sets` с опциональным ленивым DNS-закреплением `match_resolved_ip: true`) и выделенные порты по пулам (`4291` -> `eu_egress`, `4292` -> `us_egress`), держит до 2 прогретых резервных туннелей на пул (`warm_standby: true`), выбирает upstream по `lowest_rtt` или `ordered` и замыкает собственные пулы локально.
 
 ### Ключевой YAML
 
@@ -415,7 +415,7 @@ curl -s http://127.0.0.1:4280/status.json | jq '.proxyRouter'
 - **Control Plane без БД (`control_plane:`):** Компилирует `topology.yaml` (`defaults -> profiles -> nodes`), валидирует каждый сгенерированный конфиг перед сохранением, ведёт атомарные снимки `history/rev-NNNN.yaml` и отдаёт 4-вкладочный Web Constructor UI на изолированном Admin-контуре (`control_plane.listen`).
 - **Регистрация в 1 команду (`bootstrap_listen`):** Отдаёт одноразовые SHA-256 токены (`install.sh` / `install.ps1` / `docker-compose.yml`), проверяет `SHA256SUMS` бинарника, генерирует ключи локально через `nebula -keygen` и применяет конфиг командой `nebula -enroll-apply`.
 - **Безопасный Live Sync + Dead Man's Switch за 45 с (`sync_agent:`):** Опрашивает подписанные `Ed25519` бандлы; сохраняет `last_known_good.yml` и `pending_rollback.json`, автоматически откатываясь, если связь с Control Plane не подтверждена в течение `45s` или процесс упал при запуске.
-- **Ротация сертификатов внутри mesh и Split-DNS:** `auto_renew: true` обновляет ключи локально через Sub-CA Proof-of-Possession; `mesh_dns:` разрешает `*.mesh` локально, не трогая `/etc/resolv.conf`.
+- **Ротация сертификатов внутри mesh, Split-DNS и зеркало `route_sets`:** `auto_renew: true` обновляет ключи локально через Sub-CA Proof-of-Possession; `mesh_dns:` разрешает `*.mesh` локально, не трогая `/etc/resolv.conf`; `route_set_sources` зеркалирует и подписывает Ed25519 списки CIDR/MMDB (`"dabula-routeset-manifest-v1\n"`) для fail-closed доставки узлам и мобильным клиентам.
 
 ### Ключевые команды
 

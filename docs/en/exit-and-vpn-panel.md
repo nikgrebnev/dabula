@@ -89,10 +89,16 @@ For every packet, `exit_nat` resolves `peerMTU` from the peer's overlay `MTUProv
 
 ```yaml
 exit_client:
-  default_enabled: true
+  # default_enabled: true       # Mutually exclusive with default_action
+  default_action: exit          # exit | direct | drop (mutually exclusive with default_enabled)
+  direct_mode: userspace        # userspace | os (startup-only for userspace DirectForwarder wiring)
   exits:
     - 10.100.0.1
     - 10.100.0.2
+  exit_groups:
+    eu-exits:
+      - 10.100.0.1
+      - 10.100.0.2
   pin_manual_exit: false        # When true, keeps a manual exit selection sticky even on transient blips
   auto_failover: true           # Default true
   auto_failback: false          # Default false (sticky standby prevents flapping)
@@ -107,16 +113,42 @@ exit_client:
     - cidr: 203.0.113.0/24
       via: 10.100.0.2
       comment: "pin prefix to secondary exit"
+  route_sets:
+    - name: geo-ru
+      type: mmdb                # cidr | mmdb
+      asset: country-mmdb       # CP-synced asset (or path: /etc/nebula/Country.mmdb)
+      countries: ["RU"]
+      action: direct            # via | direct | drop
+      optional: false
+    - name: blocked-ips
+      type: cidr
+      path: /etc/nebula/blocked.lst
+      action: via               # pins to via[] or exit_group
+      exit_group: eu-exits
+      watch_interval: 1m
+      bounds:
+        min_prefixes: 10
+        max_prefixes: 500000
+        min_v4_bits: 8
+        min_v6_bits: 16
 ```
 
-### Failover, Hysteresis, Warm-Up & Split Routes
+### Failover, Hysteresis, Warm-Up, 7-Layer Precedence & Route Sets
 
 - **Failover selection:** On `failover_threshold` consecutive unhealthy ticks (when `auto_failover: true`), switches to the healthy candidate with the lowest measured RTT (falling back to `exits` order on ties or when no candidate has a measured RTT).
 - **Auto-failback & hysteresis:** When `auto_failback: true`, automatic mode switches back after `failover_threshold` healthy ticks if a higher-priority exit has no worse RTT or any healthy measured exit beats the active exit beyond hysteresis:
   $$\text{candRTT} + \max(10\,\text{ms},\; \text{activeRTT} / 5) < \text{activeRTT}$$
   Explicit manual selections (`SelectActiveExit` / `pin_manual_exit`) stay active while healthy and recover back after outages.
 - **Standby warm-up & fast wake-up:** Periodically probes up to `standby_warmup_count` (default `2`, max `3`) standby exits every `standby_warmup_interval` (default `20s`) using lightweight 0-byte `TestRequest` packets to eliminate handshake RTT on failover. In addition, `connection_manager` wakes the monitor immediately via `NotifyPeerDegraded` whenever the active exit enters `pendingDeletion` or records a `bulk=cut`/`fail` result.
-- **Longest-prefix `split_routes`:** Overrides default exit routing by longest-prefix match (`via: <exit-ip>` pins to a specific exit; `direct: true` bypasses `exit_nat` via the physical gateway).
+- **7-layer packet routing precedence:** Outbound packets in `inside.go` / `exit_client` are evaluated strictly in order:
+  1. **Self / mesh VPN networks** (local host or direct Nebula peer).
+  2. **Probe port overrides** (per-source-port active/standby path probes).
+  3. **Static `split_routes` + pinned DNS IPs** (longest-prefix match; `via: <exit-ip>` or `direct: true`).
+  4. **Dynamic `mesh_dns` split routes** (TTL-bounded `/32` and `/128` LPM entries).
+  5. **`route_sets` (in declared order):** Matches large CIDR lists (`type: cidr`) or GeoIP MMDBs (`type: mmdb` with `countries`) loaded from local `path:` (hot-watched via `watch_interval`) or Control Plane `asset:`. Actions: `via` (`via:` IPs or `exit_group`), `direct`, or `drop`. `bounds` (`min_prefixes`, `max_prefixes`, `min_v4_bits`, `min_v6_bits`) rejects corrupted/truncated reloads while keeping the prior good table.
+  6. **Specific `tun.unsafe_routes`** (`SpecificRoutesFor` with prefix length `> 0`).
+  7. **Per-app UID rules (mobile) & `default_action`:** `exit` (routes via active exit), `direct` (userspace `DirectForwarder` when `direct_mode: userspace`), or `drop`.
+- **`pending_sync` fail-closed semantics:** If any non-`optional` `via`/`drop` route set has not finished loading/syncing yet, `exit_client` enters `pending_sync: true` (`direct_suppressed: true`, listing `blocking_route_sets`), suppressing lower-priority Layer 5 `direct` rules and Layer 7 `default_action: direct` to fail closed (`drop`) until required tables load.
 
 ---
 
@@ -175,9 +207,10 @@ All `POST` endpoints require `X-Nebula-Token` and matching loopback `Host` / `Or
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/` | `GET` | Self-contained HTML/JS control panel UI with embedded CSRF token. |
-| `/api/state` | `GET` | Live `vpnPanelState` snapshot (exit client, OS status, protection flags, split routes, uplinks, lighthouses, direct/relayed peers, bypass routes, phone summary). |
-| `/api/vpn` | `POST` | Atomically updates `defaultEnabled`, `exits`, `activeExit`, `autoFailover`, `autoFailback`, `alwaysOn`, `killswitch`, `blockIPv6`, `manageDNS`, `dnsServers`, `bypassCIDRs` with rollback on OS failure. |
+| `/api/state` | `GET` | Live `vpnPanelState` snapshot (exit client including `default_action`, `route_sets`, `pending_sync`, `direct_suppressed`, `blocking_route_sets`, OS status, protection flags, split routes, uplinks, lighthouses, direct/relayed peers, bypass routes, phone summary). |
+| `/api/vpn` | `POST` | Atomically updates `defaultEnabled`/`defaultAction`, `exits`, `activeExit`, `autoFailover`, `autoFailback`, `alwaysOn`, `killswitch`, `blockIPv6`, `manageDNS`, `dnsServers`, `bypassCIDRs` with rollback on OS failure. |
 | `/api/exit/select` | `POST` | Switches active exit (`{"exit": "<vpn_ip>"}`) in userspace without touching host routes, PF, or DNS. |
+| `/api/exit/explain` | `GET`, `HEAD` | Evaluates 7-layer routing for `?ip=<addr>` without DNS lookups, returning `layer`, `decision`, `target`, `rule`, `pending_sync`, and `skipped_layers`. |
 | `/api/split` | `POST` | Replaces `splitRoutes` (`{"splitRoutes": [{"cidr", "via", "direct", "comment"}]}`), reconciling `exit_client`, OS routes, and `desired.json`. |
 | `/api/external-ip` | `POST` | Probes external egress IP & latency (4s timeout) -> `{"ip", "endpoint", "elapsedMs", "error"}`. |
 | `/api/load-test` | `POST` | Runs an exit throughput/latency load test (when configured). |
@@ -215,7 +248,7 @@ On macOS (`darwin`), changing system routes (`route`), loading PF rules (`pfctl`
   ```sh
   sudo nebula -vpn-restore -config /etc/nebula/config.yml
   ```
-- **Network-change auto-rebind & fail-closed switching:** Receives debounced (`1s`) `OnNetworkChange()` events plus a **2-second physical gateway watcher** (`pollPhysicalGateway`). If `route -n get default` temporarily reports no gateway, PF and tunnel routes remain active (fail-closed) until a gateway returns. Active `0.0.0.0/1`, `128.0.0.0/1`, and unchanged split-tunnel routes stay in-place without flapping, and narrow `via:` split routes override broader `bypass_cidrs` by longest-prefix match.
+- **Network-change auto-rebind, PF route tables & DNS pinning:** Receives debounced (`1s`) `OnNetworkChange()` events plus a **2-second physical gateway watcher** (`pollPhysicalGateway`). If `route -n get default` temporarily reports no gateway, PF and tunnel routes remain active (fail-closed) until a gateway returns. Active `0.0.0.0/1`, `128.0.0.0/1`, and unchanged split-tunnel routes stay in-place without flapping, and narrow `via:` split routes override broader `bypass_cidrs` by longest-prefix match. When `route_sets` or `default_action: direct` are active under PF killswitch, PF populates persistent tables `<via_static_nets>` (Layer 3 static `via` + pinned DNS), `<direct_dynamic>` (Layer 4 `mesh_dns` direct hits), `<direct_nets>` (Layer 5 active `direct` prefixes minus overlapping `via`/`drop` prefixes), and `<via_nets>` (Layer 5 `via`/`drop` prefixes), keeping the catch-all `block drop out quick all` armed whenever `default_action != "direct"` or `pending_sync` is true. With `default_action: direct` and `manageDNS`, configured DNS server IPs are pinned via `SetPinnedViaIPs` in Layer 3 + `<via_static_nets>` so DNS never leaks outside the tunnel.
 - **macOS LaunchDaemon priority warning:** Install `/Library/LaunchDaemons/net.defined.nebula.plist` with `<key>ProcessType</key><string>Interactive</string>` and `<key>Nice</key><integer>-10</integer>` (matching `examples/service_scripts/nebula.plist` and `nebula.service`).
   > **Warning:** Never set `ProcessType=Background` on macOS (especially Apple Silicon)—Background QoS (`PRI 4T`) pins Nebula to Efficiency cores, causing multi-second scheduler stalls, UDP drops, `path_probe`/`bulk_probe` timeouts, and false `exit_client` failovers.
   Verify with: `ps -eo pid,ni,pri,comm | grep '[n]ebula'` (expect `NI -10` and non-4 `PRI`).
@@ -226,7 +259,7 @@ All VPN actions work over `/var/run/nebula/ctl.sock` (with `-json` / `-pretty` s
 
 ```sh
 nebula ctl vpn-status -pretty
-nebula ctl vpn-on -exits 10.100.0.1,10.100.0.2 -exit 10.100.0.1 -killswitch -always-on -dns -dns-servers 1.1.1.1,8.8.8.8
+nebula ctl vpn-on -exits 10.100.0.1,10.100.0.2 -exit 10.100.0.1 -default-action exit -killswitch -always-on -dns -dns-servers 1.1.1.1,8.8.8.8
 nebula ctl vpn-exit 10.100.0.2
 nebula ctl vpn-split-add -cidr 192.168.15.0/24 -via 10.100.0.30 -comment "Office LAN"
 nebula ctl vpn-split-del 192.168.15.0/24
@@ -264,6 +297,7 @@ All phone management operations (list, issue with optional custom TTL, reissue, 
 
 - **Repository:** [nikgrebnev/dabula-android](https://github.com/nikgrebnev/dabula-android)
 - **Core library (`mobile/` -> `dabula.aar`):** Built with `mobile/build-aar.sh` (`-trimpath -ldflags="-s -w"`, defaults `--target android/arm64 --api 26 --javapkg org.dabula.vpn.core`).
-- **Multi-Network Multiplexing (`MultiNode`):** Manages up to **8 concurrent Nebula networks** (`maxMuxNetworks = 8`) over a single Android `VpnService` TUN descriptor (`defaultMuxTunIP = 100.64.250.2`) with gVisor userspace NAT, socket protection (`PlatformCallback`), and live `ControlPlaneSync` integration (`ConfigureControlPlaneSync`, `TriggerSyncNow`, `SetSyncAutoApply`, `ApprovePendingSync`, `GetSyncStatusJSON`).
+- **Multi-Network Multiplexing (`MultiNode`) & Userspace Direct:** Manages up to **8 concurrent Nebula networks** (`maxMuxNetworks = 8`) over a single Android `VpnService` TUN descriptor (`defaultMuxTunIP = 100.64.250.2`) with gVisor userspace NAT, shared userspace `DirectForwarder` (`direct_mode: userspace`, emitted automatically in `phone_profile`), socket protection (`PlatformCallback`), and live `ControlPlaneSync` integration (`ConfigureControlPlaneSync`, `TriggerSyncNow`, `SetSyncAutoApply`, `ApprovePendingSync`, `GetSyncStatusJSON`).
+- **Route Sets, Local Overrides & Offline Cache (`RouteSetBlobStore`):** Shares one content-addressed `RouteSetBlobStore` across `MultiNode` networks, verifies offline owner pins synchronously before `ctrl.Start()`, and exports gomobile bindings (`SeedSyncedRouteSets`, `SetLocalRouteSetOverrides`, `GetRouteSetStatusJSON`, `RemoveRouteSetOwner`, `PruneRouteSetOwners`) so synced policies and local overrides merge cleanly with `pending_sync` visibility.
 - **Per-App UID Routing:** `SetAppRoutes` / `SetDefaultNetwork` / `SelectExit` / `SetExitPool` pin individual Android apps (by UID) to a specific Nebula network and exit pool.
 - **Embedded Mobile MeshDNS (`100.64.250.53:53`):** Intercepts DNS traffic addressed to `100.64.250.53:53` inside the mobile TUN, serves `*.mesh` records locally (`UpdateMeshHosts`, `SetDomainRoutes`, `UpdateExitGroups`), and injects TTL-bounded split routes into the active `exit_client`.

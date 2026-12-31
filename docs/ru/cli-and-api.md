@@ -61,8 +61,8 @@ nebula ctl <subcommand> [args...]
 
 | Подкоманда | Флаги / аргументы |
 | --- | --- |
-| `vpn-status` | Без аргументов. Показывает состояние VPN, активный выход, очередь выходов, флаги защиты, DNS, физический шлюз, split-маршруты, `exit_nat` и доступные выходы. |
-| `vpn-on` | `-exit`, `-exits`, `-killswitch`, `-always-on`, `-ipv6-block`, `-dns`, `-dns-servers`, `-bypass`, `-auto-failover`, `-auto-failback`. Перезаписываются только явно переданные флаги. |
+| `vpn-status` | Без аргументов. Показывает состояние VPN, активный выход, `default_action`, очередь выходов, флаги защиты, DNS, физический шлюз, split-маршруты, `route_sets`, `pending_sync` / `direct_suppressed` / `blocking_route_sets`, `exit_nat` и доступные выходы. |
+| `vpn-on` | `-exit`, `-exits`, `-default-action` (`exit`\|`direct`), `-killswitch`, `-always-on`, `-ipv6-block`, `-dns`, `-dns-servers`, `-bypass`, `-auto-failover`, `-auto-failback`. Перезаписываются только явно переданные флаги. |
 | `vpn-off` | `[-clear-split]`. Выключает default VPN, killswitch, always-on, блокировку IPv6 и управляемый DNS; сохраняет split-маршруты, если не передан `-clear-split`. |
 | `vpn-exit` | `<vpn_ip>`. Переключает активный выход в userspace без затрагивания маршрутов ОС, PF и DNS. |
 | `vpn-split-add` | `-cidr <cidr> [-via <vpn_ip> \| -direct] [-comment <text>]`. Добавляет или обновляет split-маршрут. |
@@ -136,6 +136,10 @@ nebula-service -config /etc/nebula/config.yml -service <install|uninstall|start|
 | `/api/cp/bootstrap/tokens/{id}` | `DELETE` | Admin token | Отзывает ожидающий bootstrap-токен. |
 | `/api/cp/sync/bundle` | `GET` | Mesh peer IP | `?node_id=<id>&current_rev=<rev>` -> `200` подписанный бандл или `304 Not Modified`. |
 | `/api/cp/sync/ack` | `POST` | Mesh peer IP | Сообщает применённый `rev`, `binary_version`, `cert_not_after`, `rollback_reason`; возвращает `current_rev` и `force_rotate`. |
+| `/api/cp/sync/route-sets/manifest` | `GET` | Mesh peer IP | Возвращает подписанный Ed25519 манифест `SignedRouteSetManifest` (`"dabula-routeset-manifest-v1\n"`), поддерживает ETag / `304 Not Modified`. |
+| `/api/cp/sync/route-sets/files/{name}` | `GET` | Mesh peer IP | Потоково отдаёт сжатый gzip контентно-адресуемый ассет (`?node_id=<id>`). |
+| `/api/cp/route-sets/status` | `GET` | Admin token | Возвращает ревизию манифеста `RouteSetMirror`, хэши ассетов и статус обновления. |
+| `/api/cp/route-sets/refresh` | `POST` | Admin token | Запускает немедленную загрузку из апстрима, sanity-проверку и переподпись манифеста. |
 | `/api/cp/renew/key` | `GET`, `HEAD` | Mesh sync | Возвращает подписанный Ed25519 открытый X25519 DH-ключ Control Plane (`dh_public_key`, `signature`). |
 | `/api/cp/renew` | `POST` | Mesh sync | Проверяет PoP (`X25519+HMAC-SHA256` или `P-256` ECDSA), nonce и сдвиг часов; выпускает обновлённый листовой сертификат. |
 
@@ -161,9 +165,10 @@ nebula-service -config /etc/nebula/config.yml -service <install|uninstall|start|
 | Эндпоинт | Метод | Назначение |
 | --- | --- | --- |
 | `/` | `GET` | Встроенный Web UI с поддержкой работы в офлайне. |
-| `/api/state` | `GET` | Полный живой снимок `vpnPanelState`. |
-| `/api/vpn` | `POST` | Атомарное обновление `defaultEnabled`, `exits`, `activeExit`, `autoFailover`, `autoFailback`, `alwaysOn`, `killswitch`, `blockIPv6`, `manageDNS`, `dnsServers`, `bypassCIDRs`. |
+| `/api/state` | `GET` | Полный живой снимок `vpnPanelState` (включая `exitClient.{default_action,route_sets,pending_sync,direct_suppressed,blocking_route_sets}`). |
+| `/api/vpn` | `POST` | Атомарное обновление `defaultEnabled`/`defaultAction`, `exits`, `activeExit`, `autoFailover`, `autoFailback`, `alwaysOn`, `killswitch`, `blockIPv6`, `manageDNS`, `dnsServers`, `bypassCIDRs`. |
 | `/api/exit/select` | `POST` | Мгновенное переключение выхода в userspace (`{"exit": "<vpn_ip>"}`). |
+| `/api/exit/explain` | `GET`, `HEAD` | Объясняет маршрутизацию для `?ip=<addr>` без DNS-запросов (`layer`, `decision`, `target`, `rule`, `pending_sync`, `skipped_layers`). |
 | `/api/split` | `POST` | Замена `splitRoutes` (`[{"cidr", "via", "direct", "comment"}]`). |
 | `/api/external-ip` | `POST` | Проверка внешнего IP выхода и задержки (таймаут `4s`). |
 | `/api/load-test` | `POST` | Запуск теста пропускной способности/задержки выхода. |

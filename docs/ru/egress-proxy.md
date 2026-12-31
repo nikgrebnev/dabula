@@ -92,11 +92,14 @@ firewall:
 ### Маршрутизация, локальное замыкание (self-pool short-circuit) и фейловер
 
 1. **Приватная/локальная привязка слушателей:** адрес каждого элемента `listeners[].listen` проверяется при старте и **должен** указывать на loopback (`127.0.0.0/8`, `::1`), RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), ULA (`fc00::/7`) или один из собственных overlay VPN IP этого узла. Wildcard (`0.0.0.0`, `::`), публичные IP, порт `0` и дублирующиеся адреса прослушивания отклоняются.
-2. **Правила по суффиксам доменов:** правила слушателя проверяются по порядку для доменных целей (без учёта регистра, с отбрасыванием завершающей точки, строго по границе DNS-метки: `"example.org"` совпадает с `"example.org"` и `"api.example.org"`, но никогда с `"badexample.org"`). Несовпавшие домены и литеральные IP переходят к `default_pool` или `default_action` (`"direct"` или `"deny"`, по умолчанию `"deny"`, если не задано ни то, ни другое; задание обоих одновременно отклоняется).
+2. **Правила по доменам, CIDR и `route_sets`:** правила слушателя проверяются в порядке объявления:
+   - **Доменные суффиксы (`domains`):** сопоставляются без учёта регистра (с отбрасыванием завершающей точки, строго по границе DNS-метки: `"example.org"` совпадает с `"example.org"` и `"api.example.org"`, но никогда с `"badexample.org"`).
+   - **IP / GeoIP-правила (`cidrs` / `route_sets`):** проверяют литеральные IP либо — при `match_resolved_ip: true` (по умолчанию `false`) — выполняют ленивый локальный DNS-запрос (в пределах `dial_timeout`) и закрепляют разрешённый IP за победившим правилом, чтобы подключение не переразрешалось на другой IP. Нельзя комбинировать `domains` с `cidrs`, `route_sets` или `match_resolved_ip`.
+   - **Откат по умолчанию и `pending_sync`:** несовпавшие цели переходят к `default_pool` или `default_action` (`"direct"` или `"deny"`, по умолчанию `"deny"`, если не задано ни то, ни другое; задание обоих одновременно отклоняется). Если хотя бы один обязательный (`optional: false`) `route_set` ещё не загружен, `proxy_router` работает fail-closed (`pending_sync: true`), не пропуская трафик в обход незагруженных фильтров.
 3. **Автоматическое локальное замыкание (self-pool short-circuit):** если запрос попадает в пул, содержащий хотя бы один собственный overlay VPN IP этого узла (например, контейнер на `ru-msk-1` обращается к пулу `ru`), `proxy_router` немедленно замыкает маршрут напрямую (**`direct`** локальный выход) без петли через Nebula, соблюдая `allow_cidrs`, `deny_cidrs`, безусловные SSRF-запреты, `net.Dialer.Control` и `mark`.
 4. **Выбор по живому здоровью пиров и фейловер:** удалённые апстримы пула ранжируются по живому состоянию пиров Nebula (`HostMap`, RTT/потери `path_probe`, состояние `bulk_probe`): сначала пробуются здоровые апстримы не в `failure_cooldown`, упорядоченные по `RTTMs` (`strategy: lowest_rtt`, по умолчанию) или по порядку в конфиге (`strategy: ordered`), а нездоровые или остывающие апстримы остаются последним резервом. При ошибке TCP-соединения с апстримом, сбое рукопожатия/протокола SOCKS5, таймауте или сетевой ошибке/перегрузке апстрима (но никогда при явном запрете политики `0x02`) отказавший апстрим уходит в `failure_cooldown`, и `proxy_router` сразу переключается на следующего кандидата (до 3 попыток в пределах `dial_timeout`).
 5. **Прогрев резервных туннелей:** при `warm_standby: true` (по умолчанию) на любом удалённом пуле фоновая горутина периодически прогревает до 2 резервных пир-туннелей на пул, чтобы фейловер проходил без задержки рукопожатия.
-6. **Горячая перезагрузка по SIGHUP:** `pools`, `listeners[].rules`/`default_pool`/`default_action`, `allow_cidrs`, `deny_cidrs`, `mark`, `max_conns`, `dial_timeout`, `idle_timeout` и `failure_cooldown` перезагружаются атомарно без разрыва активных туннелей. Изменение `proxy_router.enabled` либо добавление/удаление/смена адресов `listeners[].listen` требуют перезапуска.
+6. **Горячая перезагрузка по SIGHUP:** `pools`, `route_sets`, `listeners[].rules`/`default_pool`/`default_action`, `allow_cidrs`, `deny_cidrs`, `mark`, `max_conns`, `dial_timeout`, `idle_timeout` и `failure_cooldown` перезагружаются атомарно без разрыва активных туннелей. Изменение `proxy_router.enabled` либо добавление/удаление/смена адресов `listeners[].listen` требуют перезапуска.
 
 ### Пример конфигурации для мультирегионального флота
 
@@ -135,12 +138,30 @@ proxy_router:
         - "10.100.0.5:4289" # ru-msk-1
         - "10.100.0.6:4289" # ru-msk-2
 
+  # Перезагружаемые на лету наборы маршрутов (CIDR или GeoIP MMDB через path: или asset:).
+  route_sets:
+    geo-ru:
+      type: mmdb
+      asset: country-mmdb
+      countries: ["RU"]
+      optional: false
+    corp-cidrs:
+      type: cidr
+      path: /etc/nebula/corp.lst
+      watch_interval: 1m
+      bounds:
+        min_prefixes: 1
+        max_prefixes: 100000
+
   # Адреса слушателей задаются при старте; правила и действия по умолчанию перезагружаются на лету.
   listeners:
-    # Умный доменный слушатель для приложений/контейнеров на локальном Docker-мосте:
+    # Умный доменный + IP/GeoIP слушатель для приложений/контейнеров на локальном Docker-мосте:
     - listen: "172.18.0.1:4290"
-      default_action: direct
+      default_action: deny
       rules:
+        - action: direct
+          route_sets: ["geo-ru"]
+          match_resolved_ip: true   # ленивый DNS + закрепление IP; по умолчанию false
         - pool: ru
           domains: ["local-service.example.ru", "portal.example.ru"]
         - pool: de
@@ -165,7 +186,7 @@ proxy_router:
 
 ### Наблюдаемость (`proxy_router`)
 
-- **`/status.json`:** публикует объект `proxyRouter` с полями `enabled`, `listeners`, `pools` (включая `selfLocal` на пул и `healthy`, `hasTunnel`, `inCooldown`, `rttMs`, `lossPct`, `bulkState` по каждому апстриму), `activeConns`, `totalConns`, `socks5Conns`, `httpConnectConns`, `directConns`, `poolConns`, `selfShortCircuits`, `failovers`, `denied`, `rejected`, `dialErrors` и `protocolErrors`.
+- **`/status.json`:** публикует объект `proxyRouter` с полями `enabled`, `listeners`, `pools` (включая `selfLocal` на пул и `healthy`, `hasTunnel`, `inCooldown`, `rttMs`, `lossPct`, `bulkState` по каждому апстриму), `activeConns`, `totalConns`, `socks5Conns`, `httpConnectConns`, `directConns`, `poolConns`, `selfShortCircuits`, `failovers`, `denied`, `rejected`, `dialErrors`, `protocolErrors`, `pending_sync` и `blocking_route_sets`.
 - **Метрики (`go-metrics` / Prometheus):**
   - `proxy_router.conns.active` (gauge)
   - `proxy_router.conns.total` (counter)
