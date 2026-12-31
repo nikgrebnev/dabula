@@ -857,11 +857,15 @@ proxy_router:
 	require.NoError(t, pr.Start())
 	t.Cleanup(func() { _ = pr.Close() })
 
-	// Use a stalling SOCKS5 listener so slow DNS consumes half of dial_timeout and
+	// Use a stalling SOCKS5 listener so slow DNS consumes part of dial_timeout and
 	// parent dialCtx expires mid-attempt against the upstream.
 	stallLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = stallLn.Close() })
+	stopStall := make(chan struct{})
+	t.Cleanup(func() {
+		close(stopStall)
+		_ = stallLn.Close()
+	})
 	var accepted atomic.Bool
 	go func() {
 		for {
@@ -871,7 +875,7 @@ proxy_router:
 			}
 			accepted.Store(true)
 			go func(conn net.Conn) {
-				time.Sleep(150 * time.Millisecond)
+				<-stopStall
 				_ = conn.Close()
 			}(sc)
 		}
@@ -882,7 +886,7 @@ proxy_router:
 proxy_router:
   enabled: true
   deny_cidrs: []
-  dial_timeout: 160ms
+  dial_timeout: 240ms
   failure_cooldown: 30s
   pools:
     p1:

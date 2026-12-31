@@ -1379,14 +1379,20 @@ func (pr *proxyRouter) dialPool(dialCtx context.Context, pol *proxyRouterPolicy,
 
 		// Do not mark cooldown or fail over when our own context or parent dialCtx
 		// is shutting down / expired (starvation from slow DNS must not poison healthy peers).
+		// Check time.Until(deadline) <= 0 in addition to dialCtx.Err() because netpoll socket
+		// deadlines and attemptCtx timers can wake with i/o timeout microseconds before dialCtx's
+		// timer propagates cancellation to dialCtx.Err().
 		if pr.ctx.Err() != nil {
 			return nil, pr.ctx.Err()
 		}
-		if dialCtx.Err() != nil {
+		if dialCtx.Err() != nil || time.Until(deadline) <= 0 {
 			if lastErr != nil {
 				return nil, lastErr
 			}
-			return nil, dialCtx.Err()
+			if cerr := dialCtx.Err(); cerr != nil {
+				return nil, cerr
+			}
+			return nil, context.DeadlineExceeded
 		}
 
 		// Upstream explicitly denied the destination by ruleset policy (0x02) or
