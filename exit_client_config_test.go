@@ -503,3 +503,82 @@ func TestSyncHotApply_ExitGroupsWithoutMeshDNS(t *testing.T) {
 	assert.Contains(t, snap.ExitGroups, "self-only")
 	assert.Empty(t, snap.ExitGroups["self-only"])
 }
+
+func TestSyncHotApply_ClearsRouteSetsAndDefaultAction(t *testing.T) {
+	otherExit := netip.MustParseAddr("10.100.0.11")
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultAction: "drop",
+		},
+		Logger: test.NewLogger(),
+	})
+	require.NoError(t, err)
+
+	prCfgC := config.NewC(test.NewLogger())
+	require.NoError(t, prCfgC.LoadString(`
+proxy_router:
+  enabled: true
+  listeners:
+    - listen: "127.0.0.1:4290"
+      default_action: direct
+`))
+	prCfg, err := parseProxyRouterConfig(prCfgC, nil)
+	require.NoError(t, err)
+	pr, err := newProxyRouter(context.Background(), proxyRouterOptions{
+		Config: prCfg,
+		Logger: test.NewLogger(),
+	})
+	require.NoError(t, err)
+	defer pr.Close()
+
+	ifce := &Interface{exitClient: ec, proxyRouter: pr}
+	hotApply := buildSyncHotApply(slog.New(slog.DiscardHandler), nil, ifce, nil)
+
+	// Rev 1 applies DefaultAction, exit_client RouteSets, and proxy_router RouteSets.
+	require.NoError(t, hotApply(context.Background(), &controlplane.SignedConfigBundle{
+		Rev: 1,
+		Hot: controlplane.HotConfigPatch{
+			Exits:         []string{otherExit.String()},
+			DefaultAction: "direct",
+			RouteSets: []controlplane.RouteSetRef{
+				{Name: "eu-set", Type: "cidr", Asset: "eu-cidrs", Action: "direct", Optional: true},
+			},
+			ProxyRouterRouteSets: []controlplane.RouteSetRef{
+				{Name: "pr-set", Type: "cidr", Asset: "pr-cidrs", Optional: true},
+			},
+		},
+	}))
+	snap1 := ec.Snapshot(time.Now())
+	assert.Equal(t, "direct", snap1.DefaultAction)
+	assert.True(t, snap1.DefaultActionExplicit)
+	require.Len(t, snap1.RouteSets, 1)
+	require.Len(t, pr.policy.Load().routeSets, 1)
+
+	// Rev 2 omits them (as happens over JSON omitempty when removed from topology) -> cleared!
+	require.NoError(t, hotApply(context.Background(), &controlplane.SignedConfigBundle{
+		Rev: 2,
+		Hot: controlplane.HotConfigPatch{
+			Exits: []string{otherExit.String()},
+		},
+	}))
+	snap2 := ec.Snapshot(time.Now())
+	assert.Equal(t, "drop", snap2.DefaultAction)
+	assert.False(t, snap2.DefaultActionExplicit)
+	assert.Empty(t, snap2.RouteSets)
+	assert.Empty(t, pr.policy.Load().routeSets)
+
+	// Explicit empty non-nil slices also clear on first application.
+	hotApply2 := buildSyncHotApply(slog.New(slog.DiscardHandler), nil, ifce, nil)
+	ec.Configure(ExitClientUpdate{
+		RouteSets: &[]ExitRouteSetConfig{{Name: "local-set", Type: "cidr", Asset: "local-cidrs", Action: "direct", Optional: true}},
+	})
+	require.NoError(t, hotApply2(context.Background(), &controlplane.SignedConfigBundle{
+		Rev: 3,
+		Hot: controlplane.HotConfigPatch{
+			RouteSets:            []controlplane.RouteSetRef{},
+			ProxyRouterRouteSets: []controlplane.RouteSetRef{},
+		},
+	}))
+	assert.Empty(t, ec.Snapshot(time.Now()).RouteSets)
+	assert.Empty(t, pr.policy.Load().routeSets)
+}

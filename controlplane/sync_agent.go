@@ -2,8 +2,11 @@ package controlplane
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,13 +30,21 @@ const (
 	LastKnownGoodFileName   = "last_known_good.yml"
 	PendingRollbackFileName = "pending_rollback.json"
 
-	DefaultSyncPollInterval = 30 * time.Second
-	DefaultRollbackTimeout  = 45 * time.Second
-	DefaultProbeInterval    = 3 * time.Second
+	DefaultSyncPollInterval       = 30 * time.Second
+	DefaultRollbackTimeout        = 45 * time.Second
+	DefaultProbeInterval          = 3 * time.Second
+	DefaultAssetReconcileInterval = 15 * time.Minute
 
-	maxSyncBundleResponseBytes = 4 << 20  // 4 MiB
-	maxSyncAckResponseBytes    = 64 << 10 // 64 KiB
-	maxSyncErrorSnippetBytes   = 4 << 10  // 4 KiB
+	maxSyncBundleResponseBytes      = 4 << 20   // 4 MiB
+	maxSyncAckResponseBytes         = 64 << 10  // 64 KiB
+	maxSyncErrorSnippetBytes        = 4 << 10   // 4 KiB
+	maxRouteSetManifestBytes        = 4 << 20   // 4 MiB
+	defaultMaxRouteSetAssetGzBytes  = 128 << 20 // 128 MiB
+	defaultMaxRouteSetAssetRawBytes = 256 << 20 // 256 MiB
+	hardMaxRouteSetAssetGzBytes     = 256 << 20 // 256 MiB
+	hardMaxRouteSetAssetRawBytes    = 512 << 20 // 512 MiB
+	assetDownloadTimeout            = 3 * time.Minute
+	assetResponseHeaderTimeout      = 15 * time.Second
 )
 
 // Sentinel errors returned by SyncAgent.
@@ -129,6 +141,15 @@ type SyncAgentStatus struct {
 	LastError          string    `json:"last_error,omitempty"`
 }
 
+// RouteSetSyncStatus exposes JSON-serializable route-set asset reconciliation status.
+type RouteSetSyncStatus struct {
+	ManifestRev    uint64    `json:"manifest_rev"`
+	Stale          bool      `json:"stale"`
+	LastSyncAt     time.Time `json:"last_sync_at,omitzero"`
+	LastError      string    `json:"last_error,omitempty"`
+	VerifiedAssets []string  `json:"verified_assets,omitempty"`
+}
+
 // SyncAgentConfig configures a live mesh config SyncAgent with a unified Dead Man's Switch.
 type SyncAgentConfig struct {
 	ControlPlaneURL    string
@@ -139,9 +160,10 @@ type SyncAgentConfig struct {
 	StateDir           string
 	BinaryVersion      string
 
-	PollInterval    time.Duration // default 30s
-	RollbackTimeout time.Duration // default 45s
-	ProbeInterval   time.Duration // default 3s
+	PollInterval           time.Duration // default 30s
+	RollbackTimeout        time.Duration // default 45s
+	ProbeInterval          time.Duration // default 3s
+	AssetReconcileInterval time.Duration // default 15m
 
 	// AutoApply controls whether verified incoming bundles apply automatically.
 	// Use DefaultSyncAgentConfig() or set AutoApply: true for automatic application;
@@ -149,6 +171,11 @@ type SyncAgentConfig struct {
 	AutoApply bool
 
 	HTTPClient        *http.Client
+	StreamHTTPClient  *http.Client
+	BlobStore         *RouteSetBlobStore
+	OwnerID           string
+	ReferencedAssets  func() []string
+	OnAssetsUpdated   func()
 	Validator         ConfigValidator
 	HotApply          HotApplyFunc
 	RestartApply      RestartApplyFunc
@@ -166,10 +193,11 @@ type SyncAgentConfig struct {
 // (30s poll interval, 45s Dead Man's Switch timeout, 3s probe interval, AutoApply: true).
 func DefaultSyncAgentConfig() SyncAgentConfig {
 	return SyncAgentConfig{
-		PollInterval:    DefaultSyncPollInterval,
-		RollbackTimeout: DefaultRollbackTimeout,
-		ProbeInterval:   DefaultProbeInterval,
-		AutoApply:       true,
+		PollInterval:           DefaultSyncPollInterval,
+		RollbackTimeout:        DefaultRollbackTimeout,
+		ProbeInterval:          DefaultProbeInterval,
+		AssetReconcileInterval: DefaultAssetReconcileInterval,
+		AutoApply:              true,
 	}
 }
 
@@ -183,14 +211,18 @@ type syncAckResponse struct {
 // patches without tunnel restarts, and protects structural restarts with a crash-safe
 // Dead Man's Switch rollback timer.
 type SyncAgent struct {
-	cfg        SyncAgentConfig
-	baseURL    string
-	pubKey     ed25519.PublicKey
-	httpClient *http.Client
-	nowFn      func() time.Time
+	cfg              SyncAgentConfig
+	baseURL          string
+	pubKey           ed25519.PublicKey
+	httpClient       *http.Client
+	streamHTTPClient *http.Client
+	nowFn            func() time.Time
+	ownerID          string
 
-	opMu      sync.Mutex
-	triggerCh chan struct{}
+	opMu           sync.Mutex
+	triggerCh      chan struct{}
+	assetOpMu      sync.Mutex
+	assetTriggerCh chan struct{}
 
 	mu              sync.RWMutex
 	state           SyncState
@@ -200,6 +232,11 @@ type SyncAgent struct {
 	lastSyncAt      time.Time
 	lastError       string
 	revoked         bool
+
+	assetMu          sync.RWMutex
+	lastManifestETag string
+	lastManifest     *SignedRouteSetManifest
+	assetStatus      RouteSetSyncStatus
 
 	runMu   sync.Mutex
 	started bool
@@ -237,6 +274,9 @@ func NewSyncAgent(cfg SyncAgentConfig) (*SyncAgent, error) {
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = DefaultSyncPollInterval
 	}
+	if cfg.AssetReconcileInterval <= 0 {
+		cfg.AssetReconcileInterval = DefaultAssetReconcileInterval
+	}
 	if cfg.RollbackTimeout <= 0 {
 		cfg.RollbackTimeout = DefaultRollbackTimeout
 	}
@@ -255,19 +295,30 @@ func NewSyncAgent(cfg SyncAgentConfig) (*SyncAgent, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
+	streamHTTPClient := cfg.StreamHTTPClient
+	if streamHTTPClient == nil {
+		streamHTTPClient = buildStreamHTTPClient(httpClient)
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	ownerID := strings.TrimSpace(cfg.OwnerID)
+	if ownerID == "" {
+		ownerID = cfg.NodeID
+	}
 
 	agent := &SyncAgent{
-		cfg:        cfg,
-		baseURL:    baseURL,
-		pubKey:     slices.Clone(cfg.ControlPlanePubKey),
-		httpClient: httpClient,
-		nowFn:      nowFn,
-		triggerCh:  make(chan struct{}, 1),
-		autoApply:  cfg.AutoApply,
+		cfg:              cfg,
+		baseURL:          baseURL,
+		pubKey:           slices.Clone(cfg.ControlPlanePubKey),
+		httpClient:       httpClient,
+		streamHTTPClient: streamHTTPClient,
+		nowFn:            nowFn,
+		ownerID:          ownerID,
+		triggerCh:        make(chan struct{}, 1),
+		assetTriggerCh:   make(chan struct{}, 1),
+		autoApply:        cfg.AutoApply,
 	}
 
 	if st, err := agent.loadSyncState(); err == nil {
@@ -313,6 +364,27 @@ func (a *SyncAgent) TriggerSync() {
 	case a.triggerCh <- struct{}{}:
 	default:
 	}
+}
+
+// TriggerAssetReconcile sends a non-blocking wakeup signal to the background
+// route-set asset reconciler goroutine.
+func (a *SyncAgent) TriggerAssetReconcile() {
+	if a == nil {
+		return
+	}
+	select {
+	case a.assetTriggerCh <- struct{}{}:
+	default:
+	}
+}
+
+// RouteSetSyncStatus returns a JSON-serializable snapshot of route-set asset sync state.
+func (a *SyncAgent) RouteSetSyncStatus() RouteSetSyncStatus {
+	a.assetMu.RLock()
+	defer a.assetMu.RUnlock()
+	st := a.assetStatus
+	st.VerifiedAssets = slices.Clone(a.assetStatus.VerifiedAssets)
+	return st
 }
 
 // Status returns a JSON-serializable snapshot of the agent's current state.
@@ -1224,10 +1296,21 @@ func (a *SyncAgent) Start(ctx context.Context) error {
 	a.running = true
 	a.cancel = cancel
 	a.wg.Add(1)
+	if a.cfg.BlobStore != nil {
+		a.wg.Add(1)
+	}
 	a.runMu.Unlock()
 
 	go a.runLoop(runCtx)
+	if a.cfg.BlobStore != nil {
+		go a.runAssetLoop(runCtx)
+	}
 	return nil
+}
+
+// Stop cancels all background SyncAgent loops and waits for clean exit.
+func (a *SyncAgent) Stop() {
+	_ = a.Close()
 }
 
 // Close cancels the background loop and waits cleanly for all goroutines to exit.
@@ -1246,6 +1329,9 @@ func (a *SyncAgent) Close() error {
 		cancel()
 	}
 	a.wg.Wait()
+	if a.streamHTTPClient != nil {
+		a.streamHTTPClient.CloseIdleConnections()
+	}
 	return nil
 }
 
@@ -1286,6 +1372,421 @@ func (a *SyncAgent) runLoop(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func (a *SyncAgent) runAssetLoop(ctx context.Context) {
+	defer a.wg.Done()
+
+	if err := a.ReconcileRouteSetsOnce(ctx); err != nil && ctx.Err() == nil && a.cfg.OnError != nil {
+		a.cfg.OnError(err)
+	}
+
+	ticker := time.NewTicker(a.cfg.AssetReconcileInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := a.ReconcileRouteSetsOnce(ctx); err != nil && ctx.Err() == nil && a.cfg.OnError != nil {
+				a.cfg.OnError(err)
+			}
+		case <-a.assetTriggerCh:
+			if err := a.ReconcileRouteSetsOnce(ctx); err != nil && ctx.Err() == nil && a.cfg.OnError != nil {
+				a.cfg.OnError(err)
+			}
+		}
+	}
+}
+
+func buildStreamHTTPClient(base *http.Client) *http.Client {
+	var tr http.RoundTripper
+	if base != nil && base.Transport != nil {
+		if ht, ok := base.Transport.(*http.Transport); ok {
+			cloned := ht.Clone()
+			cloned.ResponseHeaderTimeout = assetResponseHeaderTimeout
+			cloned.DisableCompression = true
+			tr = cloned
+		} else {
+			tr = base.Transport
+		}
+	} else if def, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := def.Clone()
+		cloned.ResponseHeaderTimeout = assetResponseHeaderTimeout
+		cloned.DisableCompression = true
+		tr = cloned
+	}
+	return &http.Client{
+		Timeout:   0,
+		Transport: tr,
+	}
+}
+
+func dedupeSortedStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (a *SyncAgent) recordAssetError(err error, rev uint64, stale bool, verified []string) error {
+	a.assetMu.Lock()
+	if rev > 0 {
+		a.assetStatus.ManifestRev = rev
+	}
+	a.assetStatus.Stale = stale
+	a.assetStatus.LastError = err.Error()
+	if verified != nil {
+		a.assetStatus.VerifiedAssets = slices.Clone(verified)
+	}
+	a.assetMu.Unlock()
+	return err
+}
+
+// ReconcileRouteSetsOnce fetches the signed route-set manifest, verifies anti-replay,
+// downloads ONLY referenced uncached assets over the dedicated streaming HTTP client,
+// verifies sha256_gz and uncompressed sha256, commits owner pins, and invokes OnAssetsUpdated.
+func (a *SyncAgent) ReconcileRouteSetsOnce(ctx context.Context) error {
+	a.assetOpMu.Lock()
+	opLocked := true
+	defer func() {
+		if opLocked {
+			a.assetOpMu.Unlock()
+		}
+	}()
+
+	if a.cfg.BlobStore == nil {
+		return nil
+	}
+	var rawReferenced []string
+	if a.cfg.ReferencedAssets != nil {
+		rawReferenced = a.cfg.ReferencedAssets()
+	}
+	referenced := dedupeSortedStrings(rawReferenced)
+	if len(referenced) == 0 {
+		return nil
+	}
+
+	var (
+		localManifest *SignedRouteSetManifest
+		localPayload  *RouteSetManifestPayload
+		localPins     map[string]string
+		localStale    bool
+	)
+	if lm, lp, err := a.cfg.BlobStore.LoadOwnerManifest(a.ownerID); err == nil && lm != nil {
+		if verifiedPayload, expired, vErr := VerifyRouteSetManifest(lm, a.pubKey, a.cfg.NetworkID, a.nowFn().UTC(), true); vErr == nil {
+			localManifest = lm
+			localPayload = verifiedPayload
+			localPins = lp
+			localStale = expired
+		}
+	}
+
+	var localRev uint64
+	if localPayload != nil {
+		localRev = localPayload.ManifestRev
+	}
+	localVerified := sortedPinNames(localPins)
+
+	a.assetMu.RLock()
+	cachedETag := a.lastManifestETag
+	cachedManifest := a.lastManifest
+	a.assetMu.RUnlock()
+	if cachedManifest == nil {
+		cachedManifest = localManifest
+	}
+
+	manifestURL := fmt.Sprintf("%s/api/cp/sync/route-sets/manifest?node_id=%s",
+		a.baseURL,
+		url.QueryEscape(a.cfg.NodeID),
+	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
+	if err != nil {
+		return a.recordAssetError(fmt.Errorf("build route-set manifest request: %w", err), localRev, localStale, localVerified)
+	}
+	if cachedETag != "" && cachedManifest != nil {
+		req.Header.Set("If-None-Match", cachedETag)
+	}
+
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return a.recordAssetError(fmt.Errorf("fetch route-set manifest: %w", err), localRev, localStale, localVerified)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
+		_ = resp.Body.Close()
+	}()
+
+	var (
+		manifest    *SignedRouteSetManifest
+		payload     *RouteSetManifestPayload
+		newETag     = cachedETag
+		notModified bool
+	)
+
+	switch resp.StatusCode {
+	case http.StatusNotModified:
+		notModified = true
+		if cachedManifest == nil {
+			return a.recordAssetError(errors.New("route-set manifest returned 304 Not Modified without cached manifest"), localRev, localStale, localVerified)
+		}
+		manifest = cachedManifest
+		var expired bool
+		var vErr error
+		payload, expired, vErr = VerifyRouteSetManifest(manifest, a.pubKey, a.cfg.NetworkID, a.nowFn().UTC(), false)
+		if vErr != nil {
+			return a.recordAssetError(fmt.Errorf("verify cached route-set manifest: %w", vErr), localRev, expired || localStale, localVerified)
+		}
+
+	case http.StatusOK:
+		rawBody, readErr := readBoundedBody(resp.Body, maxRouteSetManifestBytes)
+		if readErr != nil {
+			return a.recordAssetError(fmt.Errorf("read route-set manifest: %w", readErr), localRev, localStale, localVerified)
+		}
+		var decoded SignedRouteSetManifest
+		if uErr := json.Unmarshal(rawBody, &decoded); uErr != nil {
+			return a.recordAssetError(fmt.Errorf("decode route-set manifest: %w", uErr), localRev, localStale, localVerified)
+		}
+		var expired bool
+		var vErr error
+		payload, expired, vErr = VerifyRouteSetManifest(&decoded, a.pubKey, a.cfg.NetworkID, a.nowFn().UTC(), false)
+		if vErr != nil {
+			return a.recordAssetError(fmt.Errorf("verify route-set manifest: %w", vErr), localRev, expired || localStale, localVerified)
+		}
+		if localPayload != nil && localManifest != nil {
+			if payload.ManifestRev < localPayload.ManifestRev {
+				return a.recordAssetError(
+					fmt.Errorf("route-set manifest anti-replay rejected rev %d < local rev %d", payload.ManifestRev, localPayload.ManifestRev),
+					localRev, localStale, localVerified,
+				)
+			}
+			if payload.ManifestRev == localPayload.ManifestRev && !bytes.Equal(decoded.Payload, localManifest.Payload) {
+				return a.recordAssetError(
+					fmt.Errorf("route-set manifest anti-replay rejected modified payload at rev %d", payload.ManifestRev),
+					localRev, localStale, localVerified,
+				)
+			}
+		}
+		manifest = &decoded
+		if et := strings.TrimSpace(resp.Header.Get("ETag")); et != "" {
+			newETag = et
+		}
+
+	default:
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
+		return a.recordAssetError(
+			fmt.Errorf("fetch route-set manifest failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet))),
+			localRev, localStale, localVerified,
+		)
+	}
+
+	refSet := make(map[string]struct{}, len(referenced))
+	for _, name := range referenced {
+		refSet[name] = struct{}{}
+	}
+
+	var unpins []func()
+	defer func() {
+		for i := len(unpins) - 1; i >= 0; i-- {
+			unpins[i]()
+		}
+	}()
+
+	pins := make(map[string]string, len(referenced))
+	for _, asset := range payload.Assets {
+		if _, wanted := refSet[asset.Name]; !wanted {
+			continue
+		}
+		shaHex := strings.ToLower(strings.TrimSpace(asset.SHA256))
+		unpins = append(unpins, a.cfg.BlobStore.PinInFlight(shaHex))
+		if a.cfg.BlobStore.hasVerifiedBlob(shaHex) {
+			pins[asset.Name] = shaHex
+			continue
+		}
+		if err := a.downloadAndStoreAsset(ctx, asset); err != nil {
+			return a.recordAssetError(err, localRev, localStale, localVerified)
+		}
+		pins[asset.Name] = shaHex
+	}
+
+	changed := !notModified || !pinsEqual(localPins, pins) || localPayload == nil || localPayload.ManifestRev != payload.ManifestRev
+	if changed {
+		if err := a.cfg.BlobStore.CommitOwnerManifest(a.ownerID, manifest, pins); err != nil {
+			return a.recordAssetError(fmt.Errorf("commit owner route-set manifest: %w", err), localRev, localStale, localVerified)
+		}
+	}
+
+	verified := sortedPinNames(pins)
+	a.assetMu.Lock()
+	a.lastManifestETag = newETag
+	a.lastManifest = manifest
+	a.assetStatus = RouteSetSyncStatus{
+		ManifestRev:    payload.ManifestRev,
+		Stale:          false,
+		LastSyncAt:     a.nowFn().UTC(),
+		LastError:      "",
+		VerifiedAssets: verified,
+	}
+	a.assetMu.Unlock()
+
+	opLocked = false
+	a.assetOpMu.Unlock()
+
+	if changed && a.cfg.OnAssetsUpdated != nil {
+		a.cfg.OnAssetsUpdated()
+	}
+	return nil
+}
+
+func (a *SyncAgent) downloadAndStoreAsset(ctx context.Context, asset RouteSetManifestAsset) error {
+	shaRawExpected := strings.ToLower(strings.TrimSpace(asset.SHA256))
+	shaGzExpected := strings.ToLower(strings.TrimSpace(asset.SHA256Gz))
+	if len(shaGzExpected) != 64 {
+		return fmt.Errorf("route-set asset %q missing valid sha256_gz", asset.Name)
+	}
+
+	dlCtx, cancel := context.WithTimeout(ctx, assetDownloadTimeout)
+	defer cancel()
+
+	assetURL := fmt.Sprintf("%s/api/cp/sync/route-sets/files/%s?node_id=%s",
+		a.baseURL,
+		url.PathEscape(asset.Name),
+		url.QueryEscape(a.cfg.NodeID),
+	)
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, assetURL, nil)
+	if err != nil {
+		return fmt.Errorf("build route-set asset %q request: %w", asset.Name, err)
+	}
+
+	resp, err := a.streamHTTPClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("download route-set asset %q: %w", asset.Name, err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode != http.StatusOK {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
+		return fmt.Errorf("download route-set asset %q failed with status %d: %s", asset.Name, resp.StatusCode, strings.TrimSpace(string(snippet)))
+	}
+
+	maxGzBytes := int64(defaultMaxRouteSetAssetGzBytes)
+	if asset.GzBytes > 0 {
+		maxGzBytes = asset.GzBytes
+		if maxGzBytes > hardMaxRouteSetAssetGzBytes {
+			return fmt.Errorf("route-set asset %q gz_bytes %d exceeds hard limit", asset.Name, asset.GzBytes)
+		}
+	}
+
+	gzBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxGzBytes+1))
+	if err != nil {
+		return fmt.Errorf("read route-set asset %q gzip body: %w", asset.Name, err)
+	}
+	if int64(len(gzBytes)) > maxGzBytes {
+		return fmt.Errorf("route-set asset %q gzip body exceeds %d bytes", asset.Name, maxGzBytes)
+	}
+	if asset.GzBytes > 0 && int64(len(gzBytes)) != asset.GzBytes {
+		return fmt.Errorf("route-set asset %q gzip size mismatch: got %d want %d", asset.Name, len(gzBytes), asset.GzBytes)
+	}
+
+	gzSum := sha256.Sum256(gzBytes)
+	if hex.EncodeToString(gzSum[:]) != shaGzExpected {
+		return fmt.Errorf("route-set asset %q sha256_gz mismatch", asset.Name)
+	}
+
+	gzReader, err := gzip.NewReader(bytes.NewReader(gzBytes))
+	if err != nil {
+		return fmt.Errorf("open gzip stream for route-set asset %q: %w", asset.Name, err)
+	}
+	defer func() { _ = gzReader.Close() }()
+
+	maxRawBytes := int64(defaultMaxRouteSetAssetRawBytes)
+	if asset.SizeBytes > 0 {
+		maxRawBytes = asset.SizeBytes
+		if maxRawBytes > hardMaxRouteSetAssetRawBytes {
+			return fmt.Errorf("route-set asset %q size_bytes %d exceeds hard limit", asset.Name, asset.SizeBytes)
+		}
+	}
+
+	rawBytes, err := io.ReadAll(io.LimitReader(gzReader, maxRawBytes+1))
+	if err != nil {
+		return fmt.Errorf("decompress route-set asset %q: %w", asset.Name, err)
+	}
+	if int64(len(rawBytes)) > maxRawBytes {
+		return fmt.Errorf("route-set asset %q uncompressed size exceeds %d bytes", asset.Name, maxRawBytes)
+	}
+	if asset.SizeBytes > 0 && int64(len(rawBytes)) != asset.SizeBytes {
+		return fmt.Errorf("route-set asset %q uncompressed size mismatch: got %d want %d", asset.Name, len(rawBytes), asset.SizeBytes)
+	}
+
+	if _, err := a.cfg.BlobStore.PutBlob(shaRawExpected, rawBytes); err != nil {
+		return fmt.Errorf("store route-set asset %q blob: %w", asset.Name, err)
+	}
+	return nil
+}
+
+func (s *RouteSetBlobStore) hasVerifiedBlob(shaHex string) bool {
+	if s == nil || len(shaHex) != 64 {
+		return false
+	}
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return false
+	}
+	blobPath := filepath.Join(s.blobsDir, shaHex)
+	f, err := os.Open(blobPath)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	return hex.EncodeToString(h.Sum(nil)) == shaHex
+}
+
+func sortedPinNames(pins map[string]string) []string {
+	if len(pins) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(pins))
+	for k := range pins {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func pinsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *SyncAgent) recordError(err error) error {
@@ -1409,7 +1910,8 @@ func extractStructuralYAML(rawYAML string) (map[string]any, error) {
 	delete(doc, "static_host_map")
 	stripSubkeys(doc, "lighthouse", "hosts")
 	stripSubkeys(doc, "relay", "relays")
-	stripSubkeys(doc, "exit_client", "exits", "exit_groups", "default_exit_group", "domain_routes")
+	stripSubkeys(doc, "exit_client", "exits", "exit_groups", "default_exit_group", "default_action", "domain_routes", "route_sets")
+	stripSubkeys(doc, "proxy_router", "route_sets")
 	stripSubkeys(doc, "firewall", "inbound", "outbound")
 	stripSubkeys(doc, "mesh_dns", "hosts", "exit_groups", "domain_routes")
 	stripSubkeys(doc, "pki", "blocklist")

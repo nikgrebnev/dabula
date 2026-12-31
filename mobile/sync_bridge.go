@@ -693,9 +693,7 @@ func (r *netSyncRunner) applyBundleToMobileNetwork(_ context.Context, bundle *co
 				ips = append(ips, ip.Unmap().String())
 			}
 		}
-		if len(ips) > 0 {
-			groupsPayload[name] = ips
-		}
+		groupsPayload[name] = ips
 	}
 	groupsBytes, err := json.Marshal(groupsPayload)
 	if err != nil {

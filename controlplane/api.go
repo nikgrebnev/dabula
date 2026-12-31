@@ -247,6 +247,9 @@ func (s *Server) handlePutTopology(w http.ResponseWriter, r *http.Request) {
 	}
 	diff.ToRev = savedRev
 	s.pruneFleet(candidate)
+	if s.routeSetMirror != nil {
+		s.routeSetMirror.NotifyTopologyChanged()
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"rev":            savedRev,
@@ -373,6 +376,9 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.pruneFleet(rolled)
+	if s.routeSetMirror != nil {
+		s.routeSetMirror.NotifyTopologyChanged()
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"rev":            rolled.Rev,
@@ -715,6 +721,221 @@ func (s *Server) handleSyncAck(w http.ResponseWriter, r *http.Request) {
 		"current_rev":  topo.Rev,
 		"force_rotate": forceRotate,
 	})
+}
+
+func (s *Server) handleGetRouteSetsStatus(w http.ResponseWriter, r *http.Request) {
+	if s.routeSetMirror == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "route set mirror unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.routeSetMirror.Status())
+}
+
+func (s *Server) handleRefreshRouteSets(w http.ResponseWriter, r *http.Request) {
+	if s.routeSetMirror == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "route set mirror unavailable")
+		return
+	}
+	err := s.routeSetMirror.RefreshOnce(r.Context())
+	status := s.routeSetMirror.Status()
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"ok":     false,
+			"error":  sanitizeURLError(err).Error(),
+			"status": status,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":     true,
+		"status": status,
+	})
+}
+
+func (s *Server) handleSyncRouteSetManifest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if _, _, ok := s.authenticateMeshSyncNode(w, r); !ok {
+		return
+	}
+	if s.routeSetMirror == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "route set mirror unavailable")
+		return
+	}
+
+	manifestBytes, etag, ok := s.routeSetMirror.ManifestBytes()
+	if !ok {
+		w.Header().Set("Retry-After", "2")
+		writeJSONError(w, http.StatusServiceUnavailable, "route set manifest not yet ready")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("ETag", etag)
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(manifestBytes)
+	}
+}
+
+func (s *Server) handleSyncRouteSetFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if hasPercentEncodedPath(r) {
+		writeJSONError(w, http.StatusBadRequest, "invalid route set asset path")
+		return
+	}
+	name := strings.TrimPrefix(r.URL.Path, "/api/cp/sync/route-sets/files/")
+	if !IsValidRouteSetAssetName(name) {
+		writeJSONError(w, http.StatusBadRequest, "invalid route set asset name")
+		return
+	}
+	if _, _, ok := s.authenticateMeshSyncNode(w, r); !ok {
+		return
+	}
+	if s.routeSetMirror == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "route set mirror unavailable")
+		return
+	}
+
+	rc, size, etag, ok := s.routeSetMirror.OpenAssetGz(name)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "route set asset not found")
+		return
+	}
+	defer rc.Close()
+
+	notModified := ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag)
+	if r.Method == http.MethodGet && !notModified && s.routeSetSem != nil {
+		select {
+		case s.routeSetSem <- struct{}{}:
+			defer func() { <-s.routeSetSem }()
+		default:
+			w.Header().Set("Retry-After", "5")
+			writeJSONError(w, http.StatusServiceUnavailable, "too many concurrent route set downloads")
+			return
+		}
+	}
+
+	w.Header().Del("Content-Encoding")
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	if notModified {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(5 * time.Minute))
+	w.WriteHeader(http.StatusOK)
+
+	buf := make([]byte, 64*1024)
+	for {
+		if r.Context().Err() != nil {
+			return
+		}
+		n, readErr := rc.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return
+			}
+		}
+		if readErr != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) authenticateMeshSyncNode(w http.ResponseWriter, r *http.Request) (*Topology, *NodeSpec, bool) {
+	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
+	if nodeID == "" {
+		writeJSONError(w, http.StatusBadRequest, "node_id query parameter is required")
+		return nil, nil, false
+	}
+
+	topo, err := s.store.Load()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeJSONError(w, http.StatusNotFound, "topology not initialized")
+			return nil, nil, false
+		}
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("load topology: %v", err))
+		return nil, nil, false
+	}
+
+	node, ok := topo.NodeByID(nodeID)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("unknown node %q", nodeID))
+		return nil, nil, false
+	}
+	if !node.IsActive() {
+		writeJSONError(w, http.StatusForbidden, fmt.Sprintf("node %q is offline or revoked", nodeID))
+		return nil, nil, false
+	}
+	if err := verifyMeshPeerIP(r, node); err != nil {
+		writeJSONError(w, http.StatusForbidden, err.Error())
+		return nil, nil, false
+	}
+
+	now := s.now().UTC()
+	s.fleetMu.Lock()
+	entry, exists := s.fleet[nodeID]
+	if !exists {
+		entry = &fleetEntry{report: NodeStatusReport{NodeID: nodeID}}
+		s.fleet[nodeID] = entry
+	}
+	entry.report.LastSeen = now
+	s.fleetMu.Unlock()
+
+	return topo, node, true
+}
+
+func hasPercentEncodedPath(r *http.Request) bool {
+	if strings.Contains(r.URL.RawPath, "%") {
+		return true
+	}
+	if r.RequestURI != "" {
+		uriPath := r.RequestURI
+		if qIdx := strings.IndexByte(uriPath, '?'); qIdx >= 0 {
+			uriPath = uriPath[:qIdx]
+		}
+		if strings.Contains(uriPath, "%") {
+			return true
+		}
+	}
+	return false
+}
+
+func ifNoneMatchMatches(headerVal, etag string) bool {
+	if etag == "" || strings.TrimSpace(headerVal) == "" {
+		return false
+	}
+	for _, part := range strings.Split(headerVal, ",") {
+		cand := strings.TrimSpace(part)
+		if cand == "*" {
+			return true
+		}
+		cand = strings.TrimPrefix(cand, "W/")
+		if cand == etag {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleSyncRenewKey(w http.ResponseWriter, r *http.Request) {

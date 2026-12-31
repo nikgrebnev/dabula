@@ -1514,9 +1514,6 @@ func parseMobileExitGroupsJSON(groupsJSON string) (map[string][]netip.Addr, erro
 		if name == "" {
 			return nil, errors.New("exit group name must not be empty")
 		}
-		if len(list) == 0 {
-			return nil, fmt.Errorf("exit_groups[%q] must contain at least one IP address", name)
-		}
 		addrs := make([]netip.Addr, 0, len(list))
 		for i, rawIP := range list {
 			ip, err := netip.ParseAddr(strings.TrimSpace(rawIP))

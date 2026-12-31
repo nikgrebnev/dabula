@@ -19,6 +19,7 @@ import (
 
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/commands"
+	"github.com/slackhq/nebula/controlplane"
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/overlay"
 	"github.com/slackhq/nebula/routetable"
@@ -87,6 +88,8 @@ type Control struct {
 	controlPlaneClose      func()
 	syncAgentStart         func()
 	syncAgentClose         func()
+	routeSetBlobStore      *controlplane.RouteSetBlobStore
+	routeSetOwnerID        string
 	runtimeWG              sync.WaitGroup
 	panelListenAddr        func() string
 	statusListenAddr       func() string
@@ -274,9 +277,14 @@ func (c *Control) Stop() {
 			c.l.Error("Close interface failed", "error", err)
 		}
 		reg := c.routeTableRegistry
+		bs := c.routeSetBlobStore
+		c.routeSetBlobStore = nil
 		c.stateLock.Unlock()
 		if reg != nil {
 			reg.Close()
+		}
+		if bs != nil {
+			_ = bs.Close()
 		}
 		return
 
@@ -304,9 +312,14 @@ func (c *Control) Stop() {
 		c.l.Error("Close interface failed", "error", err)
 	}
 	reg := c.routeTableRegistry
+	bs := c.routeSetBlobStore
+	c.routeSetBlobStore = nil
 	c.stateLock.Unlock()
 	if reg != nil {
 		reg.Close()
+	}
+	if bs != nil {
+		_ = bs.Close()
 	}
 }
 

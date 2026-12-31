@@ -73,11 +73,12 @@ type proxyRouter struct {
 	startedListens []string
 	policy         atomic.Pointer[proxyRouterPolicy]
 
-	reloadMu      sync.Mutex
-	rtReg         *routetable.Registry
-	ownsRTReg     bool
-	assetResolver func(assetID string) (string, bool)
-	routeSetSwaps atomic.Int64
+	reloadMu         sync.Mutex
+	rtReg            *routetable.Registry
+	ownsRTReg        bool
+	assetResolver    func(assetID string) (string, bool)
+	onConfigReloaded func()
+	routeSetSwaps    atomic.Int64
 
 	cooldownMu    sync.Mutex
 	cooldownUntil map[netip.AddrPort]time.Time
@@ -336,6 +337,13 @@ func (pr *proxyRouter) ReloadConfig(c *config.C, r *config.Reload) {
 		return
 	}
 
+	var onConfigReloaded func()
+	defer func() {
+		if onConfigReloaded != nil {
+			onConfigReloaded()
+		}
+	}()
+
 	pr.reloadMu.Lock()
 	defer pr.reloadMu.Unlock()
 	if pr.isClosing() {
@@ -408,6 +416,7 @@ func (pr *proxyRouter) ReloadConfig(c *config.C, r *config.Reload) {
 			"failureCooldown", newPol.failureCooldown,
 		)
 	}
+	onConfigReloaded = pr.onConfigReloaded
 }
 
 // SetRouteTableRegistry replaces the routetable.Registry used for route_sets
@@ -416,6 +425,7 @@ func (pr *proxyRouter) SetRouteTableRegistry(reg *routetable.Registry) {
 	if pr == nil {
 		return
 	}
+
 	pr.reloadMu.Lock()
 	defer pr.reloadMu.Unlock()
 	if pr.isClosing() || pr.rtReg == reg {
@@ -449,12 +459,24 @@ func (pr *proxyRouter) SetRouteSetResolver(fn func(assetID string) (path string,
 	pr.reloadMu.Unlock()
 }
 
+// SetOnConfigReloaded registers a notification callback invoked outside locks
+// after ReloadConfig successfully applies an updated proxy_router configuration.
+func (pr *proxyRouter) SetOnConfigReloaded(fn func()) {
+	if pr == nil {
+		return
+	}
+	pr.reloadMu.Lock()
+	pr.onConfigReloaded = fn
+	pr.reloadMu.Unlock()
+}
+
 // ReloadRouteSets re-resolves asset/path route_sets, swaps compiled matchers,
 // and releases previous handles cleanly.
 func (pr *proxyRouter) ReloadRouteSets() {
 	if pr == nil {
 		return
 	}
+
 	pr.reloadMu.Lock()
 	defer pr.reloadMu.Unlock()
 	if pr.isClosing() {

@@ -408,7 +408,7 @@ func compileNodeValidated(topo *Topology, nodeID string, opts CompileOptions) (*
 
 	// 23. mesh_dns
 	hasMeshDNS := false
-	if md := buildMeshDNSSection(topo, rn.MeshDNS); len(md) > 0 {
+	if md := buildMeshDNSSection(topo, rn.MeshDNS, selfIPStr); len(md) > 0 {
 		cfg["mesh_dns"] = md
 		hasMeshDNS = true
 	}
@@ -431,7 +431,7 @@ func compileNodeValidated(topo *Topology, nodeID string, opts CompileOptions) (*
 	}
 
 	// Build SignedConfigBundle.
-	bundle := buildNodeBundle(topo, rn, staticHostMap, resolvedRelays, resolvedExits, exitGroup, inRules, outRules, blocklist, selfMTU, tunRoutes, rawYAML, opts)
+	bundle := buildNodeBundle(topo, rn, selfIPStr, staticHostMap, resolvedRelays, resolvedExits, exitGroup, inRules, outRules, blocklist, selfMTU, tunRoutes, rawYAML, opts)
 	if len(opts.SigningKey) > 0 {
 		if err := bundle.Sign(opts.SigningKey); err != nil {
 			return nil, fmt.Errorf("sign bundle for node %q: %w", node.ID, err)
@@ -1879,6 +1879,9 @@ func buildProxyRouterSection(topo *Topology, rn *resolvedNode, resolvedAll map[s
 		}
 		out["pools"] = poolsOut
 	}
+	if len(prof.RouteSets) > 0 {
+		out["route_sets"] = buildRouteSetsYAML(topo, prof.RouteSets, "", false)
+	}
 
 	listenersOut := make([]map[string]any, 0, len(prof.Listeners))
 	for _, l := range prof.Listeners {
@@ -1894,8 +1897,18 @@ func buildProxyRouterSection(topo *Topology, rn *resolvedNode, resolvedAll map[s
 		if len(l.Rules) > 0 {
 			rulesOut := make([]map[string]any, 0, len(l.Rules))
 			for _, r := range l.Rules {
-				rm := map[string]any{
-					"domains": slices.Clone(r.Domains),
+				rm := make(map[string]any)
+				if len(r.Domains) > 0 {
+					rm["domains"] = slices.Clone(r.Domains)
+				}
+				if len(r.CIDRs) > 0 {
+					rm["cidrs"] = slices.Clone(r.CIDRs)
+				}
+				if len(r.RouteSets) > 0 {
+					rm["route_sets"] = slices.Clone(r.RouteSets)
+				}
+				if r.MatchResolvedIP {
+					rm["match_resolved_ip"] = true
 				}
 				if r.Pool != "" {
 					rm["pool"] = r.Pool
@@ -2141,6 +2154,12 @@ func buildExitClientSection(topo *Topology, rn *resolvedNode, selfIP string) (ma
 	if ec.DefaultEnabled != nil {
 		out["default_enabled"] = *ec.DefaultEnabled
 	}
+	if ec.DefaultAction != "" {
+		out["default_action"] = ec.DefaultAction
+	}
+	if ec.DirectMode != "" {
+		out["direct_mode"] = ec.DirectMode
+	}
 	rawExits := ec.Exits
 	if len(rawExits) == 0 && ec.ExitGroup != "" {
 		if eg, ok := topo.ExitGroups[ec.ExitGroup]; ok {
@@ -2150,6 +2169,17 @@ func buildExitClientSection(topo *Topology, rn *resolvedNode, selfIP string) (ma
 	resolvedExits := resolveExitRefs(topo, rawExits, selfIP)
 	if len(resolvedExits) > 0 {
 		out["exits"] = resolvedExits
+	}
+	if len(topo.ExitGroups) > 0 {
+		exitGroups := make(map[string]any, len(topo.ExitGroups))
+		for name, eg := range topo.ExitGroups {
+			resolved := resolveExitRefs(topo, eg.Exits, selfIP)
+			if resolved == nil {
+				resolved = []string{}
+			}
+			exitGroups[name] = resolved
+		}
+		out["exit_groups"] = exitGroups
 	}
 	if ec.PinManualExit != nil {
 		out["pin_manual_exit"] = *ec.PinManualExit
@@ -2195,10 +2225,13 @@ func buildExitClientSection(topo *Topology, rn *resolvedNode, selfIP string) (ma
 		}
 		out["split_routes"] = srs
 	}
+	if len(ec.RouteSets) > 0 {
+		out["route_sets"] = buildRouteSetsYAML(topo, ec.RouteSets, selfIP, true)
+	}
 	return out, resolvedExits, ec.ExitGroup
 }
 
-func buildMeshDNSSection(topo *Topology, md *MeshDNSSpec) map[string]any {
+func buildMeshDNSSection(topo *Topology, md *MeshDNSSpec, selfIP string) map[string]any {
 	if md == nil || md.Enabled == nil || !*md.Enabled {
 		return nil
 	}
@@ -2241,17 +2274,17 @@ func buildMeshDNSSection(topo *Topology, md *MeshDNSSpec) map[string]any {
 		out["hosts"] = hosts
 	}
 
-	// Emit resolved exit_groups (group name -> VPN IP list).
+	// Emit resolved exit_groups (group name -> VPN IP list), preserving empty non-nil slices.
 	if len(topo.ExitGroups) > 0 {
 		exitGroups := make(map[string]any, len(topo.ExitGroups))
 		for name, eg := range topo.ExitGroups {
-			if resolved := resolveExitRefs(topo, eg.Exits, ""); len(resolved) > 0 {
-				exitGroups[name] = resolved
+			resolved := resolveExitRefs(topo, eg.Exits, selfIP)
+			if resolved == nil {
+				resolved = []string{}
 			}
+			exitGroups[name] = resolved
 		}
-		if len(exitGroups) > 0 {
-			out["exit_groups"] = exitGroups
-		}
+		out["exit_groups"] = exitGroups
 	}
 
 	// Emit domain_routes with resolved exit_ip.
@@ -2285,6 +2318,7 @@ func buildMeshDNSSection(topo *Topology, md *MeshDNSSpec) map[string]any {
 func buildNodeBundle(
 	topo *Topology,
 	rn *resolvedNode,
+	selfIP string,
 	staticHostMap map[string][]string,
 	relays []string,
 	exits []string,
@@ -2321,16 +2355,32 @@ func buildNodeBundle(
 		})
 	}
 
-	// Resolved exit_groups map.
+	// Resolved exit_groups map (preserving empty non-nil slices after self-IP filtering).
 	var resolvedGroups map[string]ExitGroup
 	if len(topo.ExitGroups) > 0 {
 		resolvedGroups = make(map[string]ExitGroup, len(topo.ExitGroups))
 		for k, eg := range topo.ExitGroups {
+			resolved := resolveExitRefs(topo, eg.Exits, selfIP)
+			if resolved == nil {
+				resolved = []string{}
+			}
 			resolvedGroups[k] = ExitGroup{
 				Label: eg.Label,
-				Exits: resolveExitRefs(topo, eg.Exits, ""),
+				Exits: resolved,
 			}
 		}
+	}
+
+	var defaultAction string
+	var resolvedRouteSets []RouteSetRef
+	if rn.ExitClient != nil {
+		defaultAction = rn.ExitClient.DefaultAction
+		resolvedRouteSets = resolveRouteSetRefs(topo, rn.ExitClient.RouteSets, selfIP)
+	}
+	var proxyRouterRouteSets []RouteSetRef
+	if rn.ProxyRouter != "" || rn.ProxyRouterOverride != nil {
+		mergedPR := mergeEffectiveProxyRouter(topo, rn)
+		proxyRouterRouteSets = resolveRouteSetRefs(topo, mergedPR.RouteSets, selfIP)
 	}
 
 	// Resolved domain_routes.
@@ -2365,16 +2415,19 @@ func buildNodeBundle(
 		NodeID:    rn.Node.ID,
 		IssuedAt:  issuedAt,
 		Hot: HotConfigPatch{
-			Lighthouses:      lhEndpoints,
-			Relays:           slices.Clone(relays),
-			Exits:            slices.Clone(exits),
-			ExitGroups:       resolvedGroups,
-			DefaultExitGroup: defaultExitGroup,
-			DomainRoutes:     resolvedDomainRoutes,
-			FirewallInbound:  cloneFirewallRules(inRules),
-			FirewallOutbound: cloneFirewallRules(outRules),
-			DNSHosts:         dnsHosts,
-			PKIBlocklist:     slices.Clone(blocklist),
+			Lighthouses:          lhEndpoints,
+			Relays:               slices.Clone(relays),
+			Exits:                slices.Clone(exits),
+			ExitGroups:           resolvedGroups,
+			DefaultExitGroup:     defaultExitGroup,
+			DefaultAction:        defaultAction,
+			DomainRoutes:         resolvedDomainRoutes,
+			RouteSets:            resolvedRouteSets,
+			ProxyRouterRouteSets: proxyRouterRouteSets,
+			FirewallInbound:      cloneFirewallRules(inRules),
+			FirewallOutbound:     cloneFirewallRules(outRules),
+			DNSHosts:             dnsHosts,
+			PKIBlocklist:         slices.Clone(blocklist),
 		},
 		Restart: &RestartConfigPatch{
 			MTU:            selfMTU,
@@ -2989,6 +3042,7 @@ func cloneProxyRouterProfile(p *ProxyRouterProfile) *ProxyRouterProfile {
 	out := *p
 	out.AllowCIDRs = slices.Clone(p.AllowCIDRs)
 	out.DenyCIDRs = cloneStringSlicePtr(p.DenyCIDRs)
+	out.RouteSets = cloneRouteSetRefs(p.RouteSets)
 	if p.Pools != nil {
 		out.Pools = make(map[string]ProxyPoolSpec, len(p.Pools))
 		for k, v := range p.Pools {
@@ -3008,6 +3062,8 @@ func cloneProxyRouterProfile(p *ProxyRouterProfile) *ProxyRouterProfile {
 				for j, r := range l.Rules {
 					rc := r
 					rc.Domains = slices.Clone(r.Domains)
+					rc.CIDRs = slices.Clone(r.CIDRs)
+					rc.RouteSets = slices.Clone(r.RouteSets)
 					lc.Rules[j] = rc
 				}
 			}
@@ -3051,6 +3107,9 @@ func mergeProxyRouterProfile(dst, over *ProxyRouterProfile) {
 			dst.Pools[k] = vc
 		}
 	}
+	if len(over.RouteSets) > 0 {
+		dst.RouteSets = cloneRouteSetRefs(over.RouteSets)
+	}
 	if len(over.Listeners) > 0 {
 		dst.Listeners = cloneProxyRouterProfile(over).Listeners
 	}
@@ -3069,10 +3128,17 @@ func mergeExitClientSpec(base, over *ExitClientSpec) *ExitClientSpec {
 		out.AutoFailover = cloneBoolPtr(base.AutoFailover)
 		out.AutoFailback = cloneBoolPtr(base.AutoFailback)
 		out.SplitRoutes = slices.Clone(base.SplitRoutes)
+		out.RouteSets = cloneRouteSetRefs(base.RouteSets)
 	}
 	if over != nil {
 		if over.DefaultEnabled != nil {
 			out.DefaultEnabled = cloneBoolPtr(over.DefaultEnabled)
+		}
+		if over.DefaultAction != "" {
+			out.DefaultAction = over.DefaultAction
+		}
+		if over.DirectMode != "" {
+			out.DirectMode = over.DirectMode
 		}
 		if over.ExitGroup != "" {
 			out.ExitGroup = over.ExitGroup
@@ -3110,6 +3176,82 @@ func mergeExitClientSpec(base, over *ExitClientSpec) *ExitClientSpec {
 		if len(over.SplitRoutes) > 0 {
 			out.SplitRoutes = slices.Clone(over.SplitRoutes)
 		}
+		if len(over.RouteSets) > 0 {
+			out.RouteSets = cloneRouteSetRefs(over.RouteSets)
+		}
+	}
+	return out
+}
+
+func cloneRouteSetRefs(refs []RouteSetRef) []RouteSetRef {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := make([]RouteSetRef, len(refs))
+	for i, r := range refs {
+		rc := r
+		rc.Countries = slices.Clone(r.Countries)
+		rc.Via = slices.Clone(r.Via)
+		out[i] = rc
+	}
+	return out
+}
+
+func resolveRouteSetRefs(topo *Topology, refs []RouteSetRef, selfIP string) []RouteSetRef {
+	if len(refs) == 0 {
+		return nil
+	}
+	out := cloneRouteSetRefs(refs)
+	for i := range out {
+		if len(out[i].Via) > 0 {
+			via := resolveExitRefs(topo, out[i].Via, selfIP)
+			if via == nil {
+				via = []string{}
+			}
+			out[i].Via = via
+		}
+	}
+	return out
+}
+
+func buildRouteSetsYAML(topo *Topology, refs []RouteSetRef, selfIP string, forExitClient bool) []map[string]any {
+	out := make([]map[string]any, 0, len(refs))
+	for _, rs := range refs {
+		m := map[string]any{
+			"name": rs.Name,
+			"type": rs.Type,
+		}
+		if rs.Path != "" {
+			m["path"] = rs.Path
+		}
+		if rs.Asset != "" {
+			m["asset"] = rs.Asset
+		}
+		if len(rs.Countries) > 0 {
+			m["countries"] = slices.Clone(rs.Countries)
+		}
+		if rs.WatchInterval != "" {
+			m["watch_interval"] = rs.WatchInterval
+		}
+		if rs.Optional {
+			m["optional"] = true
+		}
+		if forExitClient {
+			if rs.Action != "" {
+				m["action"] = rs.Action
+			}
+			if len(rs.Via) > 0 {
+				via := resolveExitRefs(topo, rs.Via, selfIP)
+				if via == nil {
+					via = []string{}
+				}
+				m["via"] = via
+			}
+			if rs.ExitGroup != "" {
+				m["exit_group"] = rs.ExitGroup
+			}
+		}
+		out = append(out, m)
 	}
 	return out
 }

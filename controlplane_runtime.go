@@ -22,8 +22,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/slackhq/nebula/cert"
@@ -1214,8 +1216,26 @@ func buildSyncAndRenewalAgents(
 	agentCfg.RollbackTimeout = syncCfg.RollbackTimeout
 	agentCfg.AutoApply = syncCfg.AutoApply
 	agentCfg.HTTPClient = httpClient
+	if ctrl != nil {
+		agentCfg.BlobStore = ctrl.routeSetBlobStore
+		agentCfg.OwnerID = ctrl.routeSetOwnerID
+	}
+	var syncAgentAtomic atomic.Pointer[controlplane.SyncAgent]
+	triggerAssets := func() {
+		if sa := syncAgentAtomic.Load(); sa != nil {
+			sa.TriggerAssetReconcile()
+		}
+	}
+	agentCfg.ReferencedAssets = func() []string {
+		return collectReferencedRouteSetAssets(ifce)
+	}
+	agentCfg.OnAssetsUpdated = func() {
+		if ctrl != nil {
+			ctrl.ReloadRouteSets()
+		}
+	}
 	agentCfg.Validator = newNebulaConfigValidator(buildVersion)
-	agentCfg.HotApply = buildSyncHotApply(l, c, ifce, meshDNS)
+	agentCfg.HotApply = buildSyncHotApplyWithTrigger(l, c, ifce, meshDNS, triggerAssets)
 	agentCfg.ConnectivityProbe = buildSyncConnectivityProbe(httpClient, syncCfg.ControlPlaneURL, syncCfg.NodeID)
 	agentCfg.OnRestartRequired = func(_ context.Context, cfgPath, reason string) error {
 		l.Warn("SyncAgent requires process restart to apply structural change", "config", cfgPath, "reason", reason)
@@ -1236,6 +1256,13 @@ func buildSyncAndRenewalAgents(
 	syncAgent, err := controlplane.NewSyncAgent(agentCfg)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("create sync_agent: %w", err)
+	}
+	syncAgentAtomic.Store(syncAgent)
+	if ifce != nil && ifce.exitClient != nil {
+		ifce.exitClient.SetOnConfigReloaded(triggerAssets)
+	}
+	if ifce != nil && ifce.proxyRouter != nil {
+		ifce.proxyRouter.SetOnConfigReloaded(triggerAssets)
 	}
 	return syncAgent, renewalAgent, httpClient, nil
 }
@@ -1588,6 +1615,16 @@ func buildSyncConnectivityProbe(httpClient *http.Client, baseURL, nodeID string)
 }
 
 func buildSyncHotApply(l *slog.Logger, c *config.C, ifce *Interface, meshDNS *MeshDNS) controlplane.HotApplyFunc {
+	return buildSyncHotApplyWithTrigger(l, c, ifce, meshDNS, nil)
+}
+
+func buildSyncHotApplyWithTrigger(l *slog.Logger, c *config.C, ifce *Interface, meshDNS *MeshDNS, triggerAssets func()) controlplane.HotApplyFunc {
+	var (
+		stateMu                   sync.Mutex
+		syncedDefaultAction       bool
+		syncedExitRouteSets       bool
+		syncedProxyRouterRouteSet bool
+	)
 	return func(_ context.Context, bundle *controlplane.SignedConfigBundle) error {
 		if bundle == nil {
 			return nil
@@ -1606,6 +1643,9 @@ func buildSyncHotApply(l *slog.Logger, c *config.C, ifce *Interface, meshDNS *Me
 			}
 			if ifce != nil && ifce.pki != nil && ifce.pki.DynamicBlocklist() != nil {
 				ifce.pki.DynamicBlocklist().Replace(bundle.Hot.PKIBlocklist)
+			}
+			if triggerAssets != nil {
+				triggerAssets()
 			}
 			return nil
 		}
@@ -1626,7 +1666,16 @@ func buildSyncHotApply(l *slog.Logger, c *config.C, ifce *Interface, meshDNS *Me
 				addrs = append(addrs, ip.Unmap())
 			}
 			parsedExitGroups[grpName] = addrs
-			if len(addrs) > 0 {
+			if ifce != nil && ifce.exitClient != nil && ifce.exitClient.isSelfFn != nil {
+				filtered := make([]netip.Addr, 0, len(addrs))
+				for _, ip := range addrs {
+					if ifce.exitClient.isSelfFn(ip) {
+						continue
+					}
+					filtered = append(filtered, ip)
+				}
+				meshExitGroups[grpName] = filtered
+			} else {
 				meshExitGroups[grpName] = addrs
 			}
 		}
@@ -1702,12 +1751,43 @@ func buildSyncHotApply(l *slog.Logger, c *config.C, ifce *Interface, meshDNS *Me
 				}
 				clientExitGroups[grpName] = filtered
 			}
-			if err := ifce.exitClient.Configure(ExitClientUpdate{
+			stateMu.Lock()
+			prevSyncedDefaultAction := syncedDefaultAction
+			prevSyncedExitRouteSets := syncedExitRouteSets
+			stateMu.Unlock()
+
+			update := ExitClientUpdate{
 				Exits:      &exits,
 				ExitGroups: &clientExitGroups,
-			}); err != nil {
+			}
+			var nextSyncedDefaultAction bool
+			if act := strings.TrimSpace(bundle.Hot.DefaultAction); act != "" {
+				update.DefaultAction = &act
+				nextSyncedDefaultAction = true
+			} else if prevSyncedDefaultAction {
+				defaultOff := false
+				update.DefaultEnabled = &defaultOff
+			}
+
+			var nextSyncedExitRouteSets bool
+			if bundle.Hot.RouteSets != nil {
+				routeSets, rsErr := convertHotExitRouteSets(bundle.Hot.RouteSets)
+				if rsErr != nil {
+					return fmt.Errorf("hot apply exit_client route_sets: %w", rsErr)
+				}
+				update.RouteSets = &routeSets
+				nextSyncedExitRouteSets = len(routeSets) > 0
+			} else if prevSyncedExitRouteSets {
+				emptyRouteSets := []ExitRouteSetConfig{}
+				update.RouteSets = &emptyRouteSets
+			}
+			if err := ifce.exitClient.Configure(update); err != nil {
 				return fmt.Errorf("hot apply exit_client exits: %w", err)
 			}
+			stateMu.Lock()
+			syncedDefaultAction = nextSyncedDefaultAction
+			syncedExitRouteSets = nextSyncedExitRouteSets
+			stateMu.Unlock()
 			var pool []netip.Addr
 			if bundle.Hot.DefaultExitGroup != "" {
 				pool = clientExitGroups[bundle.Hot.DefaultExitGroup]
@@ -1715,12 +1795,160 @@ func buildSyncHotApply(l *slog.Logger, c *config.C, ifce *Interface, meshDNS *Me
 			ifce.exitClient.SetExitPool(pool)
 		}
 
+		if ifce != nil && ifce.proxyRouter != nil {
+			stateMu.Lock()
+			prevSyncedPR := syncedProxyRouterRouteSet
+			stateMu.Unlock()
+			if bundle.Hot.ProxyRouterRouteSets != nil {
+				if err := applyProxyRouterHotRouteSets(ifce.proxyRouter, bundle.Hot.ProxyRouterRouteSets); err != nil {
+					return fmt.Errorf("hot apply proxy_router route_sets: %w", err)
+				}
+				stateMu.Lock()
+				syncedProxyRouterRouteSet = len(bundle.Hot.ProxyRouterRouteSets) > 0
+				stateMu.Unlock()
+			} else if prevSyncedPR {
+				if err := applyProxyRouterHotRouteSets(ifce.proxyRouter, []controlplane.RouteSetRef{}); err != nil {
+					return fmt.Errorf("hot apply proxy_router route_sets: %w", err)
+				}
+				stateMu.Lock()
+				syncedProxyRouterRouteSet = false
+				stateMu.Unlock()
+			}
+		}
+
 		if ifce != nil && ifce.pki != nil && ifce.pki.DynamicBlocklist() != nil {
 			ifce.pki.DynamicBlocklist().Replace(bundle.Hot.PKIBlocklist)
 		}
 
+		if triggerAssets != nil {
+			triggerAssets()
+		}
+
 		return nil
 	}
+}
+
+func collectReferencedRouteSetAssets(ifce *Interface) []string {
+	if ifce == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	if ifce.exitClient != nil {
+		st := ifce.exitClient.Status(time.Now())
+		for _, rs := range st.RouteSets {
+			if asset := strings.TrimSpace(rs.Asset); asset != "" {
+				seen[asset] = struct{}{}
+			}
+		}
+	}
+	if ifce.proxyRouter != nil {
+		if pol := ifce.proxyRouter.policy.Load(); pol != nil {
+			for _, rs := range pol.routeSets {
+				if asset := strings.TrimSpace(rs.Asset); asset != "" {
+					seen[asset] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for asset := range seen {
+		out = append(out, asset)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func convertHotExitRouteSets(refs []controlplane.RouteSetRef) ([]ExitRouteSetConfig, error) {
+	out := make([]ExitRouteSetConfig, 0, len(refs))
+	for _, ref := range refs {
+		var watchInterval time.Duration
+		if raw := strings.TrimSpace(ref.WatchInterval); raw != "" {
+			d, err := time.ParseDuration(raw)
+			if err != nil {
+				return nil, fmt.Errorf("route_set %q invalid watch_interval %q: %w", ref.Name, raw, err)
+			}
+			watchInterval = d
+		}
+		var via []netip.Addr
+		if len(ref.Via) > 0 {
+			via = make([]netip.Addr, 0, len(ref.Via))
+			for _, rawIP := range ref.Via {
+				ip, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+				if err != nil {
+					return nil, fmt.Errorf("route_set %q invalid via IP %q: %w", ref.Name, rawIP, err)
+				}
+				via = append(via, ip.Unmap())
+			}
+		}
+		out = append(out, ExitRouteSetConfig{
+			Name:          strings.TrimSpace(ref.Name),
+			Type:          strings.TrimSpace(ref.Type),
+			Path:          strings.TrimSpace(ref.Path),
+			Asset:         strings.TrimSpace(ref.Asset),
+			Countries:     slices.Clone(ref.Countries),
+			Action:        strings.TrimSpace(ref.Action),
+			Via:           via,
+			ExitGroup:     strings.TrimSpace(ref.ExitGroup),
+			WatchInterval: watchInterval,
+			Optional:      ref.Optional,
+		})
+	}
+	return out, nil
+}
+
+func applyProxyRouterHotRouteSets(pr *proxyRouter, refs []controlplane.RouteSetRef) error {
+	sets := make(map[string]proxyRouterRouteSetConfig, len(refs))
+	order := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		name := strings.TrimSpace(ref.Name)
+		if name == "" {
+			return errors.New("proxy_router route_set name is required")
+		}
+		if _, dup := sets[name]; dup {
+			return fmt.Errorf("duplicate proxy_router route_set %q", name)
+		}
+		var watchInterval time.Duration
+		if raw := strings.TrimSpace(ref.WatchInterval); raw != "" {
+			d, err := time.ParseDuration(raw)
+			if err != nil {
+				return fmt.Errorf("proxy_router route_set %q invalid watch_interval %q: %w", name, raw, err)
+			}
+			watchInterval = d
+		}
+		sets[name] = proxyRouterRouteSetConfig{
+			Name:          name,
+			Type:          strings.TrimSpace(ref.Type),
+			Path:          strings.TrimSpace(ref.Path),
+			Asset:         strings.TrimSpace(ref.Asset),
+			Countries:     slices.Clone(ref.Countries),
+			WatchInterval: watchInterval,
+			Optional:      ref.Optional,
+		}
+		order = append(order, name)
+	}
+
+	pr.reloadMu.Lock()
+	defer pr.reloadMu.Unlock()
+	if pr.isClosing() {
+		return nil
+	}
+	oldPol := pr.policy.Load()
+	if oldPol == nil {
+		return nil
+	}
+	newPol := oldPol.cloneForRouteSetRecompile()
+	newPol.routeSets = sets
+	newPol.routeSetOrder = order
+	pr.compilePolicyRouteSets(newPol)
+	if pr.ownsRTReg && pr.rtReg != nil && pr.isStarted() {
+		pr.rtReg.Start(pr.ctx)
+	}
+	pr.policy.Store(newPol)
+	oldPol.releaseRouteSets()
+	return nil
 }
 
 func atomicWriteFileMode(path string, data []byte, mode os.FileMode) error {

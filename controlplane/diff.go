@@ -27,6 +27,7 @@ type TopologyDiff struct {
 	ChangedDomainRoutes     bool              `json:"changed_domain_routes"`
 	ChangedFirewallPolicies []string          `json:"changed_firewall_policies,omitempty"`
 	ChangedProxyRouters     []string          `json:"changed_proxy_routers,omitempty"`
+	ChangedRouteSetSources  []string          `json:"changed_route_set_sources,omitempty"`
 	ChangedPairMTU          bool              `json:"changed_pair_mtu"`
 	ChangedRelayChains      bool              `json:"changed_relay_chains"`
 	AffectedNodes           []string          `json:"affected_nodes"`
@@ -78,6 +79,7 @@ func DiffTopologies(oldTopo, newTopo *Topology, opts CompileOptions) (*TopologyD
 		diff.ChangedDomainRoutes = len(newTopo.DomainRoutes) > 0
 		diff.ChangedFirewallPolicies = sortedMapKeys(newTopo.FirewallPolicies)
 		diff.ChangedProxyRouters = sortedMapKeys(newTopo.ProxyRouters)
+		diff.ChangedRouteSetSources = sortedMapKeys(newTopo.RouteSetSources)
 		diff.ChangedPairMTU = len(newTopo.PairMTU) > 0
 		diff.ChangedRelayChains = len(newTopo.RelayChains) > 0
 	} else {
@@ -89,6 +91,7 @@ func DiffTopologies(oldTopo, newTopo *Topology, opts CompileOptions) (*TopologyD
 		diff.ChangedDomainRoutes = !yamlEqual(oldTopo.DomainRoutes, newTopo.DomainRoutes)
 		diff.ChangedFirewallPolicies = diffMapKeys(oldTopo.FirewallPolicies, newTopo.FirewallPolicies)
 		diff.ChangedProxyRouters = diffMapKeys(oldTopo.ProxyRouters, newTopo.ProxyRouters)
+		diff.ChangedRouteSetSources = diffMapKeys(oldTopo.RouteSetSources, newTopo.RouteSetSources)
 		diff.ChangedPairMTU = !yamlEqual(oldTopo.PairMTU, newTopo.PairMTU)
 		diff.ChangedRelayChains = !yamlEqual(oldTopo.RelayChains, newTopo.RelayChains)
 

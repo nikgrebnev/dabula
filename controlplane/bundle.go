@@ -152,16 +152,19 @@ type TunRoute struct {
 
 // HotConfigPatch carries fields that a running node can reload without restarting.
 type HotConfigPatch struct {
-	Lighthouses      []LighthouseEndpoint `json:"lighthouses,omitempty"`
-	Relays           []string             `json:"relays,omitempty"`
-	Exits            []string             `json:"exits,omitempty"`
-	ExitGroups       map[string]ExitGroup `json:"exit_groups,omitempty"`
-	DefaultExitGroup string               `json:"default_exit_group,omitempty"`
-	DomainRoutes     []DomainRoute        `json:"domain_routes,omitempty"`
-	FirewallInbound  []FirewallRule       `json:"firewall_inbound,omitempty"`
-	FirewallOutbound []FirewallRule       `json:"firewall_outbound,omitempty"`
-	DNSHosts         map[string]string    `json:"dns_hosts,omitempty"`
-	PKIBlocklist     []string             `json:"pki_blocklist,omitempty"`
+	Lighthouses          []LighthouseEndpoint `json:"lighthouses,omitempty"`
+	Relays               []string             `json:"relays,omitempty"`
+	Exits                []string             `json:"exits,omitempty"`
+	ExitGroups           map[string]ExitGroup `json:"exit_groups,omitempty"`
+	DefaultExitGroup     string               `json:"default_exit_group,omitempty"`
+	DefaultAction        string               `json:"default_action,omitempty"`
+	DomainRoutes         []DomainRoute        `json:"domain_routes,omitempty"`
+	RouteSets            []RouteSetRef        `json:"route_sets,omitempty"`
+	ProxyRouterRouteSets []RouteSetRef        `json:"proxy_router_route_sets,omitempty"`
+	FirewallInbound      []FirewallRule       `json:"firewall_inbound,omitempty"`
+	FirewallOutbound     []FirewallRule       `json:"firewall_outbound,omitempty"`
+	DNSHosts             map[string]string    `json:"dns_hosts,omitempty"`
+	PKIBlocklist         []string             `json:"pki_blocklist,omitempty"`
 }
 
 // RestartConfigPatch carries structural settings that require a process restart to apply.

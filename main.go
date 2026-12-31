@@ -2,12 +2,14 @@ package nebula
 
 import (
 	"context"
+	"crypto/ed25519"
 	"fmt"
 	"log/slog"
 	"maps"
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/slackhq/nebula/commands"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/controlplane"
 	"github.com/slackhq/nebula/cpupick"
 	"github.com/slackhq/nebula/noiseutil"
 	"github.com/slackhq/nebula/overlay"
@@ -397,7 +400,38 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 	var ifce *Interface
 	var emitStats func()
 	var routeTableReg *routetable.Registry
+	var blobStore *controlplane.RouteSetBlobStore
+	ownerID := "default"
+	if syncAgentCfg.Enabled && syncAgentCfg.NodeID != "" {
+		ownerID = syncAgentCfg.NodeID
+	}
 	if !configTest {
+		var routeSetStateDir string
+		if syncAgentCfg.StateDir != "" {
+			routeSetStateDir = syncAgentCfg.StateDir
+		} else if vpnPanelCfg.Enabled && vpnPanelCfg.StateDir != "" {
+			routeSetStateDir = vpnPanelCfg.StateDir
+		}
+		if routeSetStateDir != "" {
+			blobStore, err = controlplane.NewRouteSetBlobStore(filepath.Join(routeSetStateDir, "route_sets"))
+			if err != nil {
+				return nil, util.ContextualizeIfNeeded("Failed to initialize route_sets blob store", err)
+			}
+			defer func() {
+				if reterr != nil && blobStore != nil {
+					_ = blobStore.Close()
+				}
+			}()
+			if len(syncAgentCfg.ControlPlanePubKey) == ed25519.PublicKeySize && syncAgentCfg.NetworkID != "" {
+				stale, _, vErr := blobStore.VerifyOfflineOwner(ownerID, syncAgentCfg.ControlPlanePubKey, syncAgentCfg.NetworkID, time.Now())
+				if vErr != nil {
+					l.Warn("Offline route-set cache unavailable; uncached assets enter pending_sync", "owner_id", ownerID, "error", vErr)
+				} else if stale {
+					l.Warn("Offline route-set cache is stale; awaiting control-plane sync", "owner_id", ownerID)
+				}
+			}
+		}
+
 		ifce, err = NewInterface(ctx, ifConfig)
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize interface: %s", err)
@@ -609,8 +643,14 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		mapPushStart:           lightHouse.StartMapPushWorker,
 		exitClientStart:        ifce.exitClient.Start,
 		routeTableRegistry:     routeTableReg,
+		routeSetBlobStore:      blobStore,
+		routeSetOwnerID:        ownerID,
 		hostDNSStart:           hd.Start,
 		hostDNSRestore:         hd.Restore,
+	}
+	if blobStore != nil {
+		ctrl.SetRouteSetResolver(blobStore.ResolverFor(ownerID))
+		ctrl.ReloadRouteSets()
 	}
 	if ifce.phoneRegistry != nil {
 		ctrl.phoneRegistryStart = ifce.phoneRegistry.StartPhoneRegistryWorker

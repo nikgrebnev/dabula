@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -22,12 +23,13 @@ import (
 )
 
 const (
-	adminTokenHeader      = "X-Dabula-Admin-Token"
-	defaultAdminListen    = "127.0.0.1:4299"
-	maxTopologyBodyBytes  = 2 << 20  // 2 MiB
-	maxSmallBodyBytes     = 64 << 10 // 64 KiB
-	fleetOnlineWindow     = 3 * time.Minute
-	uiContentSecurityPol  = "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+	adminTokenHeader               = "X-Dabula-Admin-Token"
+	defaultAdminListen             = "127.0.0.1:4299"
+	maxTopologyBodyBytes           = 2 << 20  // 2 MiB
+	maxSmallBodyBytes              = 64 << 10 // 64 KiB
+	maxRouteSetConcurrentDownloads = 8
+	fleetOnlineWindow              = 3 * time.Minute
+	uiContentSecurityPol           = "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
 )
 
 // ServerConfig configures the Dabula Control Plane HTTP server(s).
@@ -61,6 +63,11 @@ type ServerConfig struct {
 	Validator             ConfigValidator
 	AllowNonLoopbackAdmin bool
 	Now                   func() time.Time
+
+	RouteSetMirrorDir            string
+	RouteSetCredsPath            string
+	RouteSetMirror               *RouteSetMirror
+	AllowLoopbackRouteSetForTest bool
 }
 
 // Server hosts the Admin Web UI, Admin REST API, Mesh Sync endpoints, and an
@@ -75,8 +82,10 @@ type Server struct {
 	validator   ConfigValidator
 	now         func() time.Time
 
-	adminHandler http.Handler
-	renewalSvc   *RenewalService
+	adminHandler   http.Handler
+	renewalSvc     *RenewalService
+	routeSetMirror *RouteSetMirror
+	routeSetSem    chan struct{}
 
 	topoMu  sync.Mutex
 	fleetMu sync.RWMutex
@@ -157,17 +166,42 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		})
 	}
 
+	routeSetMirror := cfg.RouteSetMirror
+	if routeSetMirror == nil {
+		mirrorDir := strings.TrimSpace(cfg.RouteSetMirrorDir)
+		if mirrorDir == "" {
+			mirrorDir = filepath.Join(filepath.Dir(cfg.Store.TopologyPath()), "route_sets_mirror")
+		}
+		var mErr error
+		routeSetMirror, mErr = NewRouteSetMirror(RouteSetMirrorConfig{
+			Store:                cfg.Store,
+			Dir:                  mirrorDir,
+			SigningKey:           privKey,
+			CredsPath:            cfg.RouteSetCredsPath,
+			Now:                  nowFn,
+			AllowLoopbackForTest: cfg.AllowLoopbackRouteSetForTest,
+		})
+		if mErr != nil {
+			return nil, fmt.Errorf("init route set mirror: %w", mErr)
+		}
+		if err := routeSetMirror.EnsureEmptyManifestIfUnpublished(); err != nil {
+			return nil, fmt.Errorf("init empty route set manifest: %w", err)
+		}
+	}
+
 	s := &Server{
-		cfg:         cfg,
-		store:       cfg.Store,
-		signingKey:  privKey,
-		pubKey:      pubKey,
-		adminToken:  adminToken,
-		compileOpts: co,
-		validator:   validator,
-		now:         nowFn,
-		renewalSvc:  renewalSvc,
-		fleet:       make(map[string]*fleetEntry),
+		cfg:            cfg,
+		store:          cfg.Store,
+		signingKey:     privKey,
+		pubKey:         pubKey,
+		adminToken:     adminToken,
+		compileOpts:    co,
+		validator:      validator,
+		now:            nowFn,
+		renewalSvc:     renewalSvc,
+		routeSetMirror: routeSetMirror,
+		routeSetSem:    make(chan struct{}, maxRouteSetConcurrentDownloads),
+		fleet:          make(map[string]*fleetEntry),
 	}
 	s.adminHandler = s.buildAdminHandler()
 	return s, nil
@@ -244,6 +278,8 @@ func (s *Server) buildAdminHandler() http.Handler {
 	adminMux.HandleFunc("GET /api/cp/nodes/{id}/compile", s.handleCompileNode)
 	adminMux.HandleFunc("GET /api/cp/fleet", s.handleGetFleet)
 	adminMux.HandleFunc("POST /api/cp/nodes/{id}/force-rotate", s.handleForceRotate)
+	adminMux.HandleFunc("GET /api/cp/route-sets/status", s.handleGetRouteSetsStatus)
+	adminMux.HandleFunc("POST /api/cp/route-sets/refresh", s.handleRefreshRouteSets)
 	if s.cfg.BootstrapAdminRoutes != nil {
 		s.cfg.BootstrapAdminRoutes(adminMux)
 	}
@@ -252,6 +288,8 @@ func (s *Server) buildAdminHandler() http.Handler {
 	topMux.HandleFunc("GET /{$}", s.handleUI)
 	topMux.HandleFunc("/api/cp/sync/bundle", s.handleSyncBundle)
 	topMux.HandleFunc("/api/cp/sync/ack", s.handleSyncAck)
+	topMux.HandleFunc("/api/cp/sync/route-sets/manifest", s.handleSyncRouteSetManifest)
+	topMux.HandleFunc("/api/cp/sync/route-sets/files/", s.handleSyncRouteSetFile)
 	topMux.HandleFunc("/api/cp/renew/key", s.handleSyncRenewKey)
 	topMux.HandleFunc("/api/cp/renew", s.handleSyncRenew)
 	topMux.Handle("/api/cp/", s.adminAuthMiddleware(adminMux))
@@ -271,6 +309,11 @@ func (s *Server) AdminToken() string {
 // PublicKey returns the Ed25519 public key corresponding to the server's signing key.
 func (s *Server) PublicKey() ed25519.PublicKey {
 	return slices.Clone(s.pubKey)
+}
+
+// RouteSetMirror returns the server's route set mirror instance.
+func (s *Server) RouteSetMirror() *RouteSetMirror {
+	return s.routeSetMirror
 }
 
 // AdminBoundAddr returns the actual bound host:port of the admin listener once started.
@@ -326,6 +369,7 @@ func (s *Server) Start(ctx context.Context) error {
 	doneCh := make(chan struct{})
 	adminSrv := &http.Server{
 		Handler:           s.adminHandler,
+		BaseContext:       func(net.Listener) context.Context { return runCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -354,6 +398,10 @@ func (s *Server) Start(ctx context.Context) error {
 	defer close(doneCh)
 	defer cancel()
 
+	if s.routeSetMirror != nil {
+		s.routeSetMirror.Start(runCtx)
+	}
+
 	errCh := make(chan error, 2)
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -380,7 +428,11 @@ func (s *Server) Start(ctx context.Context) error {
 	case serveErr = <-errCh:
 	}
 
+	cancel()
 	_ = s.shutdownServers()
+	if s.routeSetMirror != nil {
+		s.routeSetMirror.Stop()
+	}
 	wg.Wait()
 	return serveErr
 }
@@ -397,6 +449,9 @@ func (s *Server) shutdownServers() error {
 		if adminSrv != nil {
 			if err := adminSrv.Shutdown(shutCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errs = append(errs, err)
+				if closeErr := adminSrv.Close(); closeErr != nil && !errors.Is(closeErr, http.ErrServerClosed) {
+					errs = append(errs, closeErr)
+				}
 			}
 		}
 		if bootSrv != nil {

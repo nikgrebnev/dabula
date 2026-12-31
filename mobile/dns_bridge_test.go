@@ -377,15 +377,10 @@ func TestMobileDNSBridge_DomainRoutesHotReloadAndDynamicSplitInjection(t *testin
 	require.Error(t, m.SetDomainRoutes("net-a", `[{"pattern":"self.example.org","exit_ip":"10.42.0.2"}]`))
 	require.Error(t, m.SetDomainRoutes("net-a", `{bad`))
 	require.Error(t, m.UpdateMeshHosts("net-a", `{"bad":"not-an-ip"}`))
-	require.Error(t, m.UpdateExitGroups("net-a", `{"eu":[]}`))
 
-	// Hot-reload exit groups & domain routes.
-	require.NoError(t, m.UpdateExitGroups("net-a", `{"eu":["10.42.0.50","10.42.0.51"]}`))
-	require.NoError(t, m.SetDomainRoutes("net-a", `[
-		{"pattern":"*.example.org","exit_group":"eu"},
-		{"pattern":"direct.example.net","action":"direct"},
-		{"pattern":"pinned.example.com","exit_ip":"10.42.0.60"}
-	]`))
+	// Empty exit_group (e.g. self-filtered) is accepted and fails closed with SERVFAIL at query time.
+	require.NoError(t, m.UpdateExitGroups("net-a", `{"eu":[]}`))
+	require.NoError(t, m.SetDomainRoutes("net-a", `[{"pattern":"*.example.org","exit_group":"eu"}]`))
 
 	queryAndWait := func(qname string, id uint16) *dns.Msg {
 		t.Helper()
@@ -402,6 +397,20 @@ func TestMobileDNSBridge_DomainRoutesHotReloadAndDynamicSplitInjection(t *testin
 			return nil
 		}
 	}
+
+	rEmpty := queryAndWait("sub.example.org", 99)
+	assert.Equal(t, dns.RcodeServerFailure, rEmpty.Rcode)
+	exMu.Lock()
+	assert.Empty(t, exCalls, "empty exit_group must fail closed without calling upstream")
+	exMu.Unlock()
+
+	// Hot-reload exit groups & domain routes.
+	require.NoError(t, m.UpdateExitGroups("net-a", `{"eu":["10.42.0.50","10.42.0.51"]}`))
+	require.NoError(t, m.SetDomainRoutes("net-a", `[
+		{"pattern":"*.example.org","exit_group":"eu"},
+		{"pattern":"direct.example.net","action":"direct"},
+		{"pattern":"pinned.example.com","exit_ip":"10.42.0.60"}
+	]`))
 
 	// 1. exit_group route -> targetExit 10.42.0.50 & dynamic split route Via 10.42.0.50.
 	r1 := queryAndWait("sub.example.org", 1)

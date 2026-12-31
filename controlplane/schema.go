@@ -6,6 +6,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -43,9 +44,41 @@ type Topology struct {
 	DomainRoutes     []DomainRoute                 `yaml:"domain_routes,omitempty" json:"domain_routes,omitempty"`
 	FirewallPolicies map[string]FirewallPolicy     `yaml:"firewall_policies,omitempty" json:"firewall_policies,omitempty"`
 	ProxyRouters     map[string]ProxyRouterProfile `yaml:"proxy_routers,omitempty" json:"proxy_routers,omitempty"`
+	RouteSetSources  map[string]RouteSetSourceSpec `yaml:"route_set_sources,omitempty" json:"route_set_sources,omitempty"`
 	PairMTU          []PairMTUSpec                 `yaml:"pair_mtu,omitempty" json:"pair_mtu,omitempty"`
 	RelayChains      [][]string                    `yaml:"relay_chains,omitempty" json:"relay_chains,omitempty"`
 	Nodes            []NodeSpec                    `yaml:"nodes" json:"nodes"`
+}
+
+// RouteSetSourceSpec declares a control-plane-managed CIDR list or MMDB asset source.
+// Raw secrets must never appear in URL; use URLEnv / AuthEnv or a control-plane credentials file.
+type RouteSetSourceSpec struct {
+	Name            string   `yaml:"name,omitempty" json:"name,omitempty"`
+	Type            string   `yaml:"type" json:"type"`
+	URL             string   `yaml:"url,omitempty" json:"url,omitempty"`
+	URLEnv          string   `yaml:"url_env,omitempty" json:"url_env,omitempty"`
+	AuthEnv         string   `yaml:"auth_env,omitempty" json:"auth_env,omitempty"`
+	Format          string   `yaml:"format,omitempty" json:"format,omitempty"`
+	ArchiveMember   string   `yaml:"archive_member,omitempty" json:"archive_member,omitempty"`
+	RefreshInterval string   `yaml:"refresh_interval,omitempty" json:"refresh_interval,omitempty"`
+	MinPrefixes     int      `yaml:"min_prefixes,omitempty" json:"min_prefixes,omitempty"`
+	MaxPrefixes     int      `yaml:"max_prefixes,omitempty" json:"max_prefixes,omitempty"`
+	MustMatch       []string `yaml:"must_match,omitempty" json:"must_match,omitempty"`
+	MustNotMatch    []string `yaml:"must_not_match,omitempty" json:"must_not_match,omitempty"`
+}
+
+// RouteSetRef attaches a local file or control-plane asset route set to exit_client or proxy_router.
+type RouteSetRef struct {
+	Name          string   `yaml:"name" json:"name"`
+	Type          string   `yaml:"type" json:"type"`
+	Path          string   `yaml:"path,omitempty" json:"path,omitempty"`
+	Asset         string   `yaml:"asset,omitempty" json:"asset,omitempty"`
+	Countries     []string `yaml:"countries,omitempty" json:"countries,omitempty"`
+	Action        string   `yaml:"action,omitempty" json:"action,omitempty"`
+	Via           []string `yaml:"via,omitempty" json:"via,omitempty"`
+	ExitGroup     string   `yaml:"exit_group,omitempty" json:"exit_group,omitempty"`
+	WatchInterval string   `yaml:"watch_interval,omitempty" json:"watch_interval,omitempty"`
+	Optional      bool     `yaml:"optional,omitempty" json:"optional,omitempty"`
 }
 
 // NetworkConfig defines fleet-wide network addressing, PKI, isolation, and endpoints.
@@ -248,6 +281,7 @@ type ProxyRouterProfile struct {
 	AllowCIDRs      []string                 `yaml:"allow_cidrs,omitempty" json:"allow_cidrs,omitempty"`
 	DenyCIDRs       *[]string                `yaml:"deny_cidrs,omitempty" json:"deny_cidrs,omitempty"`
 	Pools           map[string]ProxyPoolSpec `yaml:"pools,omitempty" json:"pools,omitempty"`
+	RouteSets       []RouteSetRef            `yaml:"route_sets,omitempty" json:"route_sets,omitempty"`
 	Listeners       []ProxyListenerSpec      `yaml:"listeners,omitempty" json:"listeners,omitempty"`
 }
 
@@ -269,11 +303,14 @@ type ProxyListenerSpec struct {
 	Rules         []ProxyDomainRule `yaml:"rules,omitempty" json:"rules,omitempty"`
 }
 
-// ProxyDomainRule maps domain suffixes to a named pool or action ("direct" / "deny").
+// ProxyDomainRule maps domains, CIDRs, or route sets to a named pool or action ("direct" / "deny").
 type ProxyDomainRule struct {
-	Pool    string   `yaml:"pool,omitempty" json:"pool,omitempty"`
-	Action  string   `yaml:"action,omitempty" json:"action,omitempty"`
-	Domains []string `yaml:"domains" json:"domains"`
+	Pool            string   `yaml:"pool,omitempty" json:"pool,omitempty"`
+	Action          string   `yaml:"action,omitempty" json:"action,omitempty"`
+	Domains         []string `yaml:"domains,omitempty" json:"domains,omitempty"`
+	CIDRs           []string `yaml:"cidrs,omitempty" json:"cidrs,omitempty"`
+	RouteSets       []string `yaml:"route_sets,omitempty" json:"route_sets,omitempty"`
+	MatchResolvedIP bool     `yaml:"match_resolved_ip,omitempty" json:"match_resolved_ip,omitempty"`
 }
 
 // PairMTUSpec specifies a symmetric /32 TUN route MTU override between two nodes.
@@ -331,6 +368,8 @@ type SplitRouteSpec struct {
 // ExitClientSpec configures client-side Active-Standby exit routing.
 type ExitClientSpec struct {
 	DefaultEnabled        *bool            `yaml:"default_enabled,omitempty" json:"default_enabled,omitempty"`
+	DefaultAction         string           `yaml:"default_action,omitempty" json:"default_action,omitempty"`
+	DirectMode            string           `yaml:"direct_mode,omitempty" json:"direct_mode,omitempty"`
 	ExitGroup             string           `yaml:"exit_group,omitempty" json:"exit_group,omitempty"`
 	Exits                 []string         `yaml:"exits,omitempty" json:"exits,omitempty"`
 	PinManualExit         *bool            `yaml:"pin_manual_exit,omitempty" json:"pin_manual_exit,omitempty"`
@@ -341,6 +380,7 @@ type ExitClientSpec struct {
 	StandbyWarmupInterval string           `yaml:"standby_warmup_interval,omitempty" json:"standby_warmup_interval,omitempty"`
 	StandbyWarmupCount    int              `yaml:"standby_warmup_count,omitempty" json:"standby_warmup_count,omitempty"`
 	SplitRoutes           []SplitRouteSpec `yaml:"split_routes,omitempty" json:"split_routes,omitempty"`
+	RouteSets             []RouteSetRef    `yaml:"route_sets,omitempty" json:"route_sets,omitempty"`
 }
 
 // VPNPanelSpec configures the local loopback web control panel.
@@ -834,6 +874,16 @@ func (t *Topology) Validate() error {
 			if _, ok := t.ResolveNodeIP(dr.ExitIP); !ok {
 				return fmt.Errorf("%s.exit_ip %q does not resolve to a valid node ID or IP", prefix, dr.ExitIP)
 			}
+		}
+	}
+
+	// Validate route_set_sources before proxy_routers and node exit_client references.
+	for srcName, src := range t.RouteSetSources {
+		if strings.TrimSpace(srcName) == "" {
+			return errors.New("route_set_sources contains an empty source name")
+		}
+		if err := validateRouteSetSource(srcName, &src); err != nil {
+			return err
 		}
 	}
 
@@ -1515,6 +1565,17 @@ func (t *Topology) validateProxyRouter(prefix string, pr *ProxyRouterProfile) er
 			}
 		}
 	}
+	definedRouteSets := make(map[string]struct{}, len(pr.RouteSets))
+	for i, rs := range pr.RouteSets {
+		rsPrefix := fmt.Sprintf("%s.route_sets[%d]", prefix, i)
+		if err := t.validateRouteSetRef(rsPrefix, &rs, false); err != nil {
+			return err
+		}
+		if _, dup := definedRouteSets[rs.Name]; dup {
+			return fmt.Errorf("%s: duplicate route_set name %q", rsPrefix, rs.Name)
+		}
+		definedRouteSets[rs.Name] = struct{}{}
+	}
 	if len(pr.Listeners) == 0 {
 		return fmt.Errorf("%s.listeners must not be empty", prefix)
 	}
@@ -1555,8 +1616,31 @@ func (t *Topology) validateProxyRouter(prefix string, pr *ProxyRouterProfile) er
 			} else if rule.Action != "direct" && rule.Action != "deny" {
 				return fmt.Errorf("%s.action %q must be \"direct\" or \"deny\"", rPrefix, rule.Action)
 			}
-			if len(rule.Domains) == 0 {
-				return fmt.Errorf("%s.domains must not be empty", rPrefix)
+			hasDomains := len(rule.Domains) > 0
+			hasCIDRs := len(rule.CIDRs) > 0
+			hasRouteSets := len(rule.RouteSets) > 0
+			if !hasDomains && !hasCIDRs && !hasRouteSets {
+				return fmt.Errorf("%s: must specify domains, cidrs, or route_sets", rPrefix)
+			}
+			if hasDomains && (hasCIDRs || hasRouteSets) {
+				return fmt.Errorf("%s: domains cannot be combined with cidrs or route_sets", rPrefix)
+			}
+			if hasDomains && rule.MatchResolvedIP {
+				return fmt.Errorf("%s: match_resolved_ip is not allowed with domains", rPrefix)
+			}
+			if hasCIDRs {
+				if err := validatePrefixList(rPrefix+".cidrs", rule.CIDRs); err != nil {
+					return err
+				}
+			}
+			for rsi, rsName := range rule.RouteSets {
+				name := strings.TrimSpace(rsName)
+				if name == "" {
+					return fmt.Errorf("%s.route_sets[%d] must not be empty", rPrefix, rsi)
+				}
+				if _, ok := definedRouteSets[name]; !ok {
+					return fmt.Errorf("%s.route_sets[%d] references unknown route_set %q", rPrefix, rsi, name)
+				}
 			}
 		}
 	}
@@ -1568,6 +1652,15 @@ func (t *Topology) validateExitClientForNode(nodeID string, ec *ExitClientSpec) 
 		return nil
 	}
 	prefix := fmt.Sprintf("node %q exit_client", nodeID)
+	if ec.DefaultEnabled != nil && ec.DefaultAction != "" {
+		return fmt.Errorf("%s: default_enabled and default_action are mutually exclusive", prefix)
+	}
+	if ec.DefaultAction != "" && ec.DefaultAction != "exit" && ec.DefaultAction != "direct" && ec.DefaultAction != "drop" {
+		return fmt.Errorf("%s.default_action %q must be \"exit\", \"direct\", or \"drop\"", prefix, ec.DefaultAction)
+	}
+	if ec.DirectMode != "" && ec.DirectMode != "userspace" && ec.DirectMode != "os" {
+		return fmt.Errorf("%s.direct_mode %q must be \"userspace\" or \"os\"", prefix, ec.DirectMode)
+	}
 	if ec.FailoverThreshold < 0 {
 		return fmt.Errorf("%s.failover_threshold must be >= 0, got %d", prefix, ec.FailoverThreshold)
 	}
@@ -1608,6 +1701,139 @@ func (t *Topology) validateExitClientForNode(nodeID string, ec *ExitClientSpec) 
 				return fmt.Errorf("%s.via %q does not resolve to a valid node ID or IP", srPrefix, sr.Via)
 			}
 		}
+	}
+	seenRS := make(map[string]struct{}, len(ec.RouteSets))
+	for i, rs := range ec.RouteSets {
+		rsPrefix := fmt.Sprintf("%s.route_sets[%d]", prefix, i)
+		if err := t.validateRouteSetRef(rsPrefix, &rs, true); err != nil {
+			return err
+		}
+		if _, dup := seenRS[rs.Name]; dup {
+			return fmt.Errorf("%s: duplicate route_set name %q", rsPrefix, rs.Name)
+		}
+		seenRS[rs.Name] = struct{}{}
+	}
+	return nil
+}
+
+var secretRouteSetQueryKeys = map[string]struct{}{
+	"license_key": {},
+	"token":       {},
+	"key":         {},
+	"password":    {},
+	"secret":      {},
+}
+
+func validateRouteSetSource(name string, src *RouteSetSourceSpec) error {
+	prefix := fmt.Sprintf("route_set_sources.%s", name)
+	if !IsValidRouteSetAssetName(name) {
+		return fmt.Errorf("%s: invalid route_set_sources name %q", prefix, name)
+	}
+	if src.Name != "" && src.Name != name {
+		return fmt.Errorf("%s.name %q does not match map key %q", prefix, src.Name, name)
+	}
+	if src.Type != "cidr" && src.Type != "mmdb" {
+		return fmt.Errorf("%s.type %q must be \"cidr\" or \"mmdb\"", prefix, src.Type)
+	}
+	rawURL := strings.TrimSpace(src.URL)
+	hasURL := rawURL != ""
+	hasURLEnv := strings.TrimSpace(src.URLEnv) != ""
+	if !hasURL && !hasURLEnv {
+		return fmt.Errorf("%s: must specify url or url_env", prefix)
+	}
+	if hasURL {
+		u, err := url.Parse(rawURL)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return fmt.Errorf("%s.url %q is not a valid URL", prefix, src.URL)
+		}
+		if u.User != nil {
+			return fmt.Errorf("%s.url must not embed userinfo credentials; use url_env or auth_env", prefix)
+		}
+		for qk := range u.Query() {
+			if _, bad := secretRouteSetQueryKeys[strings.ToLower(strings.TrimSpace(qk))]; bad {
+				return fmt.Errorf("%s.url must not embed secret query parameter %q; use url_env or auth_env", prefix, qk)
+			}
+		}
+	}
+	if src.Format != "" && src.Format != "raw" && src.Format != "gz" && src.Format != "tar.gz" {
+		return fmt.Errorf("%s.format %q must be \"raw\", \"gz\", or \"tar.gz\"", prefix, src.Format)
+	}
+	if src.RefreshInterval != "" {
+		if err := validatePosDuration(prefix+".refresh_interval", src.RefreshInterval); err != nil {
+			return err
+		}
+	}
+	if src.MinPrefixes < 0 {
+		return fmt.Errorf("%s.min_prefixes must be >= 0, got %d", prefix, src.MinPrefixes)
+	}
+	if src.MaxPrefixes < 0 {
+		return fmt.Errorf("%s.max_prefixes must be >= 0, got %d", prefix, src.MaxPrefixes)
+	}
+	if src.MinPrefixes > 0 && src.MaxPrefixes > 0 && src.MinPrefixes > src.MaxPrefixes {
+		return fmt.Errorf("%s: min_prefixes (%d) > max_prefixes (%d)", prefix, src.MinPrefixes, src.MaxPrefixes)
+	}
+	return nil
+}
+
+func (t *Topology) validateRouteSetRef(prefix string, rs *RouteSetRef, forExitClient bool) error {
+	if strings.TrimSpace(rs.Name) == "" {
+		return fmt.Errorf("%s.name is required", prefix)
+	}
+	if rs.Type != "cidr" && rs.Type != "mmdb" {
+		return fmt.Errorf("%s.type %q must be \"cidr\" or \"mmdb\"", prefix, rs.Type)
+	}
+	hasPath := strings.TrimSpace(rs.Path) != ""
+	hasAsset := strings.TrimSpace(rs.Asset) != ""
+	if hasPath == hasAsset {
+		return fmt.Errorf("%s: specify exactly one of path or asset", prefix)
+	}
+	if hasAsset {
+		src, ok := t.RouteSetSources[rs.Asset]
+		if !ok {
+			return fmt.Errorf("%s.asset references unknown route_set_source %q", prefix, rs.Asset)
+		}
+		if src.Type != rs.Type {
+			return fmt.Errorf("%s.type %q does not match route_set_sources.%s.type %q", prefix, rs.Type, rs.Asset, src.Type)
+		}
+	}
+	if rs.Type == "mmdb" && len(rs.Countries) == 0 {
+		return fmt.Errorf("%s.countries is required for type \"mmdb\"", prefix)
+	}
+	if rs.Type == "cidr" && len(rs.Countries) > 0 {
+		return fmt.Errorf("%s.countries is not allowed for type \"cidr\"", prefix)
+	}
+	if rs.WatchInterval != "" {
+		if err := validateNonNegDuration(prefix+".watch_interval", rs.WatchInterval); err != nil {
+			return err
+		}
+	}
+	if !forExitClient {
+		if rs.Action != "" || len(rs.Via) > 0 || rs.ExitGroup != "" {
+			return fmt.Errorf("%s: action, via, and exit_group are only valid on exit_client.route_sets", prefix)
+		}
+		return nil
+	}
+	switch rs.Action {
+	case "direct", "drop":
+		if len(rs.Via) > 0 || strings.TrimSpace(rs.ExitGroup) != "" {
+			return fmt.Errorf("%s: via and exit_group are only valid when action is \"via\"", prefix)
+		}
+	case "via":
+		if (len(rs.Via) > 0) == (strings.TrimSpace(rs.ExitGroup) != "") {
+			return fmt.Errorf("%s: action \"via\" requires exactly one of via or exit_group", prefix)
+		}
+		if strings.TrimSpace(rs.ExitGroup) != "" {
+			if _, ok := t.ExitGroups[rs.ExitGroup]; !ok {
+				return fmt.Errorf("%s.exit_group references unknown exit_group %q", prefix, rs.ExitGroup)
+			}
+		}
+		for i, ref := range rs.Via {
+			if _, ok := t.ResolveNodeIP(ref); !ok {
+				return fmt.Errorf("%s.via[%d] %q does not resolve to a valid node ID or IP", prefix, i, ref)
+			}
+		}
+	default:
+		return fmt.Errorf("%s.action %q must be \"direct\", \"drop\", or \"via\"", prefix, rs.Action)
 	}
 	return nil
 }

@@ -230,7 +230,7 @@ func parseMeshDNSHosts(c *config.C) (map[string][]netip.Addr, error) {
 		if host == "" || !isValidHostLabelSet(host) {
 			return nil, fmt.Errorf("mesh_dns.hosts: invalid host name %q", k)
 		}
-		addrs, err := parseMeshDNSAddrValue(fmt.Sprintf("mesh_dns.hosts.%s", k), v, true)
+		addrs, err := parseMeshDNSAddrValue(fmt.Sprintf("mesh_dns.hosts.%s", k), v, true, false)
 		if err != nil {
 			return nil, err
 		}
@@ -254,7 +254,7 @@ func parseMeshDNSExitGroups(c *config.C) (map[string][]netip.Addr, error) {
 		if name == "" {
 			return nil, errors.New("mesh_dns.exit_groups: group name must not be empty")
 		}
-		addrs, err := parseMeshDNSAddrValue(fmt.Sprintf("mesh_dns.exit_groups.%s", k), v, false)
+		addrs, err := parseMeshDNSAddrValue(fmt.Sprintf("mesh_dns.exit_groups.%s", k), v, false, true)
 		if err != nil {
 			return nil, err
 		}
@@ -263,7 +263,7 @@ func parseMeshDNSExitGroups(c *config.C) (map[string][]netip.Addr, error) {
 	return out, nil
 }
 
-func parseMeshDNSAddrValue(field string, raw any, allowSingle bool) ([]netip.Addr, error) {
+func parseMeshDNSAddrValue(field string, raw any, allowSingle bool, allowEmpty bool) ([]netip.Addr, error) {
 	var rawStrs []string
 	switch v := raw.(type) {
 	case string:
@@ -285,10 +285,18 @@ func parseMeshDNSAddrValue(field string, raw any, allowSingle bool) ([]netip.Add
 			}
 			rawStrs[i] = s
 		}
+	case nil:
+		if allowEmpty {
+			return []netip.Addr{}, nil
+		}
+		return nil, fmt.Errorf("%s must be an IP list, got nil", field)
 	default:
 		return nil, fmt.Errorf("%s must be an IP list, got %T", field, raw)
 	}
 	if len(rawStrs) == 0 {
+		if allowEmpty {
+			return []netip.Addr{}, nil
+		}
 		return nil, fmt.Errorf("%s must contain at least one IP address", field)
 	}
 	out := make([]netip.Addr, 0, len(rawStrs))
@@ -473,9 +481,6 @@ func validateAndNormalizeExitGroups(in map[string][]netip.Addr) (map[string][]ne
 		if name == "" {
 			return nil, errors.New("mesh_dns.exit_groups: group name must not be empty")
 		}
-		if len(rawAddrs) == 0 {
-			return nil, fmt.Errorf("mesh_dns.exit_groups.%s must contain at least one IP address", name)
-		}
 		valid := make([]netip.Addr, 0, len(rawAddrs))
 		for i, ip := range rawAddrs {
 			if !ip.IsValid() || ip.IsUnspecified() || ip.Is4In6() {
@@ -517,9 +522,10 @@ func normalizeExitGroups(in map[string][]netip.Addr) map[string][]netip.Addr {
 			continue
 		}
 		valid := filterValidAddrs(rawAddrs)
-		if len(valid) > 0 {
-			out[name] = valid
+		if valid == nil {
+			valid = []netip.Addr{}
 		}
+		out[name] = valid
 	}
 	return out
 }
@@ -575,7 +581,7 @@ func validateAndCompileDomainRoute(r MeshDomainRoute, exitGroups map[string][]ne
 			return compiledDomainRoute{}, MeshDomainRoute{}, fmt.Errorf("pattern %q requires exit_group, exit_ip, or action=direct", r.Pattern)
 		}
 		if group != "" {
-			if len(exitGroups[group]) == 0 {
+			if _, ok := exitGroups[group]; !ok {
 				return compiledDomainRoute{}, MeshDomainRoute{}, fmt.Errorf("pattern %q references unknown exit_group %q", r.Pattern, group)
 			}
 		}

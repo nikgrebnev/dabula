@@ -382,10 +382,11 @@ type exitClient struct {
 	directSuppressed    bool
 	blockingRouteSets   []string
 
-	rtReg         *routetable.Registry
-	ownsRTReg     bool
-	assetResolver func(assetID string) (string, bool)
-	onRouteChange func()
+	rtReg            *routetable.Registry
+	ownsRTReg        bool
+	assetResolver    func(assetID string) (string, bool)
+	onRouteChange    func()
+	onConfigReloaded func()
 
 	started    bool
 	closed     bool
@@ -2653,6 +2654,17 @@ func (ec *exitClient) SetOnChange(fn func()) {
 	ec.mu.Unlock()
 }
 
+// SetOnConfigReloaded registers a notification callback invoked outside locks
+// after ReloadConfig successfully applies an updated exit_client configuration.
+func (ec *exitClient) SetOnConfigReloaded(fn func()) {
+	if ec == nil {
+		return
+	}
+	ec.mu.Lock()
+	ec.onConfigReloaded = fn
+	ec.mu.Unlock()
+}
+
 // SetPinnedViaIPs configures /32 or /128 pinned via entries in Layer 3 staticTable.
 func (ec *exitClient) SetPinnedViaIPs(ips []netip.Addr) {
 	if ec == nil {
@@ -3219,6 +3231,12 @@ func (ec *exitClient) ReloadConfig(c *config.C, r *config.Reload) {
 		"splitRoutes", len(cfg.SplitRoutes),
 		"routeSets", len(cfg.RouteSets),
 	)
+	ec.mu.Lock()
+	onConfigReloaded := ec.onConfigReloaded
+	ec.mu.Unlock()
+	if onConfigReloaded != nil {
+		onConfigReloaded()
+	}
 }
 
 // probeInterfacePeerHealth inspects HostMap, path_probe, and bulk_probe state
