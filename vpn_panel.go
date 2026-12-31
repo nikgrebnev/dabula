@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/overlay"
 )
 
 const (
@@ -42,15 +43,28 @@ type vpnPanelPeerSummary struct {
 	BulkCut int `json:"bulkCut"`
 }
 
+type vpnPanelRouteSetSummary struct {
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Action   string `json:"action"`
+	Loaded   bool   `json:"loaded"`
+	Optional bool   `json:"optional,omitempty"`
+}
+
 type vpnPanelExitClient struct {
-	DefaultEnabled   bool           `json:"defaultEnabled"`
-	ActiveExit       string         `json:"activeExit,omitempty"`
-	Exits            []string       `json:"exits"`
-	AutoFailover     bool           `json:"autoFailover"`
-	AutoFailback     bool           `json:"autoFailback"`
-	LastSwitchReason string         `json:"lastSwitchReason,omitempty"`
-	LastSwitchAt     string         `json:"lastSwitchAt,omitempty"`
-	AvailableExits   []ExitNodeView `json:"availableExits"`
+	DefaultEnabled    bool                      `json:"defaultEnabled"`
+	DefaultAction     string                    `json:"default_action"`
+	ActiveExit        string                    `json:"activeExit,omitempty"`
+	Exits             []string                  `json:"exits"`
+	AutoFailover      bool                      `json:"autoFailover"`
+	AutoFailback      bool                      `json:"autoFailback"`
+	LastSwitchReason  string                    `json:"lastSwitchReason,omitempty"`
+	LastSwitchAt      string                    `json:"lastSwitchAt,omitempty"`
+	AvailableExits    []ExitNodeView            `json:"availableExits"`
+	RouteSets         []vpnPanelRouteSetSummary `json:"route_sets"`
+	PendingSync       bool                      `json:"pending_sync"`
+	DirectSuppressed  bool                      `json:"direct_suppressed"`
+	BlockingRouteSets []string                  `json:"blocking_route_sets"`
 }
 
 type vpnPanelPeerView struct {
@@ -143,17 +157,20 @@ type vpnPanelState struct {
 }
 
 type vpnPanelUpdateRequest struct {
-	AlwaysOn       *bool     `json:"alwaysOn,omitempty"`
-	DefaultEnabled *bool     `json:"defaultEnabled,omitempty"`
-	Exits          *[]string `json:"exits,omitempty"`
-	ActiveExit     *string   `json:"activeExit,omitempty"`
-	AutoFailover   *bool     `json:"autoFailover,omitempty"`
-	AutoFailback   *bool     `json:"autoFailback,omitempty"`
-	Killswitch     *bool     `json:"killswitch,omitempty"`
-	BlockIPv6      *bool     `json:"blockIPv6,omitempty"`
-	ManageDNS      *bool     `json:"manageDNS,omitempty"`
-	DNSServers     *[]string `json:"dnsServers,omitempty"`
-	BypassCIDRs    *[]string `json:"bypassCIDRs,omitempty"`
+	AlwaysOn            *bool     `json:"alwaysOn,omitempty"`
+	DefaultEnabled      *bool     `json:"defaultEnabled,omitempty"`
+	DefaultEnabledSnake *bool     `json:"default_enabled,omitempty"`
+	DefaultAction       *string   `json:"defaultAction,omitempty"`
+	DefaultActionSnake  *string   `json:"default_action,omitempty"`
+	Exits               *[]string `json:"exits,omitempty"`
+	ActiveExit          *string   `json:"activeExit,omitempty"`
+	AutoFailover        *bool     `json:"autoFailover,omitempty"`
+	AutoFailback        *bool     `json:"autoFailback,omitempty"`
+	Killswitch          *bool     `json:"killswitch,omitempty"`
+	BlockIPv6           *bool     `json:"blockIPv6,omitempty"`
+	ManageDNS           *bool     `json:"manageDNS,omitempty"`
+	DNSServers          *[]string `json:"dnsServers,omitempty"`
+	BypassCIDRs         *[]string `json:"bypassCIDRs,omitempty"`
 }
 
 // vpnPanelDesiredState is atomically persisted to <state_dir>/desired.json so
@@ -162,6 +179,7 @@ type vpnPanelUpdateRequest struct {
 type vpnPanelDesiredState struct {
 	AlwaysOn       bool             `json:"alwaysOn"`
 	DefaultEnabled bool             `json:"defaultEnabled"`
+	DefaultAction  string           `json:"defaultAction,omitempty"`
 	Exits          []string         `json:"exits"`
 	ActiveExit     string           `json:"activeExit,omitempty"`
 	AutoFailover   bool             `json:"autoFailover"`
@@ -201,10 +219,12 @@ type vpnPanel struct {
 	driver    vpnOSDriver
 	csrfToken string
 
-	applyMu sync.Mutex
+	applyMu            sync.Mutex
+	lastAppliedExitGen uint64
 
 	startupRecovered   bool
 	netChangeCh        chan struct{}
+	onChangeCh         chan struct{}
 	netChangeDebounce  time.Duration
 	gwPollInterval     time.Duration
 	onNetworkReapplied func()
@@ -221,6 +241,7 @@ type vpnPanel struct {
 	bypassCIDRs       []netip.Prefix
 	lastAppliedGW     string
 	lastAppliedIface  string
+	osActive          bool
 	pendingNetReapply bool
 	srv               *http.Server
 	boundAddr         string
@@ -262,6 +283,7 @@ func newVpnPanelFromConfig(ctx context.Context, l *slog.Logger, c *config.C, ctr
 		bypassCIDRs:       slices.Clone(cfg.BypassCIDRs),
 		stopCh:            make(chan struct{}),
 		netChangeCh:       make(chan struct{}, 1),
+		onChangeCh:        make(chan struct{}, 1),
 		netChangeDebounce: defaultVpnNetChangeDebounce,
 		gwPollInterval:    defaultVpnGWPollInterval,
 	}
@@ -358,9 +380,21 @@ func (p *vpnPanel) Start() {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	p.srv = srv
-	p.wg.Add(3)
+	if p.onChangeCh == nil {
+		p.onChangeCh = make(chan struct{}, 1)
+	}
+	ec := p.exitClient()
+	wgCount := 3
+	if ec != nil {
+		wgCount = 4
+	}
+	p.wg.Add(wgCount)
 	p.mu.Unlock()
 
+	if ec != nil {
+		ec.SetOnChange(p.onExitClientChange)
+		go p.onChangeLoop()
+	}
 	go func() {
 		defer p.wg.Done()
 		p.l.Info("VPN control panel listening", "url", "http://"+p.boundAddr)
@@ -409,8 +443,13 @@ func (p *vpnPanel) Close() error {
 		return nil
 	}
 	p.closed = true
-	close(p.stopCh)
 	p.mu.Unlock()
+
+	if ec := p.exitClient(); ec != nil {
+		ec.SetOnChange(nil)
+	}
+
+	close(p.stopCh)
 
 	p.shutdownHTTP()
 	p.wg.Wait()
@@ -433,10 +472,70 @@ func (p *vpnPanel) Close() error {
 		)
 		return nil
 	}
+	p.mu.Lock()
+	p.osActive = false
+	p.pendingNetReapply = false
+	p.mu.Unlock()
 	if p.driver != nil {
 		return p.driver.Restore()
 	}
 	return nil
+}
+
+func (p *vpnPanel) onExitClientChange() {
+	if p == nil || p.onChangeCh == nil {
+		return
+	}
+	select {
+	case p.onChangeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (p *vpnPanel) onChangeLoop() {
+	defer p.wg.Done()
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-p.stopCh:
+			return
+		case <-p.onChangeCh:
+			p.refreshOSOnExitChange()
+		}
+	}
+}
+
+func (p *vpnPanel) refreshOSOnExitChange() {
+	ec := p.exitClient()
+	if ec == nil {
+		return
+	}
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+
+	p.mu.Lock()
+	if p.closed || (!p.osActive && !p.pendingNetReapply) {
+		p.mu.Unlock()
+		return
+	}
+	ks, v6, mdns := p.killswitch, p.blockIPv6, p.manageDNS
+	dns, bypass := slices.Clone(p.dnsServers), slices.Clone(p.bypassCIDRs)
+	p.mu.Unlock()
+
+	snap := ec.Snapshot(time.Now())
+	if snap.Gen <= p.lastAppliedExitGen {
+		return
+	}
+	applyReq := p.buildOSApplyRequest(snap, ks, v6, mdns, dns, bypass)
+	if err := p.applyOS(applyReq); err != nil {
+		p.mu.Lock()
+		p.pendingNetReapply = true
+		p.mu.Unlock()
+		p.l.Warn("Failed to refresh vpn_panel OS routes/PF after exit_client change", "error", err)
+		return
+	}
+	p.lastAppliedExitGen = snap.Gen
 }
 
 // OnNetworkChange signals the panel that host network interfaces or routes
@@ -497,7 +596,7 @@ func (p *vpnPanel) drainNetChangeCh() {
 
 func (p *vpnPanel) isOSProtectionActive() bool {
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || (!p.osActive && !p.pendingNetReapply) {
 		p.mu.Unlock()
 		return false
 	}
@@ -508,7 +607,7 @@ func (p *vpnPanel) isOSProtectionActive() bool {
 	}
 	if ec := p.exitClient(); ec != nil {
 		snap := ec.Snapshot(time.Now())
-		if snap.DefaultEnabled || len(snap.SplitRoutes) > 0 {
+		if isDefaultActionActive(snap.DefaultAction) || len(snap.SplitRoutes) > 0 || len(snap.RouteSets) > 0 {
 			return true
 		}
 	}
@@ -576,7 +675,7 @@ func (p *vpnPanel) reapplyOSOnNetworkChange() bool {
 	defer p.applyMu.Unlock()
 
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || (!p.osActive && !p.pendingNetReapply) {
 		p.mu.Unlock()
 		return false
 	}
@@ -595,7 +694,7 @@ func (p *vpnPanel) reapplyOSOnNetworkChange() bool {
 		p.mu.Unlock()
 		return false
 	}
-	if err := p.driver.Apply(req); err != nil {
+	if err := p.applyOS(req); err != nil {
 		p.mu.Lock()
 		p.pendingNetReapply = true
 		p.mu.Unlock()
@@ -606,12 +705,8 @@ func (p *vpnPanel) reapplyOSOnNetworkChange() bool {
 		}
 		return false
 	}
+	p.lastAppliedExitGen = snap.Gen
 	st := p.driver.Status()
-	p.mu.Lock()
-	p.lastAppliedGW = st.ActiveGW
-	p.lastAppliedIface = st.ActiveIface
-	p.pendingNetReapply = false
-	p.mu.Unlock()
 	p.l.Info("Refreshed vpn_panel OS routes/PF in-place after network change",
 		"gw", st.ActiveGW,
 		"iface", st.ActiveIface,
@@ -627,6 +722,7 @@ func (p *vpnPanel) handler() http.Handler {
 	mux.HandleFunc("/api/state", p.serveState)
 	mux.HandleFunc("/api/vpn", p.serveVpnUpdate)
 	mux.HandleFunc("/api/exit/select", p.serveSelectExit)
+	mux.HandleFunc("/api/exit/explain", p.serveExitExplain)
 	mux.HandleFunc("/api/split", p.serveSplitUpdate)
 	mux.HandleFunc("/api/external-ip", p.serveExternalIP)
 	mux.HandleFunc("/api/load-test", p.serveLoadTest)
@@ -772,6 +868,7 @@ func (p *vpnPanel) logStateMutation(action string, st vpnPanelState) {
 	p.l.Info("vpn_panel state updated",
 		"action", action,
 		"defaultEnabled", st.ExitClient.DefaultEnabled,
+		"defaultAction", st.ExitClient.DefaultAction,
 		"killswitch", st.Killswitch,
 		"alwaysOn", st.AlwaysOn,
 		"blockIPv6", st.BlockIPv6,
@@ -815,6 +912,7 @@ func (p *vpnPanel) applyVpnUpdateLocked(ec *exitClient, req vpnPanelUpdateReques
 	nextManageDNS := p.manageDNS
 	nextDNS := slices.Clone(p.dnsServers)
 	nextBypass := slices.Clone(p.bypassCIDRs)
+	prevPendingNetReapply := p.pendingNetReapply
 	p.mu.Unlock()
 
 	if req.AlwaysOn != nil {
@@ -841,20 +939,34 @@ func (p *vpnPanel) applyVpnUpdateLocked(ec *exitClient, req vpnPanelUpdateReques
 	}
 
 	prevSnap := ec.Snapshot(time.Now())
-	if err := ec.Configure(ecUpdate); err != nil {
+	if _, err := ec.configureWithGen(ecUpdate); err != nil {
 		return http.StatusBadRequest, err
 	}
 	newSnap := ec.Snapshot(time.Now())
-	if newSnap.DefaultEnabled && !newSnap.ActiveExit.IsValid() {
-		_ = ec.Configure(rollbackUpdateFromSnapshot(prevSnap))
+	if newSnap.DefaultAction == "exit" && !newSnap.ActiveExit.IsValid() {
+		if rolledGen, rbErr := ec.configureWithGen(rollbackUpdateFromSnapshot(prevSnap)); rbErr == nil {
+			p.lastAppliedExitGen = rolledGen
+		}
 		return http.StatusBadRequest, errors.New("cannot enable VPN without at least one exit node")
+	}
+	if newSnap.DefaultAction == "direct" && exitClientDirectMode(ec) == "" {
+		if rolledGen, rbErr := ec.configureWithGen(rollbackUpdateFromSnapshot(prevSnap)); rbErr == nil {
+			p.lastAppliedExitGen = rolledGen
+		}
+		return http.StatusBadRequest, errors.New("cannot set default_action to \"direct\" without exit_client.direct_mode configured")
 	}
 
 	applyReq := p.buildOSApplyRequest(newSnap, nextKS, nextV6, nextManageDNS, nextDNS, nextBypass)
 	if err := p.applyOS(applyReq); err != nil {
-		_ = ec.Configure(rollbackUpdateFromSnapshot(prevSnap))
+		p.mu.Lock()
+		p.pendingNetReapply = prevPendingNetReapply
+		p.mu.Unlock()
+		if rolledGen, rbErr := ec.configureWithGen(rollbackUpdateFromSnapshot(prevSnap)); rbErr == nil {
+			p.lastAppliedExitGen = rolledGen
+		}
 		return http.StatusInternalServerError, fmt.Errorf("OS apply failed (rolled back): %w", err)
 	}
+	p.lastAppliedExitGen = newSnap.Gen
 
 	p.mu.Lock()
 	prevAlwaysOn := p.alwaysOn
@@ -881,8 +993,15 @@ func (p *vpnPanel) applyVpnUpdateLocked(ec *exitClient, req vpnPanelUpdateReques
 			p.dnsServers = prevDNS
 			p.bypassCIDRs = prevBypass
 			p.mu.Unlock()
-			_ = ec.Configure(rollbackUpdateFromSnapshot(prevSnap))
-			_ = p.applyOS(p.buildOSApplyRequest(prevSnap, prevKS, prevV6, prevManageDNS, prevDNS, prevBypass))
+			rolledGen, rbErr := ec.configureWithGen(rollbackUpdateFromSnapshot(prevSnap))
+			if rbErr == nil {
+				p.lastAppliedExitGen = rolledGen
+			}
+			if osErr := p.applyOS(p.buildOSApplyRequest(prevSnap, prevKS, prevV6, prevManageDNS, prevDNS, prevBypass)); osErr != nil {
+				p.mu.Lock()
+				p.pendingNetReapply = prevPendingNetReapply
+				p.mu.Unlock()
+			}
 			return http.StatusInternalServerError, fmt.Errorf("failed to persist Always-On desired state: %w", err)
 		}
 		p.l.Warn("Failed to persist vpn_panel desired state", "error", err)
@@ -935,12 +1054,98 @@ func (p *vpnPanel) selectExitWithStatus(ip netip.Addr) (vpnPanelState, int, erro
 	if err := ec.SelectActiveExit(ip); err != nil {
 		return vpnPanelState{}, http.StatusBadRequest, err
 	}
+	st := p.buildState(time.Now())
+	if p.lastAppliedExitGen > 0 {
+		p.lastAppliedExitGen = ec.Snapshot(time.Now()).Gen
+	}
 	if err := p.persistDesiredStateLocked(ec); err != nil {
 		p.l.Warn("Failed to persist vpn_panel desired state after exit select", "error", err)
 	}
-	st := p.buildState(time.Now())
 	p.logStateMutation("select_exit", st)
 	return st, http.StatusOK, nil
+}
+
+func (p *vpnPanel) serveExitExplain(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writePanelError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	rawIP := strings.TrimSpace(r.URL.Query().Get("ip"))
+	if rawIP == "" {
+		writePanelError(w, r, http.StatusBadRequest, "missing ip query parameter")
+		return
+	}
+	addr, err := netip.ParseAddr(rawIP)
+	if err != nil || !addr.IsValid() || addr.Zone() != "" {
+		writePanelError(w, r, http.StatusBadRequest, fmt.Sprintf("invalid ip %q", rawIP))
+		return
+	}
+	addr = addr.Unmap()
+
+	ec := p.exitClient()
+	if ec == nil {
+		writePanelError(w, r, http.StatusServiceUnavailable, "exit_client is unavailable")
+		return
+	}
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	var selfContains, meshContains func(netip.Addr) bool
+	var specificUnsafe func(netip.Addr) []netip.Addr
+	if p.ctrl != nil && p.ctrl.f != nil {
+		f := p.ctrl.f
+		if f.myVpnAddrsTable != nil {
+			tbl := f.myVpnAddrsTable
+			selfContains = func(ip netip.Addr) bool {
+				return tbl.Contains(ip)
+			}
+		} else if len(f.myVpnAddrs) > 0 {
+			addrs := slices.Clone(f.myVpnAddrs)
+			selfContains = func(ip netip.Addr) bool {
+				return slices.Contains(addrs, ip)
+			}
+		}
+		if f.myVpnNetworksTable != nil {
+			netTbl := f.myVpnNetworksTable
+			meshContains = func(ip netip.Addr) bool {
+				return netTbl.Contains(ip)
+			}
+		} else if len(f.myVpnNetworks) > 0 {
+			nets := slices.Clone(f.myVpnNetworks)
+			meshContains = func(ip netip.Addr) bool {
+				for _, pfx := range nets {
+					if pfx.Contains(ip) {
+						return true
+					}
+				}
+				return false
+			}
+		}
+		if f.inside != nil {
+			if srp, ok := f.inside.(overlay.SpecificRoutesProvider); ok {
+				specificUnsafe = func(ip netip.Addr) []netip.Addr {
+					gws := srp.SpecificRoutesFor(ip)
+					if len(gws) == 0 {
+						return nil
+					}
+					out := make([]netip.Addr, 0, len(gws))
+					for _, gw := range gws {
+						if gw.Addr().IsValid() {
+							out = append(out, gw.Addr())
+						}
+					}
+					return out
+				}
+			}
+		}
+	}
+
+	res := ec.RouteExplain(addr, selfContains, meshContains, specificUnsafe)
+	writePanelJSON(w, http.StatusOK, res)
 }
 
 func (p *vpnPanel) selectExit(exitIP string) error {
@@ -954,8 +1159,12 @@ func (p *vpnPanel) selectExit(exitIP string) error {
 		defer p.applyMu.Unlock()
 
 		auto := netip.Addr{}
-		if err := ec.Configure(ExitClientUpdate{ActiveExit: &auto}); err != nil {
+		gen, err := ec.configureWithGen(ExitClientUpdate{ActiveExit: &auto})
+		if err != nil {
 			return err
+		}
+		if p.lastAppliedExitGen > 0 {
+			p.lastAppliedExitGen = gen
 		}
 		if err := p.persistDesiredStateLocked(ec); err != nil {
 			p.l.Warn("Failed to persist vpn_panel desired state after exit clear", "error", err)
@@ -1055,21 +1264,28 @@ func (p *vpnPanel) applySplitRoutesWithStatus(routes []ExitSplitRoute) (vpnPanel
 
 func (p *vpnPanel) applySplitRoutesLocked(ec *exitClient, routes []ExitSplitRoute) (int, error) {
 	prevSnap := ec.Snapshot(time.Now())
-	if err := ec.Configure(ExitClientUpdate{SplitRoutes: &routes}); err != nil {
+	if _, err := ec.configureWithGen(ExitClientUpdate{SplitRoutes: &routes}); err != nil {
 		return http.StatusBadRequest, err
 	}
 
 	p.mu.Lock()
 	ks, v6, mdns := p.killswitch, p.blockIPv6, p.manageDNS
 	dns, bypass := slices.Clone(p.dnsServers), slices.Clone(p.bypassCIDRs)
+	prevPendingNetReapply := p.pendingNetReapply
 	p.mu.Unlock()
 
 	newSnap := ec.Snapshot(time.Now())
 	applyReq := p.buildOSApplyRequest(newSnap, ks, v6, mdns, dns, bypass)
 	if err := p.applyOS(applyReq); err != nil {
-		_ = ec.Configure(rollbackUpdateFromSnapshot(prevSnap))
+		p.mu.Lock()
+		p.pendingNetReapply = prevPendingNetReapply
+		p.mu.Unlock()
+		if rolledGen, rbErr := ec.configureWithGen(rollbackUpdateFromSnapshot(prevSnap)); rbErr == nil {
+			p.lastAppliedExitGen = rolledGen
+		}
 		return http.StatusInternalServerError, fmt.Errorf("OS route update failed (rolled back): %w", err)
 	}
+	p.lastAppliedExitGen = newSnap.Gen
 	if err := p.persistDesiredStateLocked(ec); err != nil {
 		p.l.Warn("Failed to persist vpn_panel desired state after split update", "error", err)
 	}
@@ -1489,12 +1705,19 @@ func (p *vpnPanel) servePhonesSync(w http.ResponseWriter, r *http.Request) {
 
 func (p *vpnPanel) applyOS(req vpnOSApplyRequest) error {
 	if p.driver == nil {
+		p.mu.Lock()
+		p.osActive = !req.isEmpty()
+		if !p.osActive {
+			p.pendingNetReapply = false
+		}
+		p.mu.Unlock()
 		return nil
 	}
 	if req.isEmpty() {
 		err := p.driver.Restore()
 		if err == nil {
 			p.mu.Lock()
+			p.osActive = false
 			p.lastAppliedGW = ""
 			p.lastAppliedIface = ""
 			p.pendingNetReapply = false
@@ -1512,6 +1735,7 @@ func (p *vpnPanel) applyOS(req vpnOSApplyRequest) error {
 	}
 	st := p.driver.Status()
 	p.mu.Lock()
+	p.osActive = true
 	p.lastAppliedGW = st.ActiveGW
 	p.lastAppliedIface = st.ActiveIface
 	p.pendingNetReapply = false
@@ -1530,7 +1754,7 @@ func (p *vpnPanel) buildOSApplyRequest(snap ExitClientSnapshot, ks, v6, manageDN
 	}
 	return vpnOSApplyRequest{
 		TunDev:           p.tunDevName(),
-		DefaultViaTunnel: snap.DefaultEnabled,
+		DefaultViaTunnel: isDefaultActionActive(snap.DefaultAction),
 		Killswitch:       ks,
 		BlockIPv6:        v6,
 		ManageDNS:        manageDNS,
@@ -1550,8 +1774,10 @@ func (p *vpnPanel) buildState(now time.Time) vpnPanelState {
 	p.mu.Unlock()
 
 	var snap ExitClientSnapshot
+	var loadedMap map[string]bool
 	if ec := p.exitClient(); ec != nil {
 		snap = ec.Snapshot(now)
+		loadedMap = exitClientRouteSetLoadedMap(ec)
 	}
 	directPeers, relayedPeers, summary := p.buildPeerViews()
 	osSt := vpnOSStatus{AppliedDNS: []string{}}
@@ -1568,7 +1794,7 @@ func (p *vpnPanel) buildState(now time.Time) vpnPanelState {
 		Lighthouses:        p.buildLighthouses(),
 		PeerSummary:        summary,
 		OSStatus:           osSt,
-		ExitClient:         panelExitClientOf(snap),
+		ExitClient:         panelExitClientWithLoaded(snap, loadedMap),
 		AlwaysOn:           alwaysOn,
 		Killswitch:         ks,
 		BlockIPv6:          v6,
@@ -1805,8 +2031,27 @@ func (p *vpnPanel) tunDevName() string {
 }
 
 func buildExitClientUpdate(req vpnPanelUpdateRequest) (ExitClientUpdate, error) {
+	defEnabled := req.DefaultEnabled
+	if req.DefaultEnabledSnake != nil {
+		if defEnabled != nil && *defEnabled != *req.DefaultEnabledSnake {
+			return ExitClientUpdate{}, errors.New("conflicting defaultEnabled and default_enabled fields")
+		}
+		defEnabled = req.DefaultEnabledSnake
+	}
+	defAction := req.DefaultAction
+	if req.DefaultActionSnake != nil {
+		if defAction != nil && strings.TrimSpace(*defAction) != strings.TrimSpace(*req.DefaultActionSnake) {
+			return ExitClientUpdate{}, errors.New("conflicting defaultAction and default_action fields")
+		}
+		defAction = req.DefaultActionSnake
+	}
+	if defEnabled != nil && defAction != nil {
+		return ExitClientUpdate{}, errors.New("default_enabled and default_action are mutually exclusive")
+	}
+
 	u := ExitClientUpdate{
-		DefaultEnabled: req.DefaultEnabled,
+		DefaultEnabled: defEnabled,
+		DefaultAction:  defAction,
 		AutoFailover:   req.AutoFailover,
 		AutoFailback:   req.AutoFailback,
 	}
@@ -1861,7 +2106,15 @@ func parseSplitRouteInputs(in []vpnPanelSplitRouteInput) ([]ExitSplitRoute, erro
 }
 
 func rollbackUpdateFromSnapshot(s ExitClientSnapshot) ExitClientUpdate {
-	def := s.DefaultEnabled
+	act := s.DefaultAction
+	if act == "" {
+		if s.DefaultEnabled {
+			act = "exit"
+		} else {
+			act = "drop"
+		}
+	}
+	explicit := s.DefaultActionExplicit
 	exits := slices.Clone(s.Exits)
 	active := s.ActiveExit
 	af := s.AutoFailover
@@ -1871,8 +2124,10 @@ func rollbackUpdateFromSnapshot(s ExitClientSnapshot) ExitClientUpdate {
 	wi := s.StandbyWarmupInterval
 	wc := s.StandbyWarmupCount
 	sr := slices.Clone(s.SplitRoutes)
+	// RouteSets intentionally remains nil so panel rollback never wipes YAML/synced route_sets.
 	return ExitClientUpdate{
-		DefaultEnabled:        &def,
+		DefaultAction:         &act,
+		defaultActionExplicit: &explicit,
 		Exits:                 &exits,
 		ActiveExit:            &active,
 		AutoFailover:          &af,
@@ -1886,18 +2141,45 @@ func rollbackUpdateFromSnapshot(s ExitClientSnapshot) ExitClientUpdate {
 }
 
 func panelExitClientOf(snap ExitClientSnapshot) vpnPanelExitClient {
+	return panelExitClientWithLoaded(snap, nil)
+}
+
+func panelExitClientWithLoaded(snap ExitClientSnapshot, loadedMap map[string]bool) vpnPanelExitClient {
 	exits := addrsToStrings(snap.Exits)
 	avail := snap.AvailableExits
 	if avail == nil {
 		avail = []ExitNodeView{}
 	}
+	defAction := snap.DefaultAction
+	if defAction == "" {
+		if snap.DefaultEnabled {
+			defAction = "exit"
+		} else {
+			defAction = "drop"
+		}
+	}
+	routeSets := make([]vpnPanelRouteSetSummary, 0, len(snap.RouteSets))
+	for _, rs := range snap.RouteSets {
+		routeSets = append(routeSets, vpnPanelRouteSetSummary{
+			Name:     rs.Name,
+			Type:     rs.Type,
+			Action:   rs.Action,
+			Loaded:   loadedMap[rs.Name],
+			Optional: rs.Optional,
+		})
+	}
 	ec := vpnPanelExitClient{
-		DefaultEnabled:   snap.DefaultEnabled,
-		Exits:            exits,
-		AutoFailover:     snap.AutoFailover,
-		AutoFailback:     snap.AutoFailback,
-		LastSwitchReason: snap.LastSwitchReason,
-		AvailableExits:   avail,
+		DefaultEnabled:    snap.DefaultEnabled,
+		DefaultAction:     defAction,
+		Exits:             exits,
+		AutoFailover:      snap.AutoFailover,
+		AutoFailback:      snap.AutoFailback,
+		LastSwitchReason:  snap.LastSwitchReason,
+		AvailableExits:    avail,
+		RouteSets:         routeSets,
+		PendingSync:       snap.PendingSync,
+		DirectSuppressed:  snap.DirectSuppressed,
+		BlockingRouteSets: nonNilStrings(snap.BlockingRouteSets),
 	}
 	if snap.ActiveExit.IsValid() {
 		ec.ActiveExit = snap.ActiveExit.String()
@@ -1906,6 +2188,36 @@ func panelExitClientOf(snap ExitClientSnapshot) vpnPanelExitClient {
 		ec.LastSwitchAt = snap.LastSwitchAt.UTC().Format(time.RFC3339)
 	}
 	return ec
+}
+
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return slices.Clone(in)
+}
+
+func exitClientDirectMode(ec *exitClient) string {
+	if ec == nil {
+		return ""
+	}
+	ec.mu.Lock()
+	mode := ec.cfg.DirectMode
+	ec.mu.Unlock()
+	return mode
+}
+
+func exitClientRouteSetLoadedMap(ec *exitClient) map[string]bool {
+	if ec == nil {
+		return nil
+	}
+	ec.mu.Lock()
+	out := make(map[string]bool, len(ec.cachedRouteSets))
+	for i := range ec.cachedRouteSets {
+		out[ec.cachedRouteSets[i].name] = ec.cachedRouteSets[i].loaded
+	}
+	ec.mu.Unlock()
+	return out
 }
 
 func nonNilSplitRoutes(in []ExitSplitRoute) []ExitSplitRoute {
@@ -1977,7 +2289,8 @@ func hasVpnPanelPFToken(stateDir string) bool {
 }
 
 func isActiveAlwaysOnDesired(ds vpnPanelDesiredState) bool {
-	return ds.AlwaysOn && (ds.DefaultEnabled || ds.Killswitch || len(ds.SplitRoutes) > 0)
+	defActive := isDefaultActionActive(ds.DefaultAction) || ds.DefaultEnabled
+	return ds.AlwaysOn && (defActive || ds.Killswitch || len(ds.SplitRoutes) > 0)
 }
 
 func loadVpnPanelDesiredState(stateDir string) (vpnPanelDesiredState, bool, error) {
@@ -1988,9 +2301,24 @@ func loadVpnPanelDesiredState(stateDir string) (vpnPanelDesiredState, bool, erro
 		}
 		return vpnPanelDesiredState{}, false, err
 	}
-	var ds vpnPanelDesiredState
-	if err := json.Unmarshal(raw, &ds); err != nil {
+	var aux struct {
+		vpnPanelDesiredState
+		DefaultActionSnake string `json:"default_action,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &aux); err != nil {
 		return vpnPanelDesiredState{}, false, fmt.Errorf("parse %s: %w", vpnPanelDesiredPath(stateDir), err)
+	}
+	ds := aux.vpnPanelDesiredState
+	if ds.DefaultAction == "" && aux.DefaultActionSnake != "" {
+		ds.DefaultAction = strings.TrimSpace(aux.DefaultActionSnake)
+	}
+	if ds.DefaultAction != "" {
+		ds.DefaultAction = strings.TrimSpace(ds.DefaultAction)
+		ds.DefaultEnabled = (ds.DefaultAction == "exit")
+	} else if ds.DefaultEnabled {
+		ds.DefaultAction = "exit"
+	} else {
+		ds.DefaultAction = "drop"
 	}
 	return ds, true, nil
 }
@@ -2089,6 +2417,7 @@ func (p *vpnPanel) persistDesiredStateLocked(ec *exitClient) error {
 	if ec != nil {
 		snap := ec.Snapshot(time.Now())
 		ds.DefaultEnabled = snap.DefaultEnabled
+		ds.DefaultAction = snap.DefaultAction
 		ds.Exits = addrsToStrings(snap.Exits)
 		if snap.ActiveExit.IsValid() {
 			ds.ActiveExit = snap.ActiveExit.String()
@@ -2156,8 +2485,17 @@ func (p *vpnPanel) applyDesiredStateLocked(ds vpnPanelDesiredState) {
 		}
 		snap = ec.Snapshot(time.Now())
 	} else {
+		act := ds.DefaultAction
+		if act == "" {
+			if ds.DefaultEnabled {
+				act = "exit"
+			} else {
+				act = "drop"
+			}
+		}
 		snap = ExitClientSnapshot{
-			DefaultEnabled: ds.DefaultEnabled,
+			DefaultEnabled: act == "exit",
+			DefaultAction:  act,
 			SplitRoutes:    slices.Clone(ds.SplitRoutes),
 		}
 	}
@@ -2173,11 +2511,19 @@ func (p *vpnPanel) applyDesiredStateLocked(ds vpnPanelDesiredState) {
 
 	applyReq := p.buildOSApplyRequest(snap, ds.Killswitch, ds.BlockIPv6, ds.ManageDNS, dns, bypass)
 	if err := p.applyOS(applyReq); err != nil {
+		if errors.Is(err, errNoPhysicalGateway) {
+			p.mu.Lock()
+			p.osActive = true
+			p.pendingNetReapply = true
+			p.mu.Unlock()
+		}
 		p.l.Error("Failed to re-apply Always-On desired OS state on startup", "error", err)
 		return
 	}
+	p.lastAppliedExitGen = snap.Gen
 	p.l.Info("Restored vpn_panel Always-On desired state in-place",
 		"defaultEnabled", snap.DefaultEnabled,
+		"defaultAction", snap.DefaultAction,
 		"killswitch", ds.Killswitch,
 		"splitRoutes", len(snap.SplitRoutes),
 	)
@@ -2185,10 +2531,16 @@ func (p *vpnPanel) applyDesiredStateLocked(ds vpnPanelDesiredState) {
 
 func configureExitClientFromDesired(ec *exitClient, ds vpnPanelDesiredState) error {
 	req := vpnPanelUpdateRequest{
-		DefaultEnabled: &ds.DefaultEnabled,
-		Exits:          &ds.Exits,
-		AutoFailover:   &ds.AutoFailover,
-		AutoFailback:   &ds.AutoFailback,
+		Exits:        &ds.Exits,
+		AutoFailover: &ds.AutoFailover,
+		AutoFailback: &ds.AutoFailback,
+	}
+	if ds.DefaultAction != "" {
+		act := ds.DefaultAction
+		req.DefaultAction = &act
+	} else {
+		def := ds.DefaultEnabled
+		req.DefaultEnabled = &def
 	}
 	if ds.ActiveExit != "" {
 		active := ds.ActiveExit
@@ -2200,6 +2552,7 @@ func configureExitClientFromDesired(ec *exitClient, ds vpnPanelDesiredState) err
 	}
 	routes := slices.Clone(ds.SplitRoutes)
 	upd.SplitRoutes = &routes
+	// RouteSets intentionally stays nil so desired restore never wipes YAML/synced route_sets.
 	return ec.Configure(upd)
 }
 

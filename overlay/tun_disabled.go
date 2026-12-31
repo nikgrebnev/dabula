@@ -75,6 +75,10 @@ func (*disabledTun) RoutesFor(addr netip.Addr) routing.Gateways {
 	return routing.Gateways{}
 }
 
+func (*disabledTun) SpecificRoutesFor(netip.Addr) routing.Gateways {
+	return nil
+}
+
 func (t *disabledTun) Networks() []netip.Prefix {
 	return t.vpnNetworks
 }

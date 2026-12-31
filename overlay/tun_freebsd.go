@@ -555,6 +555,13 @@ func (t *tun) RoutesFor(ip netip.Addr) routing.Gateways {
 	return r
 }
 
+func (t *tun) SpecificRoutesFor(ip netip.Addr) routing.Gateways {
+	if t == nil {
+		return nil
+	}
+	return specificRoutesFromTree(t.routeTree.Load(), ip)
+}
+
 func (t *tun) Networks() []netip.Prefix {
 	return t.vpnNetworks
 }

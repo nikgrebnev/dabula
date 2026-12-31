@@ -19,6 +19,7 @@ import (
 	"github.com/slackhq/nebula/cpupick"
 	"github.com/slackhq/nebula/noiseutil"
 	"github.com/slackhq/nebula/overlay"
+	"github.com/slackhq/nebula/routetable"
 	"github.com/slackhq/nebula/sshd"
 	"github.com/slackhq/nebula/udp"
 	"github.com/slackhq/nebula/util"
@@ -395,6 +396,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 
 	var ifce *Interface
 	var emitStats func()
+	var routeTableReg *routetable.Registry
 	if !configTest {
 		ifce, err = NewInterface(ctx, ifConfig)
 		if err != nil {
@@ -444,8 +446,15 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 			}()
 		}
 
+		routeTableReg = routetable.NewRegistry(l)
+		defer func() {
+			if reterr != nil && routeTableReg != nil {
+				routeTableReg.Close()
+			}
+		}()
+
 		if proxyRouterCfg.Enabled {
-			ifce.proxyRouter, err = newProxyRouterForInterface(ctx, l, c, ifce, proxyRouterCfg)
+			ifce.proxyRouter, err = newProxyRouterForInterface(ctx, l, c, ifce, proxyRouterCfg, routeTableReg)
 			if err != nil {
 				return nil, util.ContextualizeIfNeeded("Failed to initialize proxy_router", err)
 			}
@@ -465,6 +474,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 				_ = ifce.exitClient.Close()
 			}
 		}()
+		ifce.exitClient.SetRouteTableRegistry(routeTableReg)
 
 		ifce.RegisterConfigChangeCallbacks(c)
 		// These are only read at startup
@@ -572,6 +582,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		linkReportStart:        linkReporter.Start,
 		mapPushStart:           lightHouse.StartMapPushWorker,
 		exitClientStart:        ifce.exitClient.Start,
+		routeTableRegistry:     routeTableReg,
 		hostDNSStart:           hd.Start,
 		hostDNSRestore:         hd.Restore,
 	}

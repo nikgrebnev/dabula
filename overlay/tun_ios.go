@@ -94,6 +94,13 @@ func (t *tun) RoutesFor(ip netip.Addr) routing.Gateways {
 	return r
 }
 
+func (t *tun) SpecificRoutesFor(ip netip.Addr) routing.Gateways {
+	if t == nil {
+		return nil
+	}
+	return specificRoutesFromTree(t.routeTree.Load(), ip)
+}
+
 // The following is hoisted up from water, we do this so we can inject our own fd on iOS
 type tunReadCloser struct {
 	f io.ReadWriteCloser

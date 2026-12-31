@@ -494,11 +494,10 @@ func substituteRemotePKIForValidation(vc *config.C) error {
 		keyTrim := strings.TrimSpace(keyStr)
 		issuerTrim := strings.TrimSpace(issuerStr)
 
-		needsSynth := caTrim != "" && certTrim != "" && keyTrim != "" && (
-			!isInlinePEMString(keyTrim) ||
-				(!isInlinePEMString(caTrim) && !nonInlineFileExists(caTrim)) ||
-				(!isInlinePEMString(certTrim) && !nonInlineFileExists(certTrim)) ||
-				(issuerTrim != "" && !isInlinePEMString(issuerTrim) && !nonInlineFileExists(issuerTrim)))
+		needsSynth := caTrim != "" && certTrim != "" && keyTrim != "" && (!isInlinePEMString(keyTrim) ||
+			(!isInlinePEMString(caTrim) && !nonInlineFileExists(caTrim)) ||
+			(!isInlinePEMString(certTrim) && !nonInlineFileExists(certTrim)) ||
+			(issuerTrim != "" && !isInlinePEMString(issuerTrim) && !nonInlineFileExists(issuerTrim)))
 		if needsSynth {
 			networks := extractValidationOverlayNetworks(vc)
 			var unsafeNetworks []netip.Prefix
@@ -1611,6 +1610,27 @@ func buildSyncHotApply(l *slog.Logger, c *config.C, ifce *Interface, meshDNS *Me
 			return nil
 		}
 
+		parsedExitGroups := make(map[string][]netip.Addr, len(bundle.Hot.ExitGroups))
+		meshExitGroups := make(map[string][]netip.Addr, len(bundle.Hot.ExitGroups))
+		for grpName, eg := range bundle.Hot.ExitGroups {
+			addrs := make([]netip.Addr, 0, len(eg.Exits))
+			for _, rawIP := range eg.Exits {
+				s := strings.TrimSpace(rawIP)
+				if s == "" {
+					continue
+				}
+				ip, err := netip.ParseAddr(s)
+				if err != nil {
+					return fmt.Errorf("invalid hot exit_group %q IP %q: %w", grpName, s, err)
+				}
+				addrs = append(addrs, ip.Unmap())
+			}
+			parsedExitGroups[grpName] = addrs
+			if len(addrs) > 0 {
+				meshExitGroups[grpName] = addrs
+			}
+		}
+
 		if meshDNS != nil {
 			nextCfg := meshDNS.snapshotConfig()
 
@@ -1633,25 +1653,6 @@ func buildSyncHotApply(l *slog.Logger, c *config.C, ifce *Interface, meshDNS *Me
 				}
 			}
 
-			exitGroups := make(map[string][]netip.Addr, len(bundle.Hot.ExitGroups))
-			for grpName, eg := range bundle.Hot.ExitGroups {
-				var addrs []netip.Addr
-				for _, rawIP := range eg.Exits {
-					s := strings.TrimSpace(rawIP)
-					if s == "" {
-						continue
-					}
-					ip, err := netip.ParseAddr(s)
-					if err != nil {
-						return fmt.Errorf("invalid hot exit_group %q IP %q: %w", grpName, s, err)
-					}
-					addrs = append(addrs, ip.Unmap())
-				}
-				if len(addrs) > 0 {
-					exitGroups[grpName] = addrs
-				}
-			}
-
 			routes := make([]MeshDomainRoute, 0, len(bundle.Hot.DomainRoutes))
 			for i, dr := range bundle.Hot.DomainRoutes {
 				mr := MeshDomainRoute{
@@ -1670,7 +1671,7 @@ func buildSyncHotApply(l *slog.Logger, c *config.C, ifce *Interface, meshDNS *Me
 			}
 
 			nextCfg.Hosts = hosts
-			nextCfg.ExitGroups = exitGroups
+			nextCfg.ExitGroups = meshExitGroups
 			nextCfg.DomainRoutes = routes
 			if err := meshDNS.ReloadConfig(nextCfg); err != nil {
 				return fmt.Errorf("hot apply mesh_dns config: %w", err)
@@ -1690,18 +1691,26 @@ func buildSyncHotApply(l *slog.Logger, c *config.C, ifce *Interface, meshDNS *Me
 				}
 				exits = append(exits, ip.Unmap())
 			}
-			if err := ifce.exitClient.Configure(ExitClientUpdate{Exits: &exits}); err != nil {
+			clientExitGroups := make(map[string][]netip.Addr, len(parsedExitGroups))
+			for grpName, addrs := range parsedExitGroups {
+				filtered := make([]netip.Addr, 0, len(addrs))
+				for _, ip := range addrs {
+					if ifce.exitClient.isSelfFn != nil && ifce.exitClient.isSelfFn(ip) {
+						continue
+					}
+					filtered = append(filtered, ip)
+				}
+				clientExitGroups[grpName] = filtered
+			}
+			if err := ifce.exitClient.Configure(ExitClientUpdate{
+				Exits:      &exits,
+				ExitGroups: &clientExitGroups,
+			}); err != nil {
 				return fmt.Errorf("hot apply exit_client exits: %w", err)
 			}
 			var pool []netip.Addr
 			if bundle.Hot.DefaultExitGroup != "" {
-				if eg, ok := bundle.Hot.ExitGroups[bundle.Hot.DefaultExitGroup]; ok {
-					for _, raw := range eg.Exits {
-						if ip, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil && ip.IsValid() {
-							pool = append(pool, ip.Unmap())
-						}
-					}
-				}
+				pool = clientExitGroups[bundle.Hot.DefaultExitGroup]
 			}
 			ifce.exitClient.SetExitPool(pool)
 		}

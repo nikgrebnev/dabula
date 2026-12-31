@@ -316,6 +316,13 @@ func (t *winTun) RoutesFor(ip netip.Addr) routing.Gateways {
 	return r
 }
 
+func (t *winTun) SpecificRoutesFor(ip netip.Addr) routing.Gateways {
+	if t == nil {
+		return nil
+	}
+	return specificRoutesFromTree(t.routeTree.Load(), ip)
+}
+
 func (t *winTun) Networks() []netip.Prefix {
 	return t.vpnNetworks
 }

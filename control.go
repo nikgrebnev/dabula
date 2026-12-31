@@ -21,6 +21,7 @@ import (
 	"github.com/slackhq/nebula/commands"
 	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/overlay"
+	"github.com/slackhq/nebula/routetable"
 )
 
 type RunState int
@@ -79,6 +80,7 @@ type Control struct {
 	mapPushStart           func(context.Context)
 	phoneRegistryStart     func(context.Context)
 	exitClientStart        func(context.Context)
+	routeTableRegistry     *routetable.Registry
 	meshDNSStart           func()
 	meshDNSClose           func()
 	controlPlaneStart      func()
@@ -206,6 +208,9 @@ func (c *Control) Start() error {
 	if c.lighthouseStart != nil {
 		c.lighthouseStart()
 	}
+	if c.routeTableRegistry != nil {
+		c.routeTableRegistry.Start(c.ctx)
+	}
 	if c.exitClientStart != nil {
 		c.exitClientStart(c.ctx)
 	}
@@ -268,7 +273,11 @@ func (c *Control) Stop() {
 		if err := c.f.Close(); err != nil {
 			c.l.Error("Close interface failed", "error", err)
 		}
+		reg := c.routeTableRegistry
 		c.stateLock.Unlock()
+		if reg != nil {
+			reg.Close()
+		}
 		return
 
 	default:
@@ -294,7 +303,11 @@ func (c *Control) Stop() {
 	if err := c.f.Close(); err != nil {
 		c.l.Error("Close interface failed", "error", err)
 	}
+	reg := c.routeTableRegistry
 	c.stateLock.Unlock()
+	if reg != nil {
+		reg.Close()
+	}
 }
 
 // restoreHostDNS restores the host's DNS configuration if we changed it.
@@ -742,6 +755,34 @@ func (c *Control) ClearAllProbePorts() {
 		return
 	}
 	c.f.exitClient.ClearAllProbePorts()
+}
+
+// SetRouteSetResolver configures the assetID -> local file path resolver on
+// both exitClient and proxyRouter.
+func (c *Control) SetRouteSetResolver(fn func(assetID string) (path string, ok bool)) {
+	if c == nil || c.f == nil {
+		return
+	}
+	if c.f.exitClient != nil {
+		c.f.exitClient.SetRouteSetResolver(fn)
+	}
+	if c.f.proxyRouter != nil {
+		c.f.proxyRouter.SetRouteSetResolver(fn)
+	}
+}
+
+// ReloadRouteSets re-resolves asset/path route_sets on both exitClient and
+// proxyRouter.
+func (c *Control) ReloadRouteSets() {
+	if c == nil || c.f == nil {
+		return
+	}
+	if c.f.exitClient != nil {
+		c.f.exitClient.ReloadRouteSets()
+	}
+	if c.f.proxyRouter != nil {
+		c.f.proxyRouter.ReloadRouteSets()
+	}
 }
 
 // ActiveExitForDNS returns the active exit IP when default exit routing is

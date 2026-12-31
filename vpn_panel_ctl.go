@@ -13,17 +13,18 @@ import (
 )
 
 type vpnOnFlags struct {
-	fl           *flag.FlagSet
-	Exit         string
-	Exits        string
-	Killswitch   bool
-	AlwaysOn     bool
-	IPv6Block    bool
-	ManageDNS    bool
-	DNSServers   string
-	Bypass       string
-	AutoFailover bool
-	AutoFailback bool
+	fl            *flag.FlagSet
+	Exit          string
+	Exits         string
+	DefaultAction string
+	Killswitch    bool
+	AlwaysOn      bool
+	IPv6Block     bool
+	ManageDNS     bool
+	DNSServers    string
+	Bypass        string
+	AutoFailover  bool
+	AutoFailback  bool
 }
 
 type vpnOffFlags struct {
@@ -105,6 +106,7 @@ func defineVpnOnFlags(fl *flag.FlagSet, s *vpnOnFlags) {
 	s.fl = fl
 	fl.StringVar(&s.Exit, "exit", "", "Active exit VPN IP")
 	fl.StringVar(&s.Exits, "exits", "", "Comma-separated Active-Standby exit VPN IP priority list")
+	fl.StringVar(&s.DefaultAction, "default-action", "exit", "Default exit routing action (exit or direct)")
 	fl.BoolVar(&s.Killswitch, "killswitch", false, "Enable fail-closed PF killswitch")
 	fl.BoolVar(&s.AlwaysOn, "always-on", false, "Persist desired state and keep killswitch across restarts")
 	fl.BoolVar(&s.IPv6Block, "ipv6-block", false, "Block outbound IPv6 traffic")
@@ -196,16 +198,27 @@ func runVpnOn(f *Interface, s *vpnOnFlags, a []string) (commands.Result, error) 
 		return commands.Failed("%s", err), nil
 	}
 	cur := f.exitClient.Snapshot(time.Now())
-	if cur.DefaultEnabled && !cur.ActiveExit.IsValid() {
+	if (cur.DefaultAction == "exit" || (cur.DefaultAction == "" && cur.DefaultEnabled)) && !cur.ActiveExit.IsValid() {
 		_ = f.exitClient.Configure(rollbackUpdateFromSnapshot(prev))
 		return commands.Failed("cannot enable VPN without at least one exit node"), nil
 	}
-	return commands.Did("VPN enabled (active exit: %s)", cur.ActiveExit.String()), nil
+	if cur.DefaultAction == "direct" && exitClientDirectMode(f.exitClient) == "" {
+		_ = f.exitClient.Configure(rollbackUpdateFromSnapshot(prev))
+		return commands.Failed("cannot set default_action to \"direct\" without exit_client.direct_mode configured"), nil
+	}
+	if cur.DefaultAction != "" && cur.DefaultAction != "drop" && !cur.ActiveExit.IsValid() {
+		// zero netip.Addr{} should render none
+		return commands.Did("VPN enabled (active exit: (none), default action: %s)", cur.DefaultAction), nil
+	}
+	if cur.DefaultAction != "" && cur.ActiveExit.IsValid() {
+		return commands.Did("VPN enabled (active exit: %s, default action: %s)", cur.ActiveExit.String(), cur.DefaultAction), nil
+	}
+	return commands.Did("VPN enabled (active exit: %s)", noneOr(cur.ActiveExit.String())), nil
 }
 
 func buildVpnOnRequest(s *vpnOnFlags) (vpnPanelUpdateRequest, bool) {
-	on := true
-	req := vpnPanelUpdateRequest{DefaultEnabled: &on}
+	defaultAction := "exit"
+	req := vpnPanelUpdateRequest{DefaultAction: &defaultAction}
 	hasOSFlags := false
 	if s.fl == nil {
 		return req, false
@@ -218,6 +231,12 @@ func buildVpnOnRequest(s *vpnOnFlags) (vpnPanelUpdateRequest, bool) {
 		case "exits":
 			list := splitCommaList(s.Exits)
 			req.Exits = &list
+		case "default-action":
+			v := strings.TrimSpace(s.DefaultAction)
+			if v != "" {
+				req.DefaultAction = &v
+				req.DefaultEnabled = nil
+			}
 		case "killswitch":
 			v := s.Killswitch
 			req.Killswitch = &v
@@ -273,8 +292,8 @@ func runVpnOff(f *Interface, s *vpnOffFlags, a []string) (commands.Result, error
 	if f.exitClient == nil {
 		return commands.Failed("exit_client is unavailable"), nil
 	}
-	off := false
-	upd := ExitClientUpdate{DefaultEnabled: &off}
+	off := "drop"
+	upd := ExitClientUpdate{DefaultAction: &off}
 	if s.ClearSplit {
 		empty := []ExitSplitRoute{}
 		upd.SplitRoutes = &empty
@@ -424,14 +443,31 @@ func textVpnExternalIP(res vpnExternalIPResult, w io.Writer) error {
 
 func textVpnStatus(st vpnPanelState, w io.Writer) error {
 	vpnState := "OFF"
-	if st.ExitClient.DefaultEnabled {
-		vpnState = "ON"
+	act := st.ExitClient.DefaultAction
+	if act == "" {
+		if st.ExitClient.DefaultEnabled {
+			act = "exit"
+		} else {
+			act = "drop"
+		}
+	}
+	if act != "drop" {
+		vpnState = "ON (" + act + ")"
 	}
 	lines := []string{
 		fmt.Sprintf("VPN: %s", vpnState),
 		fmt.Sprintf("Active Exit: %s", noneOr(st.ExitClient.ActiveExit)),
 		fmt.Sprintf("Exits: %s (auto-failover=%s, auto-failback=%s)",
 			joinOrNone(st.ExitClient.Exits), onOff(st.ExitClient.AutoFailover), onOff(st.ExitClient.AutoFailback)),
+	}
+	if st.ExitClient.PendingSync {
+		lines = append(lines, "Status: pending_sync")
+	}
+	if st.ExitClient.DirectSuppressed {
+		lines = append(lines, "Status: direct_suppressed")
+	}
+	if len(st.ExitClient.BlockingRouteSets) > 0 {
+		lines = append(lines, fmt.Sprintf("Blocking Route Sets: %s", joinOrNone(st.ExitClient.BlockingRouteSets)))
 	}
 	if st.ExitClient.LastSwitchReason != "" {
 		lines = append(lines, fmt.Sprintf("Last Switch: %s (%s)", st.ExitClient.LastSwitchReason, st.ExitClient.LastSwitchAt))
@@ -548,7 +584,10 @@ func onOff(b bool) string {
 }
 
 func noneOr(s string) string {
-	if strings.TrimSpace(s) == "" {
+	if strings.TrimSpace(s) == "" || s == "invalid IP" {
+		return "(none)"
+	}
+	if ip, err := netip.ParseAddr(s); err == nil && !ip.IsValid() {
 		return "(none)"
 	}
 	return s

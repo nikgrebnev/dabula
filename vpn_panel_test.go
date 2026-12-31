@@ -1266,6 +1266,7 @@ func TestVpnPanel_PollGatewayDrainsStaleNetChangeSignal(t *testing.T) {
 	p, _ := newTestVpnPanel(t, drv)
 	p.mu.Lock()
 	p.killswitch = true
+	p.osActive = true
 	p.lastAppliedGW = "172.20.1.1"
 	p.lastAppliedIface = "en0"
 	p.mu.Unlock()

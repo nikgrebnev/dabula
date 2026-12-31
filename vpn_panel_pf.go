@@ -259,12 +259,13 @@ func collectEssentialPeerRemotes(lh *LightHouse, essentialVPNIPs map[netip.Addr]
 }
 
 func collectExitNodeVPNIPs(snap ExitClientSnapshot) []netip.Addr {
-	seen := make(map[netip.Addr]struct{}, len(snap.Exits)+len(snap.AvailableExits)+len(snap.SplitRoutes)+1)
+	seen := make(map[netip.Addr]struct{}, len(snap.Exits)+len(snap.AppExits)+len(snap.AvailableExits)+len(snap.SplitRoutes)+1)
 	var out []netip.Addr
 	add := func(ip netip.Addr) {
 		if !ip.IsValid() {
 			return
 		}
+		ip = ip.Unmap()
 		if _, dup := seen[ip]; dup {
 			return
 		}
@@ -275,12 +276,32 @@ func collectExitNodeVPNIPs(snap ExitClientSnapshot) []netip.Addr {
 	for _, ip := range snap.Exits {
 		add(ip)
 	}
+	if len(snap.ExitGroups) > 0 {
+		names := make([]string, 0, len(snap.ExitGroups))
+		for name := range snap.ExitGroups {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			for _, ip := range snap.ExitGroups[name] {
+				add(ip)
+			}
+		}
+	}
+	for _, ip := range snap.AppExits {
+		add(ip)
+	}
 	for _, view := range snap.AvailableExits {
 		add(view.VPNIP)
 	}
 	for _, sr := range snap.SplitRoutes {
 		if !sr.Direct {
 			add(sr.Via)
+		}
+	}
+	for _, rs := range snap.RouteSets {
+		for _, ip := range rs.Via {
+			add(ip)
 		}
 	}
 	return out

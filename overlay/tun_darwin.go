@@ -487,6 +487,13 @@ func (t *tun) RoutesFor(ip netip.Addr) routing.Gateways {
 	return routing.Gateways{}
 }
 
+func (t *tun) SpecificRoutesFor(ip netip.Addr) routing.Gateways {
+	if t == nil {
+		return nil
+	}
+	return specificRoutesFromTree(t.routeTree.Load(), ip)
+}
+
 // MTUFor returns the longest-prefix route MTU for ip if > 0, or the default MTU.
 func (t *tun) MTUFor(ip netip.Addr) int {
 	if mtu, ok := t.mtuTable.lookup(ip); ok {

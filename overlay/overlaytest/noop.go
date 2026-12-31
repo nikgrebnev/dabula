@@ -18,6 +18,10 @@ func (NoopTun) RoutesFor(addr netip.Addr) routing.Gateways {
 	return routing.Gateways{}
 }
 
+func (NoopTun) SpecificRoutesFor(netip.Addr) routing.Gateways {
+	return nil
+}
+
 func (NoopTun) Activate() error {
 	return nil
 }

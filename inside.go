@@ -12,6 +12,7 @@ import (
 	"github.com/slackhq/nebula/iputil"
 	"github.com/slackhq/nebula/logging"
 	"github.com/slackhq/nebula/noiseutil"
+	"github.com/slackhq/nebula/overlay"
 	"github.com/slackhq/nebula/overlay/tio"
 	"github.com/slackhq/nebula/routing"
 )
@@ -88,7 +89,7 @@ func (f *Interface) consumeInsidePacket(pkt tio.Packet, fwPacket *firewall.Parse
 		return
 	}
 
-	hostinfo, ready := f.getOrHandshakeConsiderRouting(&fwPacket.Packet, func(hh *HandshakeHostInfo) {
+	hostinfo, ready, routeDec := f.resolveInsideRoute(&fwPacket.Packet, func(hh *HandshakeHostInfo) {
 		// borrowed: SegmentSuperpacket builds each segment in the kernel-supplied pkt
 		// bytes underneath. cachePacket explicitly copies its argument (handshake_manager.go cachePacket),
 		// so retaining segments past the loop is safe.
@@ -103,6 +104,18 @@ func (f *Interface) consumeInsidePacket(pkt tio.Packet, fwPacket *firewall.Parse
 			)
 		}
 	})
+
+	if routeDec == exitRouteDirect {
+		// Phase 3A plugs directFwd forwarding here before returning.
+		f.rejectInside(packet, rejectBuf, q)
+		if f.l.Enabled(context.Background(), slog.LevelDebug) {
+			f.l.Debug("dropping direct-routed outbound packet, no direct forwarder configured",
+				"vpnAddr", fwPacket.RemoteAddr,
+				"fwPacket", fwPacket,
+			)
+		}
+		return
+	}
 
 	if hostinfo == nil {
 		f.rejectInside(packet, rejectBuf, q)
@@ -371,33 +384,85 @@ func (f *Interface) getOrHandshakeNoRouting(vpnAddr netip.Addr, cacheCallback fu
 // getOrHandshakeConsiderRouting will try to find the HostInfo to handle this packet, starting a handshake if necessary.
 // If the 2nd return var is false then the hostinfo is not ready to be used in a tunnel.
 func (f *Interface) getOrHandshakeConsiderRouting(fwPacket *firewall.Packet, cacheCallback func(*HandshakeHostInfo)) (*HostInfo, bool) {
+	hostinfo, ready, _ := f.resolveInsideRoute(fwPacket, cacheCallback)
+	return hostinfo, ready
+}
+
+// resolveInsideRoute evaluates the 7-layer outbound routing pipeline:
+//   - Layer 1: mesh VPN networks (getOrHandshakeNoRouting)
+//   - Layers 2-5: exitClient.RouteExplicit (probe ports, static/pinned, dynamic, route_sets)
+//   - Layer 6: overlay.SpecificRoutesProvider (unsafe_routes with prefix > /0)
+//   - Layer 7: exitClient.RouteDefault (per-app UID rules, default_action)
+//   - Legacy fallback: inside.RoutesFor (only when exitClient == nil or both
+//     RouteExplicit and RouteDefault returned exitRouteNoMatch)
+func (f *Interface) resolveInsideRoute(fwPacket *firewall.Packet, cacheCallback func(*HandshakeHostInfo)) (*HostInfo, bool, exitRouteDecision) {
 	destinationAddr := fwPacket.RemoteAddr
 
 	hostinfo, ready := f.getOrHandshakeNoRouting(destinationAddr, cacheCallback)
 
 	// Host is inside the mesh, no routing required
 	if hostinfo != nil {
-		return hostinfo, ready
+		return hostinfo, ready, exitRoutePeer
 	}
 
+	// Layers 2-5: explicit exit_client policies.
 	if f.exitClient != nil {
-		var gw netip.Addr
-		var handled bool
-		if fwPacket != nil {
-			gw, handled = f.exitClient.RouteForPacket(fwPacket)
-		} else {
-			gw, handled = f.exitClient.RouteFor(destinationAddr)
-		}
-		if handled {
-			if !gw.IsValid() {
-				return nil, false
+		dec, exitIP := f.exitClient.RouteExplicit(fwPacket)
+		switch dec {
+		case exitRoutePeer:
+			if !exitIP.IsValid() {
+				return nil, false, exitRouteDrop
 			}
-			return f.handshakeManager.GetOrHandshake(gw, cacheCallback)
+			hi, rdy := f.handshakeManager.GetOrHandshake(exitIP, cacheCallback)
+			return hi, rdy, exitRoutePeer
+		case exitRouteDirect:
+			return nil, false, exitRouteDirect
+		case exitRouteDrop:
+			return nil, false, exitRouteDrop
 		}
 	}
 
-	gateways := f.inside.RoutesFor(destinationAddr)
+	// Layer 6: specific unsafe_routes (prefix bits > 0).
+	if f.inside != nil {
+		if srp, ok := f.inside.(overlay.SpecificRoutesProvider); ok {
+			if gateways := srp.SpecificRoutesFor(destinationAddr); len(gateways) > 0 {
+				hi, rdy := f.getOrHandshakeGateways(fwPacket, destinationAddr, gateways, cacheCallback)
+				return hi, rdy, exitRoutePeer
+			}
+		}
+	}
 
+	// Layer 7: per-app UID rules and default_action.
+	if f.exitClient != nil {
+		dec, exitIP := f.exitClient.RouteDefault(fwPacket)
+		switch dec {
+		case exitRoutePeer:
+			if !exitIP.IsValid() {
+				return nil, false, exitRouteDrop
+			}
+			hi, rdy := f.handshakeManager.GetOrHandshake(exitIP, cacheCallback)
+			return hi, rdy, exitRoutePeer
+		case exitRouteDirect:
+			return nil, false, exitRouteDirect
+		case exitRouteDrop:
+			return nil, false, exitRouteDrop
+		}
+	}
+
+	// Legacy fallback: only when exitClient == nil or both RouteExplicit and
+	// RouteDefault returned exitRouteNoMatch (e.g., default_enabled: false with
+	// 0.0.0.0/0 unsafe_routes, or UserDevice).
+	if f.inside != nil {
+		if gateways := f.inside.RoutesFor(destinationAddr); len(gateways) > 0 {
+			hi, rdy := f.getOrHandshakeGateways(fwPacket, destinationAddr, gateways, cacheCallback)
+			return hi, rdy, exitRoutePeer
+		}
+	}
+
+	return nil, false, exitRouteNoMatch
+}
+
+func (f *Interface) getOrHandshakeGateways(fwPacket *firewall.Packet, destinationAddr netip.Addr, gateways routing.Gateways, cacheCallback func(*HandshakeHostInfo)) (*HostInfo, bool) {
 	switch len(gateways) {
 	case 0:
 		return nil, false
@@ -413,7 +478,7 @@ func (f *Interface) getOrHandshakeConsiderRouting(fwPacket *firewall.Packet, cac
 			f.l.Error("Gateway buckets not calculated, fallback from ECMP to random routing. Please report this bug.")
 		}
 
-		if hostinfo, ready = f.handshakeManager.GetOrHandshake(gatewayAddr, nil); ready {
+		if hostinfo, ready := f.handshakeManager.GetOrHandshake(gatewayAddr, nil); ready {
 			return hostinfo, true
 		}
 
@@ -447,7 +512,7 @@ func (f *Interface) getOrHandshakeConsiderRouting(fwPacket *firewall.Packet, cac
 			}
 
 			// We do not need the HandshakeHostInfo since we cache the packet in the originally chosen gateway
-			if hostinfo, ready = f.handshakeManager.GetOrHandshake(gateways[i].Addr(), nil); ready {
+			if hostinfo, ready := f.handshakeManager.GetOrHandshake(gateways[i].Addr(), nil); ready {
 				return hostinfo, true
 			}
 		}
@@ -455,7 +520,6 @@ func (f *Interface) getOrHandshakeConsiderRouting(fwPacket *firewall.Packet, cac
 		// No gateways reachable, cache the packet in the originally chosen gateway
 		return f.handshakeManager.GetOrHandshake(gatewayAddr, cacheCallback)
 	}
-
 }
 
 func (f *Interface) sendMessageNow(t header.MessageType, st header.MessageSubType, hostinfo *HostInfo, p, nb, out []byte) {

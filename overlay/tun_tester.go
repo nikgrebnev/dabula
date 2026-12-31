@@ -109,6 +109,13 @@ func (t *TestTun) RoutesFor(ip netip.Addr) routing.Gateways {
 	return r
 }
 
+func (t *TestTun) SpecificRoutesFor(ip netip.Addr) routing.Gateways {
+	if t == nil {
+		return nil
+	}
+	return specificRoutesFromTree(t.routeTree, ip)
+}
+
 func (t *TestTun) Activate() error {
 	return nil
 }

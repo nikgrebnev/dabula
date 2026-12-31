@@ -776,8 +776,11 @@ func TestExitClient_AppRouting_DiscoveredExitsAndStartup(t *testing.T) {
 	}))
 
 	snap := ec.Snapshot(now)
-	assert.Contains(t, snap.Exits, discoveredExit)
-	assert.Contains(t, snap.Exits, startupSavedExit)
+	assert.Equal(t, []netip.Addr{staticExit}, snap.Exits, "SetAppExitRules must not mutate cfg.Exits")
+	assert.Contains(t, snap.AppExits, discoveredExit)
+	assert.Contains(t, snap.AppExits, startupSavedExit)
+	assert.True(t, ec.hasExitPeer(discoveredExit))
+	assert.True(t, ec.hasExitPeer(startupSavedExit))
 
 	// Invalid/self exits are still rejected even with map discovery active.
 	require.Error(t, ec.SetAppExitRules([]AppExitRule{

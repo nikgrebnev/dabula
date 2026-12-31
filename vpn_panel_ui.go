@@ -502,9 +502,16 @@ dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
   }
 
   function renderHeader(s) {
-    const on = !!(s.exitClient && s.exitClient.defaultEnabled);
+    const ec = (s.exitClient || {});
+    const da = ec.default_action || (ec.defaultEnabled ? 'exit' : 'drop');
+    const on = da === 'exit' || da === 'direct';
+    const isDirect = da === 'direct';
     const btn = $('vpnToggleBtn');
-    btn.textContent = on ? t('vpn_on') : t('vpn_off');
+    if (isDirect) {
+      btn.textContent = t('vpn_direct') || 'Direct';
+    } else {
+      btn.textContent = on ? t('vpn_on') : t('vpn_off');
+    }
     btn.className = on ? 'on' : 'primary';
 
     const ksBtn = $('ksToggleBtn');
@@ -514,10 +521,17 @@ dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
     ksBtn.className = ksOn ? 'on' : (s.killswitch ? 'warn' : '');
     ksBtn.disabled = !os.killswitchSupported;
 
-    const active = (s.exitClient && s.exitClient.activeExit) || '\u2014';
+    const active = ec.activeExit || '\u2014';
     const actBadge = $('activeExitBadge');
-    actBadge.textContent = t('active_exit_prefix') + active;
-    actBadge.className = 'pill ' + (on && active !== '\u2014' ? 'ok' : 'info');
+    let badgeText = t('active_exit_prefix') + active;
+    if (isDirect) {
+      badgeText += ' (direct)';
+    }
+    if (ec.pending_sync) {
+      badgeText += ' [' + (t('pending_sync') || 'pending_sync') + ']';
+    }
+    actBadge.textContent = badgeText;
+    actBadge.className = 'pill ' + (on && (active !== '\u2014' || isDirect) ? 'ok' : 'info');
 
     const gw = os.activeGW || '\u2014';
     const ifc = os.activeIface ? ' (' + os.activeIface + ')' : '';
@@ -924,8 +938,10 @@ dialog .field-err{color:#ff7b72;font-size:12px;margin-top:6px;display:none}
 
   $('vpnToggleBtn').onclick = async () => {
     if (!state) return;
-    const nextOn = !(state.exitClient && state.exitClient.defaultEnabled);
-    const payload = { defaultEnabled: nextOn };
+    const ec = (state.exitClient || {});
+    const da = ec.default_action || (ec.defaultEnabled ? 'exit' : 'drop');
+    const nextOn = !(da === 'exit' || da === 'direct');
+    const payload = { defaultAction: nextOn ? 'exit' : 'drop' };
     let submittedProtect = false;
     if (nextOn && protectDirty) {
       payload.alwaysOn = $('optAlwaysOn').checked;

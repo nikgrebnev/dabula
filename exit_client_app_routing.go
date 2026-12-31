@@ -222,15 +222,9 @@ func (ec *exitClient) SetAppExitRules(rules []AppExitRule) error {
 	}
 
 	ec.mu.Lock()
-	configuredExits := make(map[netip.Addr]struct{}, len(ec.cfg.Exits))
-	for _, ex := range ec.cfg.Exits {
-		if ex.IsValid() {
-			configuredExits[ex.Unmap()] = struct{}{}
-		}
-	}
+	configuredExits := exitConfiguredSet(ec.cfg.Exits, ec.cfg.ExitGroups)
 
 	byUID := make(map[int32][]netip.Addr, len(rules))
-	var discoveredToAdd []netip.Addr
 	for _, r := range rules {
 		if r.UID < 0 {
 			ec.mu.Unlock()
@@ -246,20 +240,6 @@ func (ec *exitClient) SetAppExitRules(rules []AppExitRule) error {
 			return err
 		}
 		byUID[r.UID] = norm
-		if ec.hasMapDiscovery {
-			for _, ip := range norm {
-				if _, ok := configuredExits[ip]; !ok {
-					configuredExits[ip] = struct{}{}
-					discoveredToAdd = append(discoveredToAdd, ip)
-				}
-			}
-		}
-	}
-
-	if len(discoveredToAdd) > 0 {
-		ec.cfg.Exits = append(slices.Clone(ec.cfg.Exits), discoveredToAdd...)
-		ec.gen++
-		ec.publishSnapshotLocked()
 	}
 
 	ec.appMu.Lock()
@@ -272,20 +252,24 @@ func (ec *exitClient) SetAppExitRules(rules []AppExitRule) error {
 	}
 	ec.appMu.Unlock()
 
-	defaultEnabled := ec.cfg.DefaultEnabled
+	active := isDefaultActionActive(ec.cfg.DefaultAction) || ec.cfg.DefaultActionExplicit ||
+		len(ec.cachedRouteSetExits) > 0 || len(ec.cachedStaticExits) > 0 ||
+		len(ec.pinnedViaIPs) > 0 || len(ec.cfg.ExitGroups) > 0
 	ec.mu.Unlock()
 
-	if defaultEnabled && len(next.extraExits) > 0 {
+	if active && len(next.extraExits) > 0 {
 		ec.refreshAppHealthSnapshot(next.extraExits)
 	}
 	ec.nudgeMonitor()
 	return nil
 }
 
-// reconcileAppExitRulesLocked prunes exits removed from cfg.Exits out of any
-// active per-UID rules, removing rules whose exit list becomes empty. Caller
-// must hold ec.mu.
-func (ec *exitClient) reconcileAppExitRulesLocked(allowedExits []netip.Addr) {
+// reconcileAppExitRulesLocked prunes exits removed from cfg.Exits / cfg.ExitGroups
+// out of any active per-UID rules, removing rules whose exit list becomes empty.
+// When hasMapDiscovery is true, only exits in (prevConfigured \ nextConfigured)
+// are pruned so MeshMap-discovered app rules survive Configure().
+// Caller must hold ec.mu.
+func (ec *exitClient) reconcileAppExitRulesLocked(prevConfigured, nextConfigured map[netip.Addr]struct{}) {
 	ec.appMu.Lock()
 	defer ec.appMu.Unlock()
 
@@ -294,16 +278,19 @@ func (ec *exitClient) reconcileAppExitRulesLocked(allowedExits []netip.Addr) {
 		return
 	}
 
-	allowedSet := make(map[netip.Addr]struct{}, len(allowedExits))
-	for _, ex := range allowedExits {
-		if ex.IsValid() {
-			allowedSet[ex.Unmap()] = struct{}{}
+	shouldKeep := func(ip netip.Addr) bool {
+		if !ec.hasMapDiscovery {
+			_, ok := nextConfigured[ip]
+			return ok
 		}
+		_, wasConfigured := prevConfigured[ip]
+		_, stillConfigured := nextConfigured[ip]
+		return !wasConfigured || stillConfigured
 	}
 
 	needsPrune := false
 	for _, ex := range prev.extraExits {
-		if _, ok := allowedSet[ex]; !ok {
+		if !shouldKeep(ex) {
 			needsPrune = true
 			break
 		}
@@ -316,7 +303,7 @@ func (ec *exitClient) reconcileAppExitRulesLocked(allowedExits []netip.Addr) {
 	for uid, exits := range prev.byUID {
 		kept := make([]netip.Addr, 0, len(exits))
 		for _, ip := range exits {
-			if _, ok := allowedSet[ip]; ok {
+			if shouldKeep(ip) {
 				kept = append(kept, ip)
 			}
 		}
@@ -389,12 +376,16 @@ func (ec *exitClient) AppExitRules() []AppExitRule {
 }
 
 func (ec *exitClient) refreshAppHealthSnapshot(extraExits []netip.Addr) {
-	if snap := ec.routeSnap.Load(); snap == nil || !snap.defaultEnabled {
+	if snap := ec.routeSnap.Load(); snap == nil {
 		return
 	}
 	now := ec.now()
 	ec.probeMu.Lock()
-	defer ec.probeMu.Unlock()
+	ec.mu.Lock()
+	coldGrace := ec.coldGraceLocked()
+	rebindGraceUntil := ec.rebindGraceUntil
+	ec.mu.Unlock()
+	inRebindGrace := !rebindGraceUntil.IsZero() && now.Before(rebindGraceUntil)
 
 	var peers map[netip.Addr]exitPeerHealth
 	if cur := ec.healthSnap.Load(); cur != nil && len(cur.peers) > 0 {
@@ -402,10 +393,15 @@ func (ec *exitClient) refreshAppHealthSnapshot(extraExits []netip.Addr) {
 	} else {
 		peers = make(map[netip.Addr]exitPeerHealth, len(extraExits))
 	}
-	for _, ip := range extraExits {
-		peers[ip] = ec.probeFn(ip, now)
+	for _, raw := range extraExits {
+		if !raw.IsValid() {
+			continue
+		}
+		ip := raw.Unmap()
+		peers[ip] = ec.probeAndTrackColdLocked(ip, now, coldGrace, inRebindGrace)
 	}
 	ec.healthSnap.Store(&exitHealthSnapshot{peers: peers})
+	ec.probeMu.Unlock()
 }
 
 func validateAppExitAddrs(uid int32, exits []netip.Addr, isSelf func(netip.Addr) bool, configured map[netip.Addr]struct{}, allowDiscovered bool) ([]netip.Addr, error) {
@@ -436,59 +432,59 @@ func validateAppExitAddrs(uid int32, exits []netip.Addr, isSelf func(netip.Addr)
 	return out, nil
 }
 
-func defaultExitResult(snap *exitRouteSnapshot) (netip.Addr, bool) {
-	if snap.defaultEnabled && snap.activeExit.IsValid() {
-		return snap.activeExit, true
-	}
-	return netip.Addr{}, false
-}
-
-// RouteForPacket selects the exit gateway for fp, preserving RouteFor semantics
-// while applying per-app UID multi-exit rules for eligible TCP/UDP flows when
-// both per-app rules and a ConnectionUIDResolver are configured.
-func (ec *exitClient) RouteForPacket(fp *firewall.Packet) (netip.Addr, bool) {
-	if ec == nil || fp == nil || !fp.RemoteAddr.IsValid() {
-		return netip.Addr{}, false
-	}
-	if m := ec.probePortOverrides.Load(); m != nil {
-		if fp.LocalPort != 0 && (fp.Protocol == iputil.IPProtocolTCP || fp.Protocol == iputil.IPProtocolUDP) {
-			if target, ok := (*m)[fp.LocalPort]; ok && target.IsValid() {
-				return target, true
-			}
-		}
+// RouteDefault evaluates Layer 7 (per-app UID exit rules first, then
+// default_action: "exit", "direct" subject to pending_sync fail-closed
+// suppression, or "drop").
+func (ec *exitClient) RouteDefault(fp *firewall.Packet) (exitRouteDecision, netip.Addr) {
+	if ec == nil {
+		return exitRouteNoMatch, netip.Addr{}
 	}
 	snap := ec.routeSnap.Load()
 	if snap == nil {
-		return netip.Addr{}, false
-	}
-	dst := fp.RemoteAddr.Unmap()
-	if snap.splitTable != nil {
-		if rule, ok := snap.splitTable.Lookup(dst); ok {
-			if rule.Direct {
-				return netip.Addr{}, true
-			}
-			return rule.Via, true
-		}
-	}
-	if !snap.defaultEnabled {
-		return netip.Addr{}, false
+		return exitRouteNoMatch, netip.Addr{}
 	}
 
+	if fp != nil && fp.RemoteAddr.IsValid() {
+		if dec, gw, matched := ec.routeAppRule(fp); matched {
+			return dec, gw
+		}
+	}
+
+	switch snap.defaultAction {
+	case "exit":
+		if snap.activeExit.IsValid() {
+			return exitRoutePeer, snap.activeExit
+		}
+		return exitRouteDrop, netip.Addr{}
+	case "direct":
+		if snap.pendingSync {
+			return exitRouteDrop, netip.Addr{}
+		}
+		return exitRouteDirect, netip.Addr{}
+	default:
+		if snap.defaultActionExplicit {
+			return exitRouteDrop, netip.Addr{}
+		}
+		return exitRouteNoMatch, netip.Addr{}
+	}
+}
+
+func (ec *exitClient) routeAppRule(fp *firewall.Packet) (exitRouteDecision, netip.Addr, bool) {
 	// Zero-overhead fast path when per-app routing is unused.
 	appSnap := ec.appRulesSnap.Load()
 	if appSnap == nil || len(appSnap.byUID) == 0 {
-		return defaultExitResult(snap)
+		return exitRouteNoMatch, netip.Addr{}, false
 	}
 	resHolder := ec.uidResolver.Load()
 	if resHolder == nil || resHolder.fn == nil {
-		return defaultExitResult(snap)
+		return exitRouteNoMatch, netip.Addr{}, false
 	}
-
 	if fp.Fragment || fp.LocalPort == 0 || fp.RemotePort == 0 ||
 		(fp.Protocol != iputil.IPProtocolTCP && fp.Protocol != iputil.IPProtocolUDP) {
-		return defaultExitResult(snap)
+		return exitRouteNoMatch, netip.Addr{}, false
 	}
 
+	dst := fp.RemoteAddr.Unmap()
 	key := appFlowKey{
 		proto:   fp.Protocol,
 		srcAddr: fp.LocalAddr.Unmap(),
@@ -501,7 +497,7 @@ func (ec *exitClient) RouteForPacket(fp *firewall.Packet) (netip.Addr, bool) {
 	healthSnap := ec.healthSnap.Load()
 	if ec.flowCache != nil {
 		if entry, hit := ec.flowCache.lookup(key, appSnap.gen, now); hit {
-			return ec.resolveCachedFlow(key, entry, appSnap, healthSnap, snap, now)
+			return ec.resolveCachedFlow(key, entry, appSnap, healthSnap, now)
 		}
 	}
 
@@ -523,7 +519,7 @@ func (ec *exitClient) RouteForPacket(fp *firewall.Packet) (netip.Addr, bool) {
 				expiresAt:   now.Add(ttl),
 			}, now)
 		}
-		return defaultExitResult(snap)
+		return exitRouteNoMatch, netip.Addr{}, false
 	}
 
 	chosen := selectBestExitFrom(allowed, healthSnap)
@@ -537,7 +533,23 @@ func (ec *exitClient) RouteForPacket(fp *firewall.Packet) (netip.Addr, bool) {
 			expiresAt:   now.Add(appFlowCacheTTL),
 		}, now)
 	}
-	return chosen, true
+	if !chosen.IsValid() {
+		return exitRouteDrop, netip.Addr{}, true
+	}
+	return exitRoutePeer, chosen, true
+}
+
+// RouteForPacket selects the exit gateway for fp as a compatibility wrapper over
+// RouteExplicit (Layers 2-5) followed by RouteDefault (Layer 7).
+func (ec *exitClient) RouteForPacket(fp *firewall.Packet) (netip.Addr, bool) {
+	if ec == nil || fp == nil || !fp.RemoteAddr.IsValid() {
+		return netip.Addr{}, false
+	}
+	if dec, gw := ec.RouteExplicit(fp); dec != exitRouteNoMatch {
+		return decisionToLegacy(dec, gw)
+	}
+	dec, gw := ec.RouteDefault(fp)
+	return decisionToLegacy(dec, gw)
 }
 
 func (ec *exitClient) resolveCachedFlow(
@@ -545,9 +557,8 @@ func (ec *exitClient) resolveCachedFlow(
 	entry appFlowEntry,
 	appSnap *appRulesSnapshot,
 	healthSnap *exitHealthSnapshot,
-	snap *exitRouteSnapshot,
 	now time.Time,
-) (netip.Addr, bool) {
+) (exitRouteDecision, netip.Addr, bool) {
 	needRefresh := now.Sub(entry.lastRefresh) >= appFlowCacheSlidingRefresh
 	if !entry.hasRule {
 		if entry.uid >= 0 && needRefresh {
@@ -559,17 +570,17 @@ func (ec *exitClient) resolveCachedFlow(
 			}
 			ec.flowCache.mu.Unlock()
 		}
-		return defaultExitResult(snap)
+		return exitRouteNoMatch, netip.Addr{}, false
 	}
 
 	allowed, ok := appSnap.byUID[entry.uid]
 	if !ok || len(allowed) == 0 {
-		return defaultExitResult(snap)
+		return exitRouteNoMatch, netip.Addr{}, false
 	}
 	stillAllowed := entry.exit.IsValid() && slices.Contains(allowed, entry.exit)
 	stillHealthy := stillAllowed && isExitHealthyInSnap(healthSnap, entry.exit)
 	if stillHealthy && !needRefresh {
-		return entry.exit, true
+		return exitRoutePeer, entry.exit, true
 	}
 
 	chosen := entry.exit
@@ -589,7 +600,10 @@ func (ec *exitClient) resolveCachedFlow(
 		ec.flowCache.entries[key] = cur
 	}
 	ec.flowCache.mu.Unlock()
-	return chosen, true
+	if !chosen.IsValid() {
+		return exitRouteDrop, netip.Addr{}, true
+	}
+	return exitRoutePeer, chosen, true
 }
 
 func isExitHealthyInSnap(healthSnap *exitHealthSnapshot, ip netip.Addr) bool {

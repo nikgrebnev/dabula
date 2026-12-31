@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"github.com/rcrowley/go-metrics"
 	"github.com/slackhq/nebula/config"
 	"github.com/slackhq/nebula/header"
+	"github.com/slackhq/nebula/routetable"
 )
 
 type socks5ReplyError struct {
@@ -43,6 +45,8 @@ type proxyRouterOptions struct {
 	WarmPeer             func(ip netip.Addr)
 	Now                  func() time.Time
 	WarmInterval         time.Duration
+	RouteTableRegistry   *routetable.Registry
+	RouteSetResolver     func(assetID string) (string, bool)
 	allowLoopbackForTest bool
 }
 
@@ -68,6 +72,12 @@ type proxyRouter struct {
 
 	startedListens []string
 	policy         atomic.Pointer[proxyRouterPolicy]
+
+	reloadMu      sync.Mutex
+	rtReg         *routetable.Registry
+	ownsRTReg     bool
+	assetResolver func(assetID string) (string, bool)
+	routeSetSwaps atomic.Int64
 
 	cooldownMu    sync.Mutex
 	cooldownUntil map[netip.AddrPort]time.Time
@@ -156,6 +166,8 @@ func newProxyRouter(parentCtx context.Context, opts proxyRouterOptions) (*proxyR
 		warmInterval:         warmInterval,
 		allowLoopbackForTest: opts.allowLoopbackForTest,
 		startedListens:       append([]string(nil), opts.Config.ListenOrder...),
+		rtReg:                opts.RouteTableRegistry,
+		assetResolver:        opts.RouteSetResolver,
 		cooldownUntil:        make(map[netip.AddrPort]time.Time),
 		listeners:            make(map[string]net.Listener, len(opts.Config.ListenOrder)),
 		boundAddrs:           make(map[string]string, len(opts.Config.ListenOrder)),
@@ -173,22 +185,24 @@ func newProxyRouter(parentCtx context.Context, opts proxyRouterOptions) (*proxyR
 		metricDialErrors:        metrics.GetOrRegisterCounter("proxy_router.dial_errors", nil),
 		metricProtocolErrors:    metrics.GetOrRegisterCounter("proxy_router.protocol_errors", nil),
 	}
+	pr.compilePolicyRouteSets(opts.Config.Policy)
 	pr.policy.Store(opts.Config.Policy)
 	return pr, nil
 }
 
 // newProxyRouterForInterface constructs a proxyRouter wired to Nebula's
 // Interface peer health, tunnel warmer, and live SIGHUP reload callback.
-func newProxyRouterForInterface(ctx context.Context, l *slog.Logger, c *config.C, ifce *Interface, cfg *proxyRouterConfig) (*proxyRouter, error) {
+func newProxyRouterForInterface(ctx context.Context, l *slog.Logger, c *config.C, ifce *Interface, cfg *proxyRouterConfig, rtReg *routetable.Registry) (*proxyRouter, error) {
 	var warmMu sync.Mutex
 	warmNB := make([]byte, 12)
 	warmOut := make([]byte, mtu)
 
 	pr, err := newProxyRouter(ctx, proxyRouterOptions{
-		Config:        cfg,
-		OwnOverlayIPs: ifce.myVpnAddrs,
-		VpnNetworks:   ifce.myVpnNetworksTable,
-		Logger:        l,
+		Config:             cfg,
+		OwnOverlayIPs:      ifce.myVpnAddrs,
+		VpnNetworks:        ifce.myVpnNetworksTable,
+		Logger:             l,
+		RouteTableRegistry: rtReg,
 		Probe: func(ip netip.Addr, now time.Time) exitPeerHealth {
 			return probeInterfacePeerHealth(ifce, ip, now)
 		},
@@ -255,6 +269,16 @@ func (pr *proxyRouter) Start() error {
 	pr.wg.Add(len(bound))
 	pr.closeMu.Unlock()
 
+	pr.reloadMu.Lock()
+	var ownedReg *routetable.Registry
+	if pr.ownsRTReg && pr.rtReg != nil {
+		ownedReg = pr.rtReg
+	}
+	pr.reloadMu.Unlock()
+	if ownedReg != nil {
+		ownedReg.Start(pr.ctx)
+	}
+
 	for _, cfgListen := range pr.startedListens {
 		ln := bound[cfgListen]
 		if pr.l != nil {
@@ -279,7 +303,7 @@ func (pr *proxyRouter) BoundAddr(cfgListen string) string {
 }
 
 // ReloadConfig validates and atomically swaps reloadable proxy_router pools,
-// listener rules, direct-path CIDRs, mark, concurrency cap, and timeouts.
+// listener rules, route_sets, direct-path CIDRs, mark, concurrency cap, and timeouts.
 func (pr *proxyRouter) ReloadConfig(c *config.C, r *config.Reload) {
 	if r != nil {
 		r.RestartRequiredIfChanged("proxy_router.enabled")
@@ -312,6 +336,12 @@ func (pr *proxyRouter) ReloadConfig(c *config.C, r *config.Reload) {
 		return
 	}
 
+	pr.reloadMu.Lock()
+	defer pr.reloadMu.Unlock()
+	if pr.isClosing() {
+		return
+	}
+
 	listenChanged := len(newPol.listeners) != len(pr.startedListens)
 	oldPol := pr.policy.Load()
 	if !listenChanged {
@@ -337,13 +367,34 @@ func (pr *proxyRouter) ReloadConfig(c *config.C, r *config.Reload) {
 				if _, ok := newPol.listeners[listenKey]; !ok {
 					if prevLP, prevOK := oldPol.listeners[listenKey]; prevOK {
 						newPol.listeners[listenKey] = prevLP
+						for ri := range prevLP.rules {
+							for _, rsName := range prevLP.rules[ri].routeSets {
+								if _, exists := newPol.routeSets[rsName]; !exists {
+									if rsCfg, oldExists := oldPol.routeSets[rsName]; oldExists {
+										if newPol.routeSets == nil {
+											newPol.routeSets = make(map[string]proxyRouterRouteSetConfig)
+										}
+										rsCfg.Countries = slices.Clone(rsCfg.Countries)
+										newPol.routeSets[rsName] = rsCfg
+										newPol.routeSetOrder = append(newPol.routeSetOrder, rsName)
+									}
+								}
+							}
+						}
 					}
 				}
 			}
 		}
 	}
 
+	pr.compilePolicyRouteSets(newPol)
+	if pr.ownsRTReg && pr.rtReg != nil && pr.isStarted() {
+		pr.rtReg.Start(pr.ctx)
+	}
 	pr.policy.Store(newPol)
+	if oldPol != nil {
+		oldPol.releaseRouteSets()
+	}
 	if newPol.hasWarmStandby() {
 		pr.ensureWarmStandbyRunning()
 	}
@@ -357,6 +408,137 @@ func (pr *proxyRouter) ReloadConfig(c *config.C, r *config.Reload) {
 			"failureCooldown", newPol.failureCooldown,
 		)
 	}
+}
+
+// SetRouteTableRegistry replaces the routetable.Registry used for route_sets
+// and recompiles active route_set handles against it.
+func (pr *proxyRouter) SetRouteTableRegistry(reg *routetable.Registry) {
+	if pr == nil {
+		return
+	}
+	pr.reloadMu.Lock()
+	defer pr.reloadMu.Unlock()
+	if pr.isClosing() || pr.rtReg == reg {
+		return
+	}
+	oldReg := pr.rtReg
+	oldOwns := pr.ownsRTReg
+	pr.rtReg = reg
+	pr.ownsRTReg = false
+
+	oldPol := pr.policy.Load()
+	if oldPol != nil {
+		newPol := oldPol.cloneForRouteSetRecompile()
+		pr.compilePolicyRouteSets(newPol)
+		pr.policy.Store(newPol)
+		oldPol.releaseRouteSets()
+	}
+	if oldOwns && oldReg != nil {
+		oldReg.Close()
+	}
+}
+
+// SetRouteSetResolver configures the assetID -> local file path resolver used
+// by asset-backed proxy_router route_sets.
+func (pr *proxyRouter) SetRouteSetResolver(fn func(assetID string) (path string, ok bool)) {
+	if pr == nil {
+		return
+	}
+	pr.reloadMu.Lock()
+	pr.assetResolver = fn
+	pr.reloadMu.Unlock()
+}
+
+// ReloadRouteSets re-resolves asset/path route_sets, swaps compiled matchers,
+// and releases previous handles cleanly.
+func (pr *proxyRouter) ReloadRouteSets() {
+	if pr == nil {
+		return
+	}
+	pr.reloadMu.Lock()
+	defer pr.reloadMu.Unlock()
+	if pr.isClosing() {
+		return
+	}
+	oldPol := pr.policy.Load()
+	if oldPol == nil {
+		return
+	}
+	newPol := oldPol.cloneForRouteSetRecompile()
+	pr.compilePolicyRouteSets(newPol)
+	if pr.ownsRTReg && pr.rtReg != nil && pr.isStarted() {
+		pr.rtReg.Start(pr.ctx)
+	}
+	pr.policy.Store(newPol)
+	oldPol.releaseRouteSets()
+}
+
+func (pr *proxyRouter) isClosing() bool {
+	pr.closeMu.RLock()
+	closing := pr.closing
+	pr.closeMu.RUnlock()
+	return closing
+}
+
+func (pr *proxyRouter) isStarted() bool {
+	pr.closeMu.RLock()
+	started := pr.started
+	pr.closeMu.RUnlock()
+	return started
+}
+
+func (pr *proxyRouter) onRouteSetSwap() {
+	pr.routeSetSwaps.Add(1)
+}
+
+func (pr *proxyRouter) compilePolicyRouteSets(pol *proxyRouterPolicy) {
+	if pol == nil || len(pol.routeSets) == 0 {
+		return
+	}
+	compiled := make(map[string]*proxyRouterCompiledRouteSet, len(pol.routeSets))
+	for _, name := range pol.routeSetOrder {
+		rs, ok := pol.routeSets[name]
+		if !ok {
+			continue
+		}
+		crs := &proxyRouterCompiledRouteSet{
+			name:     rs.Name,
+			optional: rs.Optional,
+		}
+		path := rs.Path
+		resolved := path != ""
+		if !resolved && rs.Asset != "" && pr.assetResolver != nil {
+			if p, ok := pr.assetResolver(rs.Asset); ok && strings.TrimSpace(p) != "" {
+				path = p
+				resolved = true
+			}
+		}
+		if resolved {
+			if pr.rtReg == nil {
+				pr.rtReg = routetable.NewRegistry(pr.l)
+				pr.ownsRTReg = true
+			}
+			var h *routetable.Handle
+			var err error
+			switch rs.Type {
+			case "cidr":
+				h, err = pr.rtReg.OpenCIDR(path, rs.WatchInterval, rs.Bounds)
+			case "mmdb":
+				h, err = pr.rtReg.OpenMMDB(path, rs.WatchInterval, rs.Countries, routetable.MMDBOptions{})
+			}
+			if err != nil {
+				if pr.l != nil {
+					pr.l.Warn("Failed to open proxy_router route_set", "name", rs.Name, "type", rs.Type, "path", path, "asset", rs.Asset, "error", err)
+				}
+			} else {
+				crs.loaded = true
+				crs.handle = h
+				crs.unsub = h.SubscribeOnSwap(pr.onRouteSetSwap)
+			}
+		}
+		compiled[name] = crs
+	}
+	pol.compiledRouteSets = compiled
 }
 
 func (pr *proxyRouter) ensureWarmStandbyRunning() {
@@ -433,6 +615,10 @@ func (pr *proxyRouter) Status() *statusProxyRouter {
 		}
 	}
 
+	var blocking []string
+	if pol != nil {
+		blocking = pol.blockingRouteSets()
+	}
 	return &statusProxyRouter{
 		Enabled:           true,
 		Listeners:         listeners,
@@ -449,12 +635,18 @@ func (pr *proxyRouter) Status() *statusProxyRouter {
 		Rejected:          pr.rejected.Load(),
 		DialErrors:        pr.dialErrors.Load(),
 		ProtocolErrors:    pr.protocolErrors.Load(),
+		PendingSync:       len(blocking) > 0,
+		BlockingRouteSets: blocking,
 	}
 }
 
 // Close stops accepting new connections on all listeners, tears down active
-// tunnels and the warm-standby goroutine, and waits until all goroutines exit.
+// tunnels and the warm-standby goroutine, releases route_set handles, and
+// waits until all goroutines exit.
 func (pr *proxyRouter) Close() error {
+	pr.reloadMu.Lock()
+	defer pr.reloadMu.Unlock()
+
 	pr.closeMu.Lock()
 	if pr.closing {
 		pr.closeMu.Unlock()
@@ -477,6 +669,15 @@ func (pr *proxyRouter) Close() error {
 		}
 	}
 	pr.wg.Wait()
+
+	if pol := pr.policy.Load(); pol != nil {
+		pol.releaseRouteSets()
+	}
+	if pr.ownsRTReg && pr.rtReg != nil {
+		pr.rtReg.Close()
+		pr.rtReg = nil
+		pr.ownsRTReg = false
+	}
 	return nil
 }
 
@@ -796,7 +997,27 @@ func normalizeProxyTarget(host string, literalIP netip.Addr, port uint16) (targe
 	if strings.Contains(host, "%") {
 		return "", netip.Addr{}, false, errEgressProxyDenied
 	}
+	if strings.ContainsAny(host, "[]") {
+		return "", netip.Addr{}, false, errEgressProxyBadReq
+	}
 	return host, netip.Addr{}, true, nil
+}
+
+func normalizeResolvedProxyIPs(addrs []netip.Addr) []netip.Addr {
+	out := make([]netip.Addr, 0, len(addrs))
+	seen := make(map[netip.Addr]struct{}, len(addrs))
+	for _, raw := range addrs {
+		if !raw.IsValid() || raw.Zone() != "" {
+			continue
+		}
+		u := raw.Unmap()
+		if _, dup := seen[u]; dup {
+			continue
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+	return out
 }
 
 func (pr *proxyRouter) dialRouted(listenKey, host string, literalIP netip.Addr, isDomain bool, port uint16) (net.Conn, error) {
@@ -809,29 +1030,187 @@ func (pr *proxyRouter) dialRouted(listenKey, host string, literalIP netip.Addr, 
 		return nil, errEgressProxyDenied
 	}
 
-	decision := lp.route(host, isDomain)
-	switch decision.action {
+	dialTimeout := pol.dialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = defaultProxyRouterDialTimeout
+	}
+	dialCtx, dialCancel := context.WithTimeout(pr.ctx, dialTimeout)
+	defer dialCancel()
+
+	if !isDomain {
+		seenBlockingUnloaded := false
+		for i := range lp.rules {
+			r := &lp.rules[i]
+			if len(r.domains) > 0 {
+				continue
+			}
+			if r.matchesIP(literalIP, pol.compiledRouteSets) {
+				return pr.executeRouteTarget(dialCtx, pol, r.target, seenBlockingUnloaded, host, literalIP, false, nil, port)
+			}
+			if r.target.action != proxyRouterActionDirect && r.hasBlockingUnloadedRouteSet(pol.compiledRouteSets) {
+				seenBlockingUnloaded = true
+			}
+		}
+		return pr.executeRouteTarget(dialCtx, pol, lp.defaultTarget, seenBlockingUnloaded, host, literalIP, false, nil, port)
+	}
+
+	normHost := normalizeProxyRouterHost(host)
+	seenBlockingUnloaded := false
+	for i := range lp.rules {
+		r := &lp.rules[i]
+		if len(r.domains) > 0 {
+			if r.matchesDomain(normHost) {
+				return pr.executeRouteTarget(dialCtx, pol, r.target, seenBlockingUnloaded, host, literalIP, true, nil, port)
+			}
+			continue
+		}
+		if !r.matchResolvedIP {
+			continue
+		}
+		if r.cidrTable == nil && !r.hasLoadedRouteSet(pol.compiledRouteSets) {
+			if r.target.action != proxyRouterActionDirect && r.hasBlockingUnloadedRouteSet(pol.compiledRouteSets) {
+				seenBlockingUnloaded = true
+			}
+			continue
+		}
+
+		// First evaluable IP/GeoIP rule with match_resolved_ip: true triggers
+		// a single lazy DNS resolution under a bounded sub-budget so slow DNS
+		// cannot starve remaining dial budget.
+		dnsBudget := min(dialTimeout/2, 2*time.Second)
+		if dnsBudget <= 0 {
+			dnsBudget = 2 * time.Second
+		}
+		dnsCtx, dnsCancel := context.WithTimeout(dialCtx, dnsBudget)
+		addrs, err := pr.resolver.LookupNetIP(dnsCtx, "ip", host)
+		dnsCancel()
+		if err != nil {
+			return nil, err
+		}
+		resolvedIPs := normalizeResolvedProxyIPs(addrs)
+		if len(resolvedIPs) == 0 {
+			return nil, fmt.Errorf("proxy_router resolved no addresses for %q", host)
+		}
+
+		ipMatched := make([]bool, len(resolvedIPs))
+		winIdx := -1
+		var winTarget proxyRouterRouteTarget
+		winBlocking := false
+		winIsRemotePool := false
+		var pinnedIPs []netip.Addr
+
+		for j := i; j < len(lp.rules); j++ {
+			rj := &lp.rules[j]
+			if len(rj.domains) > 0 {
+				if rj.matchesDomain(normHost) {
+					if winIdx == -1 {
+						winIdx = j
+						winTarget = rj.target
+						winBlocking = seenBlockingUnloaded
+						pinnedIPs = resolvedIPs
+						winIsRemotePool = pr.isRemotePoolTarget(pol, rj.target)
+					} else if winIsRemotePool && rj.target.action == proxyRouterActionDeny {
+						return nil, errEgressProxyDenied
+					}
+					for idx := range ipMatched {
+						ipMatched[idx] = true
+					}
+				}
+				continue
+			}
+			if !rj.matchResolvedIP {
+				continue
+			}
+
+			var rulePinned []netip.Addr
+			ruleHit := false
+			for idx, ip := range resolvedIPs {
+				if ipMatched[idx] {
+					continue
+				}
+				if rj.matchesIP(ip, pol.compiledRouteSets) {
+					ipMatched[idx] = true
+					ruleHit = true
+					rulePinned = append(rulePinned, ip)
+				}
+			}
+
+			if ruleHit {
+				if winIdx == -1 {
+					winIdx = j
+					winTarget = rj.target
+					winBlocking = seenBlockingUnloaded
+					pinnedIPs = rulePinned
+					winIsRemotePool = pr.isRemotePoolTarget(pol, rj.target)
+					if winTarget.action == proxyRouterActionDeny {
+						return nil, errEgressProxyDenied
+					}
+				} else if winIsRemotePool && rj.target.action == proxyRouterActionDeny {
+					return nil, errEgressProxyDenied
+				}
+			}
+
+			if rj.target.action != proxyRouterActionDirect && rj.hasBlockingUnloadedRouteSet(pol.compiledRouteSets) {
+				seenBlockingUnloaded = true
+			}
+		}
+
+		if winIdx == -1 {
+			return pr.executeRouteTarget(dialCtx, pol, lp.defaultTarget, seenBlockingUnloaded, host, literalIP, true, resolvedIPs, port)
+		}
+		return pr.executeRouteTarget(dialCtx, pol, winTarget, winBlocking, host, literalIP, true, pinnedIPs, port)
+	}
+
+	return pr.executeRouteTarget(dialCtx, pol, lp.defaultTarget, seenBlockingUnloaded, host, literalIP, true, nil, port)
+}
+
+func (pr *proxyRouter) isRemotePoolTarget(pol *proxyRouterPolicy, target proxyRouterRouteTarget) bool {
+	if target.action != proxyRouterActionPool || pol == nil {
+		return false
+	}
+	pool := pol.pools[target.pool]
+	return pool != nil && !pr.poolContainsSelf(pool)
+}
+
+func (pr *proxyRouter) executeRouteTarget(
+	dialCtx context.Context,
+	pol *proxyRouterPolicy,
+	target proxyRouterRouteTarget,
+	directSuppressed bool,
+	host string,
+	literalIP netip.Addr,
+	isDomain bool,
+	pinnedIPs []netip.Addr,
+	port uint16,
+) (net.Conn, error) {
+	switch target.action {
 	case proxyRouterActionDeny:
 		return nil, errEgressProxyDenied
 	case proxyRouterActionDirect:
+		if directSuppressed {
+			return nil, errEgressProxyDenied
+		}
 		pr.directConns.Add(1)
 		pr.metricDirectConns.Inc(1)
-		return pr.dialDirect(pol, host, literalIP, port)
+		return pr.dialDirect(dialCtx, pol, host, literalIP, pinnedIPs, port)
 	case proxyRouterActionPool:
-		pool := pol.pools[decision.pool]
+		pool := pol.pools[target.pool]
 		if pool == nil || len(pool.upstreams) == 0 {
 			return nil, errEgressProxyDenied
 		}
 		if pr.poolContainsSelf(pool) {
+			if directSuppressed {
+				return nil, errEgressProxyDenied
+			}
 			pr.selfShortCircuits.Add(1)
 			pr.metricSelfShortCircuits.Inc(1)
 			pr.directConns.Add(1)
 			pr.metricDirectConns.Inc(1)
-			return pr.dialDirect(pol, host, literalIP, port)
+			return pr.dialDirect(dialCtx, pol, host, literalIP, pinnedIPs, port)
 		}
 		pr.poolConns.Add(1)
 		pr.metricPoolConns.Inc(1)
-		return pr.dialPool(pol, pool, host, literalIP, isDomain, port)
+		return pr.dialPool(dialCtx, pol, pool, host, literalIP, isDomain, port)
 	default:
 		return nil, errEgressProxyDenied
 	}
@@ -841,7 +1220,7 @@ func (pr *proxyRouter) isDirectIPAllowed(pol *proxyRouterPolicy, ip netip.Addr) 
 	return isProxyIPAllowed(ip, pr.allowLoopbackForTest, pr.vpnNetworks, pol.hasAllowList, pol.allowTable, pol.denyTable)
 }
 
-func (pr *proxyRouter) dialDirect(pol *proxyRouterPolicy, host string, literalIP netip.Addr, port uint16) (net.Conn, error) {
+func (pr *proxyRouter) dialDirect(dialCtx context.Context, pol *proxyRouterPolicy, host string, literalIP netip.Addr, pinnedIPs []netip.Addr, port uint16) (net.Conn, error) {
 	control := proxyDialControl(
 		pr.l,
 		func() int {
@@ -859,15 +1238,20 @@ func (pr *proxyRouter) dialDirect(pol *proxyRouterPolicy, host string, literalIP
 			return pr.isDirectIPAllowed(cur, ip)
 		},
 	)
-	return dialProxyTarget(
-		pr.ctx,
+	dialTimeout := pol.dialTimeout
+	if deadline, ok := dialCtx.Deadline(); ok {
+		dialTimeout = max(time.Until(deadline), 0)
+	}
+	return dialProxyTargetWithPinned(
+		dialCtx,
 		pr.resolver,
-		pol.dialTimeout,
+		dialTimeout,
 		func(ip netip.Addr) bool { return pr.isDirectIPAllowed(pol, ip) },
 		control,
 		host,
 		literalIP,
 		port,
+		pinnedIPs,
 	)
 }
 
@@ -928,19 +1312,29 @@ func (pr *proxyRouter) rankUpstreams(pool *proxyRouterPool, now time.Time) []ran
 	return ranked
 }
 
-func (pr *proxyRouter) dialPool(pol *proxyRouterPolicy, pool *proxyRouterPool, host string, literalIP netip.Addr, isDomain bool, port uint16) (net.Conn, error) {
+func (pr *proxyRouter) dialPool(dialCtx context.Context, pol *proxyRouterPolicy, pool *proxyRouterPool, host string, literalIP netip.Addr, isDomain bool, port uint16) (net.Conn, error) {
 	now := pr.now()
 	ranked := pr.rankUpstreams(pool, now)
 	maxAttempts := min(len(ranked), proxyRouterMaxFailoverAttempts)
 
-	totalCtx, totalCancel := context.WithTimeout(pr.ctx, pol.dialTimeout)
-	defer totalCancel()
-	deadline, _ := totalCtx.Deadline()
+	deadline, hasDeadline := dialCtx.Deadline()
+	if !hasDeadline {
+		var cancel context.CancelFunc
+		dialCtx, cancel = context.WithTimeout(dialCtx, pol.dialTimeout)
+		defer cancel()
+		deadline, _ = dialCtx.Deadline()
+	}
 
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if pr.ctx.Err() != nil {
 			return nil, pr.ctx.Err()
+		}
+		if dialCtx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, dialCtx.Err()
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
@@ -955,15 +1349,22 @@ func (pr *proxyRouter) dialPool(pol *proxyRouterPolicy, pool *proxyRouterPool, h
 		}
 
 		cand := ranked[attempt]
-		conn, rep, err := pr.dialUpstreamSocks5(totalCtx, attemptTimeout, cand.upstream.addr, host, literalIP, isDomain, port)
+		conn, rep, err := pr.dialUpstreamSocks5(dialCtx, attemptTimeout, cand.upstream.addr, host, literalIP, isDomain, port)
 		if err == nil {
 			pr.clearCooldown(cand.upstream.addrPort)
 			return conn, nil
 		}
 
-		// Do not mark cooldown or fail over when our own context is shutting down.
+		// Do not mark cooldown or fail over when our own context or parent dialCtx
+		// is shutting down / expired (starvation from slow DNS must not poison healthy peers).
 		if pr.ctx.Err() != nil {
 			return nil, pr.ctx.Err()
+		}
+		if dialCtx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, dialCtx.Err()
 		}
 
 		// Upstream explicitly denied the destination by ruleset policy (0x02) or
@@ -993,11 +1394,11 @@ func (pr *proxyRouter) dialPool(pol *proxyRouterPolicy, pool *proxyRouterPool, h
 // NO-AUTH TCP CONNECT handshake, forwarding domain targets via ATYP 0x03 so DNS
 // always resolves on the exit node.
 func (pr *proxyRouter) dialUpstreamSocks5(parentCtx context.Context, timeout time.Duration, upstreamAddr, host string, literalIP netip.Addr, isDomain bool, port uint16) (net.Conn, byte, error) {
-	dialCtx, cancel := context.WithTimeout(parentCtx, timeout)
+	attemptCtx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
 	dialer := net.Dialer{Timeout: timeout}
-	conn, err := dialer.DialContext(dialCtx, "tcp", upstreamAddr)
+	conn, err := dialer.DialContext(attemptCtx, "tcp", upstreamAddr)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1006,8 +1407,8 @@ func (pr *proxyRouter) dialUpstreamSocks5(parentCtx context.Context, timeout tim
 	}
 
 	// Ensure context cancellation aborts an in-flight SOCKS5 handshake immediately.
-	stopAbort := context.AfterFunc(dialCtx, func() { _ = conn.Close() })
-	deadline, hasDeadline := dialCtx.Deadline()
+	stopAbort := context.AfterFunc(attemptCtx, func() { _ = conn.Close() })
+	deadline, hasDeadline := attemptCtx.Deadline()
 	if hasDeadline {
 		_ = conn.SetDeadline(deadline)
 	}
@@ -1016,8 +1417,8 @@ func (pr *proxyRouter) dialUpstreamSocks5(parentCtx context.Context, timeout tim
 	stopAbort()
 	if err != nil {
 		_ = conn.Close()
-		if dialCtx.Err() != nil && parentCtx.Err() == nil && rep == 0 {
-			return nil, 0, dialCtx.Err()
+		if attemptCtx.Err() != nil && parentCtx.Err() == nil && rep == 0 {
+			return nil, 0, attemptCtx.Err()
 		}
 		return nil, rep, err
 	}

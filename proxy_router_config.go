@@ -4,13 +4,16 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gaissmai/bart"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/routetable"
 )
 
 const (
@@ -52,18 +55,41 @@ type proxyRouterConfig struct {
 // Instances are immutable once constructed and swapped via atomic.Pointer so
 // connection handlers never take a lock.
 type proxyRouterPolicy struct {
-	pools           map[string]*proxyRouterPool
-	poolOrder       []string
-	listeners       map[string]*proxyRouterListenerPolicy
-	listenOrder     []string
-	mark            int
-	hasAllowList    bool
-	allowTable      *bart.Lite
-	denyTable       *bart.Lite
-	maxConns        int
-	dialTimeout     time.Duration
-	idleTimeout     time.Duration
-	failureCooldown time.Duration
+	pools             map[string]*proxyRouterPool
+	poolOrder         []string
+	routeSets         map[string]proxyRouterRouteSetConfig
+	routeSetOrder     []string
+	compiledRouteSets map[string]*proxyRouterCompiledRouteSet
+	listeners         map[string]*proxyRouterListenerPolicy
+	listenOrder       []string
+	mark              int
+	hasAllowList      bool
+	allowTable        *bart.Lite
+	denyTable         *bart.Lite
+	maxConns          int
+	dialTimeout       time.Duration
+	idleTimeout       time.Duration
+	failureCooldown   time.Duration
+	releaseOnce       sync.Once
+}
+
+type proxyRouterRouteSetConfig struct {
+	Name          string
+	Type          string
+	Path          string
+	Asset         string
+	Countries     []string
+	WatchInterval time.Duration
+	Optional      bool
+	Bounds        routetable.CIDRBounds
+}
+
+type proxyRouterCompiledRouteSet struct {
+	name     string
+	optional bool
+	loaded   bool
+	handle   *routetable.Handle
+	unsub    func()
 }
 
 type proxyRouterPool struct {
@@ -87,8 +113,12 @@ type proxyRouterListenerPolicy struct {
 }
 
 type proxyRouterRule struct {
-	target  proxyRouterRouteTarget
-	domains []string
+	target          proxyRouterRouteTarget
+	domains         []string
+	cidrs           []netip.Prefix
+	cidrTable       *bart.Lite
+	routeSets       []string
+	matchResolvedIP bool
 }
 
 type proxyRouterRouteTarget struct {
@@ -113,6 +143,8 @@ type statusProxyRouter struct {
 	Rejected          int64                       `json:"rejected"`
 	DialErrors        int64                       `json:"dialErrors"`
 	ProtocolErrors    int64                       `json:"protocolErrors"`
+	PendingSync       bool                        `json:"pending_sync,omitempty"`
+	BlockingRouteSets []string                    `json:"blocking_route_sets,omitempty"`
 }
 
 type statusProxyRouterListener struct {
@@ -195,7 +227,10 @@ func parseProxyRouterPolicy(c *config.C, ownOverlayIPs []netip.Addr) (*proxyRout
 	if p.pools, p.poolOrder, err = parseProxyRouterPools(c); err != nil {
 		return nil, err
 	}
-	if p.listeners, p.listenOrder, err = parseProxyRouterListeners(c, ownOverlayIPs, p.pools); err != nil {
+	if p.routeSets, p.routeSetOrder, err = parseProxyRouterRouteSets(c); err != nil {
+		return nil, err
+	}
+	if p.listeners, p.listenOrder, err = parseProxyRouterListeners(c, ownOverlayIPs, p.pools, p.routeSets); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -372,7 +407,184 @@ func parseProxyRouterUpstream(field, raw string) (proxyRouterUpstream, error) {
 	}, nil
 }
 
-func parseProxyRouterListeners(c *config.C, ownOverlayIPs []netip.Addr, pools map[string]*proxyRouterPool) (map[string]*proxyRouterListenerPolicy, []string, error) {
+func parseProxyRouterRouteSets(c *config.C) (map[string]proxyRouterRouteSetConfig, []string, error) {
+	raw := c.Get("proxy_router.route_sets")
+	if raw == nil {
+		return nil, nil, nil
+	}
+
+	out := make(map[string]proxyRouterRouteSetConfig)
+	var order []string
+
+	switch v := raw.(type) {
+	case map[string]any:
+		rawNames := make([]string, 0, len(v))
+		for rawName := range v {
+			rawNames = append(rawNames, rawName)
+		}
+		sort.Strings(rawNames)
+		for _, rawName := range rawNames {
+			name := strings.TrimSpace(rawName)
+			if name == "" {
+				return nil, nil, fmt.Errorf("proxy_router.route_sets contains an empty route_set name")
+			}
+			if _, dup := out[name]; dup {
+				return nil, nil, fmt.Errorf("proxy_router.route_sets contains duplicate route_set %q", name)
+			}
+			rm, ok := v[rawName].(map[string]any)
+			if !ok {
+				return nil, nil, fmt.Errorf("proxy_router.route_sets.%s must be a map, got %T", name, v[rawName])
+			}
+			rs, err := parseProxyRouterRouteSetEntry(fmt.Sprintf("proxy_router.route_sets.%s", name), name, rm)
+			if err != nil {
+				return nil, nil, err
+			}
+			out[name] = rs
+			order = append(order, name)
+		}
+	case []any:
+		for i, item := range v {
+			rm, ok := item.(map[string]any)
+			if !ok {
+				return nil, nil, fmt.Errorf("proxy_router.route_sets[%d] must be a map, got %T", i, item)
+			}
+			rs, err := parseProxyRouterRouteSetEntry(fmt.Sprintf("proxy_router.route_sets[%d]", i), "", rm)
+			if err != nil {
+				return nil, nil, err
+			}
+			if _, dup := out[rs.Name]; dup {
+				return nil, nil, fmt.Errorf("proxy_router.route_sets[%d]: duplicate name %q", i, rs.Name)
+			}
+			out[rs.Name] = rs
+			order = append(order, rs.Name)
+		}
+	default:
+		return nil, nil, fmt.Errorf("proxy_router.route_sets must be a map or list, got %T", raw)
+	}
+
+	if len(out) == 0 {
+		return nil, nil, nil
+	}
+	return out, order, nil
+}
+
+func parseProxyRouterRouteSetEntry(field, mapKey string, rm map[string]any) (proxyRouterRouteSetConfig, error) {
+	var rs proxyRouterRouteSetConfig
+
+	if rawName, exists := rm["name"]; exists && rawName != nil {
+		s, ok := rawName.(string)
+		if !ok {
+			return proxyRouterRouteSetConfig{}, fmt.Errorf("%s.name must be a string, got %T", field, rawName)
+		}
+		rs.Name = strings.TrimSpace(s)
+	}
+	if mapKey != "" {
+		if rs.Name != "" && rs.Name != mapKey {
+			return proxyRouterRouteSetConfig{}, fmt.Errorf("%s.name %q does not match map key %q", field, rs.Name, mapKey)
+		}
+		rs.Name = mapKey
+	}
+	if rs.Name == "" {
+		return proxyRouterRouteSetConfig{}, fmt.Errorf("%s: name is required", field)
+	}
+
+	if rawType, exists := rm["type"]; exists && rawType != nil {
+		s, ok := rawType.(string)
+		if !ok {
+			return proxyRouterRouteSetConfig{}, fmt.Errorf("%s.type must be a string, got %T", field, rawType)
+		}
+		rs.Type = strings.TrimSpace(s)
+	}
+	switch rs.Type {
+	case "cidr", "mmdb":
+	default:
+		return proxyRouterRouteSetConfig{}, fmt.Errorf("%s: type %q must be \"cidr\" or \"mmdb\"", field, rs.Type)
+	}
+
+	if rawPath, exists := rm["path"]; exists && rawPath != nil {
+		s, ok := rawPath.(string)
+		if !ok {
+			return proxyRouterRouteSetConfig{}, fmt.Errorf("%s.path must be a string, got %T", field, rawPath)
+		}
+		rs.Path = strings.TrimSpace(s)
+	}
+	if rawAsset, exists := rm["asset"]; exists && rawAsset != nil {
+		s, ok := rawAsset.(string)
+		if !ok {
+			return proxyRouterRouteSetConfig{}, fmt.Errorf("%s.asset must be a string, got %T", field, rawAsset)
+		}
+		rs.Asset = strings.TrimSpace(s)
+	}
+	if (rs.Path == "") == (rs.Asset == "") {
+		return proxyRouterRouteSetConfig{}, fmt.Errorf("%s: exactly one of path or asset must be set", field)
+	}
+
+	if rawCountries, exists := rm["countries"]; exists && rawCountries != nil {
+		countries, err := parseRouteSetStringSlice(field+".countries", rawCountries)
+		if err != nil {
+			return proxyRouterRouteSetConfig{}, err
+		}
+		rs.Countries = countries
+	}
+	if len(rs.Countries) > 0 {
+		if rs.Type == "cidr" {
+			return proxyRouterRouteSetConfig{}, fmt.Errorf("%s: countries is not allowed for type \"cidr\"", field)
+		}
+		seenC := make(map[string]struct{}, len(rs.Countries))
+		normCountries := make([]string, 0, len(rs.Countries))
+		for i, c := range rs.Countries {
+			norm := strings.ToUpper(strings.TrimSpace(c))
+			if norm == "" {
+				return proxyRouterRouteSetConfig{}, fmt.Errorf("%s.countries[%d] must not be empty", field, i)
+			}
+			if _, dup := seenC[norm]; dup {
+				continue
+			}
+			seenC[norm] = struct{}{}
+			normCountries = append(normCountries, norm)
+		}
+		rs.Countries = normCountries
+	} else if rs.Type == "mmdb" {
+		return proxyRouterRouteSetConfig{}, fmt.Errorf("%s: countries is required for type \"mmdb\"", field)
+	}
+
+	if rawWI, exists := rm["watch_interval"]; exists && rawWI != nil {
+		d, err := parseRouteSetNonNegDuration(field+".watch_interval", rawWI)
+		if err != nil {
+			return proxyRouterRouteSetConfig{}, err
+		}
+		rs.WatchInterval = d
+	}
+
+	if rawOpt, exists := rm["optional"]; exists && rawOpt != nil {
+		b, err := parseBoolValue(field+".optional", rawOpt)
+		if err != nil {
+			return proxyRouterRouteSetConfig{}, err
+		}
+		rs.Optional = b
+	}
+
+	bounds, err := parseRouteSetBounds(rm)
+	if err != nil {
+		return proxyRouterRouteSetConfig{}, fmt.Errorf("%s: %w", field, err)
+	}
+	if bounds.MinPrefixes < 0 || bounds.MaxPrefixes < 0 || bounds.MinV4Bits < 0 || bounds.MinV6Bits < 0 {
+		return proxyRouterRouteSetConfig{}, fmt.Errorf("%s: bounds must be >= 0", field)
+	}
+	if bounds.MinPrefixes > 0 && bounds.MaxPrefixes > 0 && bounds.MinPrefixes > bounds.MaxPrefixes {
+		return proxyRouterRouteSetConfig{}, fmt.Errorf("%s: min_prefixes (%d) > max_prefixes (%d)", field, bounds.MinPrefixes, bounds.MaxPrefixes)
+	}
+	if bounds.MinV4Bits > 32 {
+		return proxyRouterRouteSetConfig{}, fmt.Errorf("%s: min_v4_bits (%d) > 32", field, bounds.MinV4Bits)
+	}
+	if bounds.MinV6Bits > 128 {
+		return proxyRouterRouteSetConfig{}, fmt.Errorf("%s: min_v6_bits (%d) > 128", field, bounds.MinV6Bits)
+	}
+	rs.Bounds = bounds
+	return rs, nil
+}
+
+func parseProxyRouterListeners(c *config.C, ownOverlayIPs []netip.Addr, pools map[string]*proxyRouterPool, routeSets map[string]proxyRouterRouteSetConfig) (map[string]*proxyRouterListenerPolicy, []string, error) {
 	raw := c.Get("proxy_router.listeners")
 	if raw == nil {
 		return nil, nil, fmt.Errorf("proxy_router.listeners is required and must be non-empty when proxy_router.enabled is true")
@@ -392,7 +604,7 @@ func parseProxyRouterListeners(c *config.C, ownOverlayIPs []netip.Addr, pools ma
 		if !ok {
 			return nil, nil, fmt.Errorf("proxy_router.listeners[%d] must be a map, got %T", i, item)
 		}
-		lp, err := parseProxyRouterListener(i, em, ownOverlayIPs, pools)
+		lp, err := parseProxyRouterListener(i, em, ownOverlayIPs, pools, routeSets)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -405,7 +617,7 @@ func parseProxyRouterListeners(c *config.C, ownOverlayIPs []netip.Addr, pools ma
 	return listeners, order, nil
 }
 
-func parseProxyRouterListener(idx int, em map[string]any, ownOverlayIPs []netip.Addr, pools map[string]*proxyRouterPool) (*proxyRouterListenerPolicy, error) {
+func parseProxyRouterListener(idx int, em map[string]any, ownOverlayIPs []netip.Addr, pools map[string]*proxyRouterPool, routeSets map[string]proxyRouterRouteSetConfig) (*proxyRouterListenerPolicy, error) {
 	prefix := fmt.Sprintf("proxy_router.listeners[%d]", idx)
 	rawListen, exists := em["listen"]
 	if !exists || rawListen == nil {
@@ -483,7 +695,7 @@ func parseProxyRouterListener(idx int, em map[string]any, ownOverlayIPs []netip.
 			if !ok {
 				return nil, fmt.Errorf("%s.rules[%d] must be a map, got %T", prefix, ri, rItem)
 			}
-			rule, err := parseProxyRouterRule(fmt.Sprintf("%s.rules[%d]", prefix, ri), rm, pools)
+			rule, err := parseProxyRouterRule(fmt.Sprintf("%s.rules[%d]", prefix, ri), rm, pools, routeSets)
 			if err != nil {
 				return nil, err
 			}
@@ -498,7 +710,7 @@ func parseProxyRouterListener(idx int, em map[string]any, ownOverlayIPs []netip.
 	}, nil
 }
 
-func parseProxyRouterRule(prefix string, rm map[string]any, pools map[string]*proxyRouterPool) (proxyRouterRule, error) {
+func parseProxyRouterRule(prefix string, rm map[string]any, pools map[string]*proxyRouterPool, definedRouteSets map[string]proxyRouterRouteSetConfig) (proxyRouterRule, error) {
 	var poolName string
 	hasPool := false
 	if rawPool, exists := rm["pool"]; exists && rawPool != nil {
@@ -547,35 +759,152 @@ func parseProxyRouterRule(prefix string, rm map[string]any, pools map[string]*pr
 		}
 	}
 
-	rawDomains, exists := rm["domains"]
-	if !exists || rawDomains == nil {
-		return proxyRouterRule{}, fmt.Errorf("%s.domains is required and must be non-empty", prefix)
+	rawDomains, domainsSet := rm["domains"]
+	domainsPresent := domainsSet && rawDomains != nil
+	rawCIDRs, cidrsSet := rm["cidrs"]
+	cidrsPresent := cidrsSet && rawCIDRs != nil
+	rawRouteSets, routeSetsSet := rm["route_sets"]
+	routeSetsPresent := routeSetsSet && rawRouteSets != nil
+
+	if domainsPresent && (cidrsPresent || routeSetsPresent) {
+		return proxyRouterRule{}, fmt.Errorf("%s: domains cannot be combined with cidrs or route_sets", prefix)
 	}
-	domainList, err := parseStrictStringSlice(prefix+".domains", rawDomains)
-	if err != nil {
-		return proxyRouterRule{}, err
-	}
-	if len(domainList) == 0 {
-		return proxyRouterRule{}, fmt.Errorf("%s.domains must not be empty", prefix)
-	}
-	domains := make([]string, 0, len(domainList))
-	seen := make(map[string]struct{}, len(domainList))
-	for di, d := range domainList {
-		norm, err := normalizeProxyRouterDomainRule(d)
+
+	matchResolvedIP := false
+	if rawMatchResolved, exists := rm["match_resolved_ip"]; exists && rawMatchResolved != nil {
+		b, err := parseBoolValue(prefix+".match_resolved_ip", rawMatchResolved)
 		if err != nil {
-			return proxyRouterRule{}, fmt.Errorf("%s.domains[%d] %q: %w", prefix, di, d, err)
+			return proxyRouterRule{}, err
 		}
-		if _, dup := seen[norm]; dup {
-			continue
+		matchResolvedIP = b
+	}
+	if domainsPresent && matchResolvedIP {
+		return proxyRouterRule{}, fmt.Errorf("%s: match_resolved_ip is not allowed with domains", prefix)
+	}
+
+	var domains []string
+	if domainsPresent {
+		domainList, err := parseStrictStringSlice(prefix+".domains", rawDomains)
+		if err != nil {
+			return proxyRouterRule{}, err
 		}
-		seen[norm] = struct{}{}
-		domains = append(domains, norm)
+		if len(domainList) == 0 {
+			return proxyRouterRule{}, fmt.Errorf("%s.domains must not be empty", prefix)
+		}
+		domains = make([]string, 0, len(domainList))
+		seen := make(map[string]struct{}, len(domainList))
+		for di, d := range domainList {
+			norm, err := normalizeProxyRouterDomainRule(d)
+			if err != nil {
+				return proxyRouterRule{}, fmt.Errorf("%s.domains[%d] %q: %w", prefix, di, d, err)
+			}
+			if _, dup := seen[norm]; dup {
+				continue
+			}
+			seen[norm] = struct{}{}
+			domains = append(domains, norm)
+		}
+	}
+
+	var cidrs []netip.Prefix
+	var cidrTable *bart.Lite
+	if cidrsPresent {
+		cidrList, err := parseStrictStringSlice(prefix+".cidrs", rawCIDRs)
+		if err != nil {
+			return proxyRouterRule{}, err
+		}
+		if len(cidrList) == 0 && !routeSetsPresent {
+			return proxyRouterRule{}, fmt.Errorf("%s.cidrs must not be empty", prefix)
+		}
+		if len(cidrList) > 0 {
+			cidrs, cidrTable, err = parseProxyRouterRuleCIDRs(prefix+".cidrs", cidrList)
+			if err != nil {
+				return proxyRouterRule{}, err
+			}
+		}
+	}
+
+	var ruleRouteSets []string
+	if routeSetsPresent {
+		rsList, err := parseStrictStringSlice(prefix+".route_sets", rawRouteSets)
+		if err != nil {
+			return proxyRouterRule{}, err
+		}
+		if len(rsList) == 0 && len(cidrs) == 0 {
+			return proxyRouterRule{}, fmt.Errorf("%s.route_sets must not be empty", prefix)
+		}
+		ruleRouteSets = make([]string, 0, len(rsList))
+		seenRS := make(map[string]struct{}, len(rsList))
+		for ri, rawRS := range rsList {
+			name := strings.TrimSpace(rawRS)
+			if name == "" {
+				return proxyRouterRule{}, fmt.Errorf("%s.route_sets[%d] must not be empty", prefix, ri)
+			}
+			if _, ok := definedRouteSets[name]; !ok {
+				return proxyRouterRule{}, fmt.Errorf("%s.route_sets[%d] references unknown route_set %q", prefix, ri, name)
+			}
+			if _, dup := seenRS[name]; dup {
+				continue
+			}
+			seenRS[name] = struct{}{}
+			ruleRouteSets = append(ruleRouteSets, name)
+		}
+	}
+
+	if len(domains) == 0 && len(cidrs) == 0 && len(ruleRouteSets) == 0 {
+		return proxyRouterRule{}, fmt.Errorf("%s: must specify domains, cidrs, or route_sets", prefix)
 	}
 
 	return proxyRouterRule{
-		target:  target,
-		domains: domains,
+		target:          target,
+		domains:         domains,
+		cidrs:           cidrs,
+		cidrTable:       cidrTable,
+		routeSets:       ruleRouteSets,
+		matchResolvedIP: matchResolvedIP,
 	}, nil
+}
+
+func parseProxyRouterRuleCIDRs(field string, rawList []string) ([]netip.Prefix, *bart.Lite, error) {
+	tbl := new(bart.Lite)
+	out := make([]netip.Prefix, 0, len(rawList))
+	for i, raw := range rawList {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return nil, nil, fmt.Errorf("%s[%d] must not be empty", field, i)
+		}
+		var p netip.Prefix
+		var err error
+		if strings.Contains(s, "/") {
+			p, err = netip.ParsePrefix(s)
+		} else {
+			var ip netip.Addr
+			ip, err = netip.ParseAddr(s)
+			if err == nil {
+				if ip.Zone() != "" {
+					return nil, nil, fmt.Errorf("%s[%d] %q must not contain an IPv6 zone", field, i, raw)
+				}
+				if ip.Is4() {
+					p = netip.PrefixFrom(ip, 32)
+				} else {
+					p = netip.PrefixFrom(ip, 128)
+				}
+			}
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s[%d] %q: %w", field, i, raw, err)
+		}
+		if p.Addr().Zone() != "" {
+			return nil, nil, fmt.Errorf("%s[%d] %q must not contain an IPv6 zone", field, i, raw)
+		}
+		if p.Addr().Is4In6() {
+			return nil, nil, fmt.Errorf("%s[%d] %q: IPv4-mapped IPv6 prefix is not allowed; use IPv4 CIDR", field, i, raw)
+		}
+		masked := p.Masked()
+		tbl.Insert(masked)
+		out = append(out, masked)
+	}
+	return out, tbl, nil
 }
 
 // parseProxyRouterListen validates that raw is a literal IP:port bound strictly
@@ -670,14 +999,148 @@ func matchProxyRouterDomain(normHost, normSuffix string) bool {
 	return false
 }
 
+func (r *proxyRouterRule) matchesDomain(normHost string) bool {
+	if r == nil || len(r.domains) == 0 {
+		return false
+	}
+	for _, suffix := range r.domains {
+		if matchProxyRouterDomain(normHost, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *proxyRouterRule) matchesIP(ip netip.Addr, compiled map[string]*proxyRouterCompiledRouteSet) bool {
+	if r == nil || !ip.IsValid() {
+		return false
+	}
+	u := ip.Unmap()
+	if r.cidrTable != nil && r.cidrTable.Contains(u) {
+		return true
+	}
+	for _, rsName := range r.routeSets {
+		if crs := compiled[rsName]; crs != nil && crs.loaded && crs.handle != nil && crs.handle.Contains(u) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *proxyRouterRule) hasLoadedRouteSet(compiled map[string]*proxyRouterCompiledRouteSet) bool {
+	if r == nil {
+		return false
+	}
+	for _, rsName := range r.routeSets {
+		if crs := compiled[rsName]; crs != nil && crs.loaded && crs.handle != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *proxyRouterRule) hasBlockingUnloadedRouteSet(compiled map[string]*proxyRouterCompiledRouteSet) bool {
+	if r == nil {
+		return false
+	}
+	for _, rsName := range r.routeSets {
+		crs := compiled[rsName]
+		if crs == nil || (!crs.loaded && !crs.optional) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *proxyRouterPolicy) cloneForRouteSetRecompile() *proxyRouterPolicy {
+	if p == nil {
+		return nil
+	}
+	cp := &proxyRouterPolicy{
+		pools:           p.pools,
+		poolOrder:       p.poolOrder,
+		routeSetOrder:   slices.Clone(p.routeSetOrder),
+		listeners:       p.listeners,
+		listenOrder:     p.listenOrder,
+		mark:            p.mark,
+		hasAllowList:    p.hasAllowList,
+		allowTable:      p.allowTable,
+		denyTable:       p.denyTable,
+		maxConns:        p.maxConns,
+		dialTimeout:     p.dialTimeout,
+		idleTimeout:     p.idleTimeout,
+		failureCooldown: p.failureCooldown,
+	}
+	if len(p.routeSets) > 0 {
+		cp.routeSets = make(map[string]proxyRouterRouteSetConfig, len(p.routeSets))
+		for k, rs := range p.routeSets {
+			rs.Countries = slices.Clone(rs.Countries)
+			cp.routeSets[k] = rs
+		}
+	}
+	return cp
+}
+
+func (p *proxyRouterPolicy) releaseRouteSets() {
+	if p == nil || len(p.compiledRouteSets) == 0 {
+		return
+	}
+	p.releaseOnce.Do(func() {
+		for _, crs := range p.compiledRouteSets {
+			if crs == nil {
+				continue
+			}
+			if crs.unsub != nil {
+				crs.unsub()
+			}
+			if crs.handle != nil {
+				crs.handle.Release()
+			}
+		}
+	})
+}
+
+func (p *proxyRouterPolicy) blockingRouteSets() []string {
+	if p == nil || len(p.routeSets) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, lp := range p.listeners {
+		if lp == nil {
+			continue
+		}
+		for i := range lp.rules {
+			rule := &lp.rules[i]
+			if rule.target.action == proxyRouterActionDirect {
+				continue
+			}
+			for _, rsName := range rule.routeSets {
+				crs := p.compiledRouteSets[rsName]
+				if crs != nil && (crs.loaded || crs.optional) {
+					continue
+				}
+				if rsCfg, ok := p.routeSets[rsName]; ok && rsCfg.Optional {
+					continue
+				}
+				if _, dup := seen[rsName]; dup {
+					continue
+				}
+				seen[rsName] = struct{}{}
+				out = append(out, rsName)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (lp *proxyRouterListenerPolicy) route(host string, isDomain bool) proxyRouterRouteTarget {
 	if isDomain {
 		normHost := normalizeProxyRouterHost(host)
 		for _, rule := range lp.rules {
-			for _, suffix := range rule.domains {
-				if matchProxyRouterDomain(normHost, suffix) {
-					return rule.target
-				}
+			if rule.matchesDomain(normHost) {
+				return rule.target
 			}
 		}
 	}

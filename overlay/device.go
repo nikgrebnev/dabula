@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/netip"
 
+	"github.com/gaissmai/bart"
 	"github.com/slackhq/nebula/overlay/tio"
 	"github.com/slackhq/nebula/routing"
 )
@@ -32,4 +33,23 @@ type Device interface {
 // enforce destination-specific MTU limits without racing against reloads.
 type MTUProvider interface {
 	MTUFor(ip netip.Addr) int
+}
+
+// SpecificRoutesProvider returns unsafe_routes gateways matching ip only when
+// the longest-prefix match is more specific than /0 (Bits() > 0).
+// UserDevice intentionally does not implement this interface.
+type SpecificRoutesProvider interface {
+	SpecificRoutesFor(ip netip.Addr) routing.Gateways
+}
+
+func specificRoutesFromTree(rt *bart.Table[routing.Gateways], ip netip.Addr) routing.Gateways {
+	if rt == nil || !ip.IsValid() {
+		return nil
+	}
+	ip = ip.Unmap()
+	lpmPfx, val, ok := rt.LookupPrefixLPM(netip.PrefixFrom(ip, ip.BitLen()))
+	if ok && lpmPfx.Bits() > 0 {
+		return val
+	}
+	return nil
 }

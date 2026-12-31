@@ -9,13 +9,17 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gaissmai/bart"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/firewall"
 	"github.com/slackhq/nebula/header"
+	"github.com/slackhq/nebula/iputil"
+	"github.com/slackhq/nebula/routetable"
 )
 
 const (
@@ -26,6 +30,7 @@ const (
 	defaultExitStandbyWarmupInterval = 20 * time.Second
 	defaultExitStandbyWarmupCount    = 2
 	maxExitStandbyWarmupCount        = 3
+	maxExitRouteSetWarmupCount       = 32
 	maxDynamicSplitRoutes            = 4096
 	failbackMinRTTImproveMs          = 10.0
 	failbackMinRTTFraction           = 0.2
@@ -57,12 +62,32 @@ type dynamicSplitRoute struct {
 	domain    string
 }
 
+// ExitRouteSetConfig configures an external CIDR-list or GeoIP MMDB route set
+// for exitClient routing overrides.
+type ExitRouteSetConfig struct {
+	Name          string                `yaml:"name" json:"name"`
+	Type          string                `yaml:"type" json:"type"`
+	Path          string                `yaml:"path" json:"path,omitempty"`
+	Asset         string                `yaml:"asset" json:"asset,omitempty"`
+	Countries     []string              `yaml:"countries" json:"countries,omitempty"`
+	Action        string                `yaml:"action" json:"action"`
+	Via           []netip.Addr          `yaml:"via" json:"via,omitempty"`
+	ExitGroup     string                `yaml:"exit_group" json:"exit_group,omitempty"`
+	WatchInterval time.Duration         `yaml:"watch_interval" json:"watch_interval,omitempty"`
+	Optional      bool                  `yaml:"optional" json:"optional,omitempty"`
+	Bounds        routetable.CIDRBounds `yaml:"bounds,omitempty" json:"bounds,omitzero"`
+}
+
 // ExitClientConfig holds configuration for client-side Active-Standby exit
 // gateway routing and CIDR split policies. Traffic is never ECMP-balanced across
 // exits; only one exit is active for default traffic at any time.
 type ExitClientConfig struct {
 	DefaultEnabled        bool
+	DefaultAction         string
+	DefaultActionExplicit bool
+	DirectMode            string
 	Exits                 []netip.Addr
+	ExitGroups            map[string][]netip.Addr
 	PinManualExit         bool
 	AutoFailover          bool
 	AutoFailback          bool
@@ -71,23 +96,28 @@ type ExitClientConfig struct {
 	StandbyWarmupInterval time.Duration
 	StandbyWarmupCount    int
 	SplitRoutes           []ExitSplitRoute
+	RouteSets             []ExitRouteSetConfig
 }
 
 // ExitClientUpdate carries a partial or full runtime update for exitClient.
-// Nil pointer fields retain their current values; non-nil slice pointers replace
-// the list (an empty non-nil slice clears it).
+// Nil pointer fields retain their current values; non-nil slice or map pointers
+// replace the value (an empty non-nil slice or map clears it).
 type ExitClientUpdate struct {
-	DefaultEnabled        *bool             `json:"defaultEnabled,omitempty"`
-	Exits                 *[]netip.Addr     `json:"exits,omitempty"`
-	ActiveExit            *netip.Addr       `json:"activeExit,omitempty"`
-	PinManualExit         *bool             `json:"pinManualExit,omitempty"`
-	AutoFailover          *bool             `json:"autoFailover,omitempty"`
-	AutoFailback          *bool             `json:"autoFailback,omitempty"`
-	FailoverInterval      *time.Duration    `json:"failoverInterval,omitempty"`
-	FailoverThreshold     *int              `json:"failoverThreshold,omitempty"`
-	StandbyWarmupInterval *time.Duration    `json:"standbyWarmupInterval,omitempty"`
-	StandbyWarmupCount    *int              `json:"standbyWarmupCount,omitempty"`
-	SplitRoutes           *[]ExitSplitRoute `json:"splitRoutes,omitempty"`
+	DefaultEnabled        *bool   `json:"defaultEnabled,omitempty"`
+	DefaultAction         *string `json:"defaultAction,omitempty"`
+	defaultActionExplicit *bool
+	Exits                 *[]netip.Addr            `json:"exits,omitempty"`
+	ExitGroups            *map[string][]netip.Addr `json:"exitGroups,omitempty"`
+	ActiveExit            *netip.Addr              `json:"activeExit,omitempty"`
+	PinManualExit         *bool                    `json:"pinManualExit,omitempty"`
+	AutoFailover          *bool                    `json:"autoFailover,omitempty"`
+	AutoFailback          *bool                    `json:"autoFailback,omitempty"`
+	FailoverInterval      *time.Duration           `json:"failoverInterval,omitempty"`
+	FailoverThreshold     *int                     `json:"failoverThreshold,omitempty"`
+	StandbyWarmupInterval *time.Duration           `json:"standbyWarmupInterval,omitempty"`
+	StandbyWarmupCount    *int                     `json:"standbyWarmupCount,omitempty"`
+	SplitRoutes           *[]ExitSplitRoute        `json:"splitRoutes,omitempty"`
+	RouteSets             *[]ExitRouteSetConfig    `json:"routeSets,omitempty"`
 }
 
 // ExitNodeView is a live view of one candidate exit gateway (from mesh map
@@ -112,56 +142,118 @@ type ExitNodeView struct {
 	Healthy    bool       `json:"healthy"`
 }
 
+// exitRouteDecision represents the 4-state routing decision produced by exitClient.
+type exitRouteDecision uint8
+
+const (
+	exitRouteNoMatch exitRouteDecision = iota
+	exitRoutePeer
+	exitRouteDirect
+	exitRouteDrop
+)
+
+func (d exitRouteDecision) String() string {
+	switch d {
+	case exitRoutePeer:
+		return "peer"
+	case exitRouteDirect:
+		return "direct"
+	case exitRouteDrop:
+		return "drop"
+	default:
+		return "no_match"
+	}
+}
+
+// ExitRouteExplainResult describes the route evaluation outcome for RouteExplain
+// without performing DNS lookups.
+type ExitRouteExplainResult struct {
+	IP            netip.Addr `json:"ip"`
+	Layer         string     `json:"layer"`
+	Decision      string     `json:"decision"`
+	Target        netip.Addr `json:"target,omitzero"`
+	Rule          string     `json:"rule,omitempty"`
+	PendingSync   bool       `json:"pending_sync"`
+	SkippedLayers []string   `json:"skipped_layers,omitempty"`
+}
+
 // ExitClientSnapshot is an immutable point-in-time view of exitClient state and
 // enriched candidate exit health for runtime control APIs and the web panel.
 type ExitClientSnapshot struct {
-	DefaultEnabled        bool             `json:"defaultEnabled"`
-	ActiveExit            netip.Addr       `json:"activeExit,omitzero"`
-	Exits                 []netip.Addr     `json:"exits"`
-	AutoFailover          bool             `json:"autoFailover"`
-	AutoFailback          bool             `json:"autoFailback"`
-	FailoverInterval      time.Duration    `json:"failoverInterval"`
-	FailoverThreshold     int              `json:"failoverThreshold"`
-	StandbyWarmupInterval time.Duration    `json:"standbyWarmupInterval"`
-	StandbyWarmupCount    int              `json:"standbyWarmupCount"`
-	LastSwitchReason      string           `json:"lastSwitchReason,omitempty"`
-	LastSwitchAt          time.Time        `json:"lastSwitchAt,omitzero"`
-	SplitRoutes           []ExitSplitRoute `json:"splitRoutes"`
-	AvailableExits        []ExitNodeView   `json:"availableExits"`
+	DefaultEnabled        bool                    `json:"defaultEnabled"`
+	DefaultAction         string                  `json:"defaultAction"`
+	DefaultActionExplicit bool                    `json:"defaultActionExplicit"`
+	ActiveExit            netip.Addr              `json:"activeExit,omitzero"`
+	Exits                 []netip.Addr            `json:"exits"`
+	ExitGroups            map[string][]netip.Addr `json:"exitGroups,omitempty"`
+	AppExits              []netip.Addr            `json:"appExits,omitempty"`
+	AutoFailover          bool                    `json:"autoFailover"`
+	AutoFailback          bool                    `json:"autoFailback"`
+	FailoverInterval      time.Duration           `json:"failoverInterval"`
+	FailoverThreshold     int                     `json:"failoverThreshold"`
+	StandbyWarmupInterval time.Duration           `json:"standbyWarmupInterval"`
+	StandbyWarmupCount    int                     `json:"standbyWarmupCount"`
+	LastSwitchReason      string                  `json:"lastSwitchReason,omitempty"`
+	LastSwitchAt          time.Time               `json:"lastSwitchAt,omitzero"`
+	SplitRoutes           []ExitSplitRoute        `json:"splitRoutes"`
+	RouteSets             []ExitRouteSetConfig    `json:"routeSets,omitempty"`
+	PendingSync           bool                    `json:"pending_sync"`
+	DirectSuppressed      bool                    `json:"direct_suppressed"`
+	BlockingRouteSets     []string                `json:"blocking_route_sets,omitempty"`
+	AvailableExits        []ExitNodeView          `json:"availableExits"`
+	Gen                   uint64                  `json:"gen"`
 }
 
 // statusExitClient reports live exit_client state for /status.json when configured.
 type statusExitClient struct {
-	DefaultEnabled   bool             `json:"defaultEnabled"`
-	ActiveExit       string           `json:"activeExit,omitempty"`
-	Exits            []string         `json:"exits"`
-	AutoFailover     bool             `json:"autoFailover"`
-	AutoFailback     bool             `json:"autoFailback"`
-	LastSwitchReason string           `json:"lastSwitchReason,omitempty"`
-	LastSwitchAt     string           `json:"lastSwitchAt,omitempty"`
-	SplitRoutes      []ExitSplitRoute `json:"splitRoutes"`
-	AvailableExits   []ExitNodeView   `json:"availableExits"`
+	DefaultEnabled        bool                    `json:"defaultEnabled"`
+	DefaultAction         string                  `json:"defaultAction"`
+	DefaultActionExplicit bool                    `json:"defaultActionExplicit"`
+	ActiveExit            string                  `json:"activeExit,omitempty"`
+	Exits                 []string                `json:"exits"`
+	ExitGroups            map[string][]netip.Addr `json:"exitGroups,omitempty"`
+	AutoFailover          bool                    `json:"autoFailover"`
+	AutoFailback          bool                    `json:"autoFailback"`
+	LastSwitchReason      string                  `json:"lastSwitchReason,omitempty"`
+	LastSwitchAt          string                  `json:"lastSwitchAt,omitempty"`
+	SplitRoutes           []ExitSplitRoute        `json:"splitRoutes"`
+	RouteSets             []ExitRouteSetConfig    `json:"routeSets,omitempty"`
+	PendingSync           bool                    `json:"pending_sync"`
+	DirectSuppressed      bool                    `json:"direct_suppressed"`
+	BlockingRouteSets     []string                `json:"blocking_route_sets,omitempty"`
+	AvailableExits        []ExitNodeView          `json:"availableExits"`
 }
 
 // exitPeerHealth summarizes live tunnel health for one exit candidate.
 type exitPeerHealth struct {
-	Reachable   bool
-	Direct      bool
-	RTTMs       float64
-	LossPct     float64
-	LastProbeAt time.Time
-	BulkState   string
-	HasTunnel   bool
-	Name        string
-	Uplink      uint32
-	Via         netip.Addr
-	Chain       netip.Addr
+	Reachable           bool
+	Direct              bool
+	RTTMs               float64
+	LossPct             float64
+	LastProbeAt         time.Time
+	BulkState           string
+	HasTunnel           bool
+	HasPendingHandshake bool
+	ColdUnhealthy       bool
+	Name                string
+	Uplink              uint32
+	Via                 netip.Addr
+	Chain               netip.Addr
+}
+
+type peerColdState struct {
+	coldSince time.Time
+	attempted bool
+	hadTunnel bool
 }
 
 // isHealthy reports whether an exit node is eligible to carry traffic. A cold
-// exit with no tunnel yet is treated as healthy so selecting it immediately
-// initiates a handshake instead of immediately failing over away from it.
+// exit with no tunnel yet is treated as healthy unless ColdUnhealthy is set
+// after an attempted handshake/warmup exceeds the cold failover threshold.
 func (h exitPeerHealth) isHealthy() bool {
+	if h.ColdUnhealthy {
+		return false
+	}
 	if !h.HasTunnel {
 		return true
 	}
@@ -196,29 +288,47 @@ func failoverReasonDetail(h exitPeerHealth) string {
 	}
 }
 
-// exitRouteSnapshot is swapped atomically so packet-path RouteFor stays lock-free.
+type compiledRouteSet struct {
+	name       string
+	action     string
+	optional   bool
+	loaded     bool
+	handle     *routetable.Handle
+	unsub      func()
+	candidates []netip.Addr
+}
+
+// exitRouteSnapshot is swapped atomically so packet-path routing stays lock-free.
 type exitRouteSnapshot struct {
-	splitTable     *bart.Table[ExitSplitRoute]
-	defaultEnabled bool
-	activeExit     netip.Addr
-	exits          map[netip.Addr]struct{}
+	staticTable           *bart.Table[ExitSplitRoute]
+	dynamicTable          *bart.Table[ExitSplitRoute]
+	routeSets             []compiledRouteSet
+	defaultEnabled        bool
+	defaultAction         string
+	defaultActionExplicit bool
+	activeExit            netip.Addr
+	pendingSync           bool
+	directSuppressed      bool
+	exits                 map[netip.Addr]struct{}
 }
 
 type exitClientOptions struct {
-	Config        ExitClientConfig
-	PinManualExit bool
-	Logger        *slog.Logger
-	Now           func() time.Time
-	RebindGrace   time.Duration
-	Probe         func(ip netip.Addr, now time.Time) exitPeerHealth
-	MapNodes      func(now time.Time) []exitNatMapNode
-	IsSelf        func(ip netip.Addr) bool
-	OnChange      func(ExitClientSnapshot)
-	WarmPeer      func(ip netip.Addr)
+	Config             ExitClientConfig
+	PinManualExit      bool
+	Logger             *slog.Logger
+	Now                func() time.Time
+	RebindGrace        time.Duration
+	Probe              func(ip netip.Addr, now time.Time) exitPeerHealth
+	MapNodes           func(now time.Time) []exitNatMapNode
+	IsSelf             func(ip netip.Addr) bool
+	OnChange           func(ExitClientSnapshot)
+	WarmPeer           func(ip netip.Addr)
+	RouteTableRegistry *routetable.Registry
+	RouteSetResolver   func(assetID string) (string, bool)
 }
 
-// exitClient manages strict single-exit Active-Standby failover and longest-prefix
-// split routing on a Nebula client node.
+// exitClient manages strict single-exit Active-Standby failover and 7-layer
+// split/route-set/per-app routing on a Nebula client node.
 type exitClient struct {
 	l               *slog.Logger
 	nowFn           func() time.Time
@@ -239,7 +349,9 @@ type exitClient struct {
 	appGen      uint64
 	flowCache   *appFlowCache
 	probeMu     sync.Mutex
+	peerCold    map[netip.Addr]peerColdState
 	probePortMu sync.Mutex
+	routeSetMu  sync.Mutex
 
 	mu                  sync.Mutex
 	cfg                 ExitClientConfig
@@ -261,6 +373,20 @@ type exitClient struct {
 	lastSwitchAt        time.Time
 	dynamicRoutes       map[netip.Prefix]dynamicSplitRoute
 
+	pinnedViaIPs        []netip.Addr
+	cachedStaticTable   *bart.Table[ExitSplitRoute]
+	cachedStaticExits   map[netip.Addr]struct{}
+	cachedRouteSets     []compiledRouteSet
+	cachedRouteSetExits map[netip.Addr]struct{}
+	pendingSync         bool
+	directSuppressed    bool
+	blockingRouteSets   []string
+
+	rtReg         *routetable.Registry
+	ownsRTReg     bool
+	assetResolver func(assetID string) (string, bool)
+	onRouteChange func()
+
 	started    bool
 	closed     bool
 	stopCh     chan struct{}
@@ -269,9 +395,14 @@ type exitClient struct {
 	wg         sync.WaitGroup
 }
 
+func isDefaultActionActive(action string) bool {
+	return action == "exit" || action == "direct"
+}
+
 func defaultExitClientConfig() ExitClientConfig {
 	return ExitClientConfig{
 		DefaultEnabled:        false,
+		DefaultAction:         "drop",
 		AutoFailover:          true,
 		AutoFailback:          false,
 		FailoverInterval:      defaultExitFailoverInterval,
@@ -324,12 +455,21 @@ func newExitClient(opts exitClientOptions) (*exitClient, error) {
 		pinManualExit:       pinManualExit,
 		rebindGraceDuration: rebindGrace,
 		flowCache:           newAppFlowCache(appFlowCacheMaxEntries),
+		rtReg:               opts.RouteTableRegistry,
+		assetResolver:       opts.RouteSetResolver,
 		stopCh:              make(chan struct{}),
 		wakeCh:              make(chan struct{}, 1),
 		degradedCh:          make(chan struct{}, 1),
 	}
 	if len(cfg.Exits) > 0 {
 		ec.activeExit = cfg.Exits[0]
+	}
+	ec.rebuildStaticTableLocked()
+	if len(cfg.RouteSets) > 0 {
+		compiled, reg, ownsReg := ec.buildCompiledRouteSets(cfg.RouteSets, cfg.ExitGroups, ec.rtReg, ec.ownsRTReg, ec.assetResolver)
+		ec.rtReg = reg
+		ec.ownsRTReg = ownsReg
+		ec.setCompiledRouteSetsLocked(compiled)
 	}
 	ec.publishSnapshotLocked()
 	return ec, nil
@@ -374,45 +514,278 @@ func newExitClientForInterface(l *slog.Logger, c *config.C, ifce *Interface, ini
 	return ec, nil
 }
 
+func decisionToLegacy(dec exitRouteDecision, gw netip.Addr) (netip.Addr, bool) {
+	switch dec {
+	case exitRoutePeer:
+		return gw, true
+	case exitRouteDirect, exitRouteDrop:
+		return netip.Addr{}, true
+	default:
+		return netip.Addr{}, false
+	}
+}
+
+// RouteExplicit evaluates routing Layers 2-5 (probePortOverrides, staticTable,
+// dynamicTable, routeSets) without falling through to Layer 6 or Layer 7.
+func (ec *exitClient) RouteExplicit(fp *firewall.Packet) (exitRouteDecision, netip.Addr) {
+	if ec == nil || fp == nil || !fp.RemoteAddr.IsValid() {
+		return exitRouteNoMatch, netip.Addr{}
+	}
+	// Layer 2: per-source-port probe overrides.
+	if m := ec.probePortOverrides.Load(); m != nil {
+		if fp.LocalPort != 0 && (fp.Protocol == iputil.IPProtocolTCP || fp.Protocol == iputil.IPProtocolUDP) {
+			if target, ok := (*m)[fp.LocalPort]; ok && target.IsValid() {
+				return exitRoutePeer, target
+			}
+		}
+	}
+	snap := ec.routeSnap.Load()
+	if snap == nil {
+		return exitRouteNoMatch, netip.Addr{}
+	}
+	dst := fp.RemoteAddr.Unmap()
+	// Layer 3: static split_routes + pinnedViaIPs (LPM).
+	if snap.staticTable != nil {
+		if rule, ok := snap.staticTable.Lookup(dst); ok {
+			if rule.Direct {
+				return exitRouteDirect, netip.Addr{}
+			}
+			return exitRoutePeer, rule.Via
+		}
+	}
+	// Layer 4: MeshDNS dynamic split routes (LPM).
+	if snap.dynamicTable != nil {
+		if rule, ok := snap.dynamicTable.Lookup(dst); ok {
+			if rule.Direct {
+				return exitRouteDirect, netip.Addr{}
+			}
+			return exitRoutePeer, rule.Via
+		}
+	}
+	// Layer 5: declared route_sets in priority order.
+	if len(snap.routeSets) > 0 {
+		seenBlockingUnloaded := false
+		for i := range snap.routeSets {
+			rs := &snap.routeSets[i]
+			if !rs.loaded {
+				if !rs.optional && rs.action != "direct" {
+					seenBlockingUnloaded = true
+				}
+				continue
+			}
+			if !rs.handle.Contains(dst) {
+				continue
+			}
+			switch rs.action {
+			case "direct":
+				if seenBlockingUnloaded {
+					return exitRouteDrop, netip.Addr{}
+				}
+				return exitRouteDirect, netip.Addr{}
+			case "drop":
+				return exitRouteDrop, netip.Addr{}
+			case "via":
+				if len(rs.candidates) == 0 {
+					return exitRouteDrop, netip.Addr{}
+				}
+				return exitRoutePeer, selectFirstHealthyCandidate(rs.candidates, ec.healthSnap.Load())
+			}
+		}
+	}
+	return exitRouteNoMatch, netip.Addr{}
+}
+
+func selectFirstHealthyCandidate(candidates []netip.Addr, healthSnap *exitHealthSnapshot) netip.Addr {
+	for _, cand := range candidates {
+		if isExitHealthyInSnap(healthSnap, cand) {
+			return cand
+		}
+	}
+	return candidates[0]
+}
+
 // RouteFor returns the single exit gateway for dst, or (zero, true) when an
-// explicit Direct split rule matched so the caller skips default exit routing.
-// Returns (zero, false) when exitClient does not handle dst.
+// explicit Direct split rule matched or traffic is dropped, or (zero, false)
+// when exitClient does not handle dst.
 func (ec *exitClient) RouteFor(dst netip.Addr) (netip.Addr, bool) {
 	if ec == nil || !dst.IsValid() {
 		return netip.Addr{}, false
 	}
-	snap := ec.routeSnap.Load()
-	if snap == nil {
-		return netip.Addr{}, false
-	}
-	dst = dst.Unmap()
-	if snap.splitTable != nil {
-		if rule, ok := snap.splitTable.Lookup(dst); ok {
-			if rule.Direct {
-				return netip.Addr{}, true
-			}
-			return rule.Via, true
-		}
-	}
-	if snap.defaultEnabled && snap.activeExit.IsValid() {
-		return snap.activeExit, true
-	}
-	return netip.Addr{}, false
+	fp := firewall.Packet{RemoteAddr: dst}
+	return ec.RouteForPacket(&fp)
 }
 
 // Configure validates and applies a partial or full update atomically.
 func (ec *exitClient) Configure(update ExitClientUpdate) error {
+	_, err := ec.configureWithGen(update)
+	return err
+}
+
+func (ec *exitClient) configureWithGen(update ExitClientUpdate) (uint64, error) {
+	if update.DefaultEnabled != nil && update.DefaultAction != nil {
+		return 0, errors.New("exit_client: default_enabled and default_action are mutually exclusive")
+	}
 	now := ec.now()
+
+	ec.routeSetMu.Lock()
+
 	ec.mu.Lock()
+	next, err := ec.mergeAndNormalizeUpdateLocked(update)
+	if err != nil {
+		ec.mu.Unlock()
+		ec.routeSetMu.Unlock()
+		return 0, err
+	}
+	if _, _, err := ec.resolveNextActiveLocked(next.Exits, update.ActiveExit); err != nil {
+		ec.mu.Unlock()
+		ec.routeSetMu.Unlock()
+		return 0, err
+	}
+	needCompile := !routeSetsEqual(ec.cfg.RouteSets, next.RouteSets) || !exitGroupsEqual(ec.cfg.ExitGroups, next.ExitGroups)
+	var compiled []compiledRouteSet
+	var reg *routetable.Registry
+	var ownsReg bool
+	if needCompile {
+		routeSetCfgs := cloneExitRouteSets(next.RouteSets)
+		exitGroups := cloneExitGroups(next.ExitGroups)
+		reg = ec.rtReg
+		ownsReg = ec.ownsRTReg
+		resolver := ec.assetResolver
+		ec.mu.Unlock()
+
+		compiled, reg, ownsReg = ec.buildCompiledRouteSets(routeSetCfgs, exitGroups, reg, ownsReg, resolver)
+
+		ec.mu.Lock()
+		if ec.closed {
+			ec.mu.Unlock()
+			ec.routeSetMu.Unlock()
+			releaseCompiledRouteSets(compiled)
+			if ownsReg && reg != nil && reg != ec.rtReg {
+				reg.Close()
+			}
+			return 0, nil
+		}
+		next, err = ec.mergeAndNormalizeUpdateLocked(update)
+		if err != nil {
+			ec.mu.Unlock()
+			ec.routeSetMu.Unlock()
+			releaseCompiledRouteSets(compiled)
+			return 0, err
+		}
+	}
+
+	nextActive, activeChanged, err := ec.resolveNextActiveLocked(next.Exits, update.ActiveExit)
+	if err != nil {
+		ec.mu.Unlock()
+		ec.routeSetMu.Unlock()
+		releaseCompiledRouteSets(compiled)
+		return 0, err
+	}
+
+	prevConfigured := exitConfiguredSet(ec.cfg.Exits, ec.cfg.ExitGroups)
+	nextConfigured := exitConfiguredSet(next.Exits, next.ExitGroups)
+	splitRoutesChanged := !slices.Equal(ec.cfg.SplitRoutes, next.SplitRoutes)
+
+	ec.cfg = next
+	ec.pinManualExit = next.PinManualExit
+	ec.gen++
+	appliedGen := ec.gen
+	ec.reconcileAppExitRulesLocked(prevConfigured, nextConfigured)
+	if splitRoutesChanged || ec.cachedStaticTable == nil {
+		ec.rebuildStaticTableLocked()
+	}
+
+	var oldRouteSets []compiledRouteSet
+	if needCompile {
+		oldRouteSets = ec.cachedRouteSets
+		ec.rtReg = reg
+		ec.ownsRTReg = ownsReg
+		ec.setCompiledRouteSetsLocked(compiled)
+	}
+
+	if update.ActiveExit != nil {
+		if !(*update.ActiveExit).IsValid() || nextActive != ec.manualExit {
+			ec.manualExit = netip.Addr{}
+		}
+	} else if ec.manualExit.IsValid() && !slices.Contains(next.Exits, ec.manualExit) {
+		ec.manualExit = netip.Addr{}
+	}
+	if activeChanged {
+		ec.activeExit = nextActive
+		ec.unhealthyTicks = 0
+		ec.lastUnhealthyAt = time.Time{}
+		ec.coldSince = time.Time{}
+		ec.failbackCandidate = netip.Addr{}
+		ec.failbackTicks = 0
+		if update.ActiveExit != nil && nextActive.IsValid() {
+			if (*update.ActiveExit).IsValid() {
+				ec.lastSwitchReason = "manual"
+			} else {
+				ec.lastSwitchReason = "auto"
+			}
+			ec.lastSwitchAt = now
+		}
+	}
+	ec.publishSnapshotLocked()
+	var immediateWarm []netip.Addr
+	var warmFn func(netip.Addr)
+	if (needCompile || splitRoutesChanged) && ec.cfg.StandbyWarmupInterval > 0 && ec.warmPeerFn != nil {
+		immediateWarm = ec.collectRouteSetAndGroupWarmTargetsLocked()
+		warmFn = ec.warmPeerFn
+	}
+	onChange := ec.onChange
+	onRouteChange := ec.onRouteChange
+	ec.mu.Unlock()
+	ec.routeSetMu.Unlock()
+
+	releaseCompiledRouteSets(oldRouteSets)
+	ec.warmPeersNow(immediateWarm, warmFn, now)
+	ec.nudgeMonitor()
+	if onRouteChange != nil {
+		onRouteChange()
+	}
+	if onChange != nil {
+		onChange(ec.Snapshot(now))
+	}
+	return appliedGen, nil
+}
+
+func (ec *exitClient) mergeAndNormalizeUpdateLocked(update ExitClientUpdate) (ExitClientConfig, error) {
 	next := ec.cfg
 	next.Exits = slices.Clone(ec.cfg.Exits)
+	next.ExitGroups = cloneExitGroups(ec.cfg.ExitGroups)
 	next.SplitRoutes = slices.Clone(ec.cfg.SplitRoutes)
+	next.RouteSets = cloneExitRouteSets(ec.cfg.RouteSets)
 
-	if update.DefaultEnabled != nil {
+	if update.DefaultAction != nil {
+		act := strings.TrimSpace(*update.DefaultAction)
+		next.DefaultAction = act
+		next.DefaultEnabled = (act == "exit")
+		if update.defaultActionExplicit != nil {
+			next.DefaultActionExplicit = *update.defaultActionExplicit
+		} else {
+			next.DefaultActionExplicit = true
+		}
+	} else if update.DefaultEnabled != nil {
 		next.DefaultEnabled = *update.DefaultEnabled
+		if next.DefaultEnabled {
+			next.DefaultAction = "exit"
+		} else {
+			next.DefaultAction = "drop"
+		}
+		if update.defaultActionExplicit != nil {
+			next.DefaultActionExplicit = *update.defaultActionExplicit
+		} else {
+			next.DefaultActionExplicit = false
+		}
+	} else if update.defaultActionExplicit != nil {
+		next.DefaultActionExplicit = *update.defaultActionExplicit
 	}
 	if update.Exits != nil {
 		next.Exits = slices.Clone(*update.Exits)
+	}
+	if update.ExitGroups != nil {
+		next.ExitGroups = cloneExitGroups(*update.ExitGroups)
 	}
 	if update.PinManualExit != nil {
 		next.PinManualExit = *update.PinManualExit
@@ -438,55 +811,11 @@ func (ec *exitClient) Configure(update ExitClientUpdate) error {
 	if update.SplitRoutes != nil {
 		next.SplitRoutes = slices.Clone(*update.SplitRoutes)
 	}
-
-	norm, err := normalizeExitClientConfig(next, ec.isSelfFn)
-	if err != nil {
-		ec.mu.Unlock()
-		return err
+	if update.RouteSets != nil {
+		next.RouteSets = cloneExitRouteSets(*update.RouteSets)
 	}
 
-	nextActive, activeChanged, err := ec.resolveNextActiveLocked(norm.Exits, update.ActiveExit)
-	if err != nil {
-		ec.mu.Unlock()
-		return err
-	}
-
-	ec.cfg = norm
-	ec.pinManualExit = norm.PinManualExit
-	ec.gen++
-	ec.reconcileAppExitRulesLocked(norm.Exits)
-	if update.ActiveExit != nil {
-		if !(*update.ActiveExit).IsValid() || nextActive != ec.manualExit {
-			ec.manualExit = netip.Addr{}
-		}
-	} else if ec.manualExit.IsValid() && !slices.Contains(norm.Exits, ec.manualExit) {
-		ec.manualExit = netip.Addr{}
-	}
-	if activeChanged {
-		ec.activeExit = nextActive
-		ec.unhealthyTicks = 0
-		ec.lastUnhealthyAt = time.Time{}
-		ec.coldSince = time.Time{}
-		ec.failbackCandidate = netip.Addr{}
-		ec.failbackTicks = 0
-		if update.ActiveExit != nil && nextActive.IsValid() {
-			if (*update.ActiveExit).IsValid() {
-				ec.lastSwitchReason = "manual"
-			} else {
-				ec.lastSwitchReason = "auto"
-			}
-			ec.lastSwitchAt = now
-		}
-	}
-	ec.publishSnapshotLocked()
-	onChange := ec.onChange
-	ec.mu.Unlock()
-
-	ec.nudgeMonitor()
-	if onChange != nil {
-		onChange(ec.Snapshot(now))
-	}
-	return nil
+	return normalizeExitClientConfig(next, ec.isSelfFn)
 }
 
 func (ec *exitClient) inExitPoolLocked(addr netip.Addr) bool {
@@ -579,12 +908,16 @@ func (ec *exitClient) SetExitPool(addrs []netip.Addr) {
 			prev := ec.activeExit
 			ec.switchActiveLocked(cand, "exit pool updated", now)
 			onChange := ec.onChange
+			onRouteChange := ec.onRouteChange
 			ec.mu.Unlock()
 
 			if prev != cand {
 				ec.l.Info("Switched active exit gateway", "from", prev, "to", cand, "reason", "exit pool updated")
 			}
 			ec.nudgeMonitor()
+			if onRouteChange != nil {
+				onRouteChange()
+			}
 			if onChange != nil {
 				onChange(ec.Snapshot(now))
 			}
@@ -647,12 +980,16 @@ func (ec *exitClient) SelectActiveExit(ip netip.Addr) error {
 	}
 	ec.publishSnapshotLocked()
 	onChange := ec.onChange
+	onRouteChange := ec.onRouteChange
 	ec.mu.Unlock()
 
 	if prev != addr {
 		ec.l.Info("Selected active exit gateway", "from", prev, "to", addr, "reason", "manual")
 	}
 	ec.nudgeMonitor()
+	if onRouteChange != nil {
+		onRouteChange()
+	}
 	if onChange != nil {
 		onChange(ec.Snapshot(now))
 	}
@@ -665,11 +1002,25 @@ func (ec *exitClient) Snapshot(now time.Time) ExitClientSnapshot {
 	ec.mu.Lock()
 	cfg := ec.cfg
 	exits := slices.Clone(cfg.Exits)
+	exitGroups := cloneExitGroups(cfg.ExitGroups)
 	routes := slices.Clone(cfg.SplitRoutes)
+	routeSets := cloneExitRouteSets(cfg.RouteSets)
 	active := ec.activeExit
 	reason := ec.lastSwitchReason
 	switchAt := ec.lastSwitchAt
+	pendingSync := ec.pendingSync
+	directSuppressed := ec.directSuppressed
+	blockingRouteSets := slices.Clone(ec.blockingRouteSets)
+	routeSetExits := collectAddrSetSorted(ec.cachedRouteSetExits)
+	staticExits := collectAddrSetSorted(ec.cachedStaticExits)
+	pinnedVia := slices.Clone(ec.pinnedViaIPs)
+	gen := ec.gen
 	ec.mu.Unlock()
+
+	var appExits []netip.Addr
+	if appSnap := ec.appRulesSnap.Load(); appSnap != nil && len(appSnap.extraExits) > 0 {
+		appExits = slices.Clone(appSnap.extraExits)
+	}
 
 	if exits == nil {
 		exits = []netip.Addr{}
@@ -680,8 +1031,12 @@ func (ec *exitClient) Snapshot(now time.Time) ExitClientSnapshot {
 
 	return ExitClientSnapshot{
 		DefaultEnabled:        cfg.DefaultEnabled,
+		DefaultAction:         cfg.DefaultAction,
+		DefaultActionExplicit: cfg.DefaultActionExplicit,
 		ActiveExit:            active,
 		Exits:                 exits,
+		ExitGroups:            exitGroups,
+		AppExits:              appExits,
 		AutoFailover:          cfg.AutoFailover,
 		AutoFailback:          cfg.AutoFailback,
 		FailoverInterval:      cfg.FailoverInterval,
@@ -691,11 +1046,25 @@ func (ec *exitClient) Snapshot(now time.Time) ExitClientSnapshot {
 		LastSwitchReason:      reason,
 		LastSwitchAt:          switchAt,
 		SplitRoutes:           routes,
-		AvailableExits:        ec.buildAvailableExits(exits, active, now),
+		RouteSets:             routeSets,
+		PendingSync:           pendingSync,
+		DirectSuppressed:      directSuppressed,
+		BlockingRouteSets:     blockingRouteSets,
+		AvailableExits:        ec.buildAvailableExits(exits, exitGroups, routeSetExits, staticExits, pinnedVia, appExits, active, now),
+		Gen:                   gen,
 	}
 }
 
-func (ec *exitClient) buildAvailableExits(exits []netip.Addr, active netip.Addr, now time.Time) []ExitNodeView {
+func (ec *exitClient) buildAvailableExits(
+	exits []netip.Addr,
+	exitGroups map[string][]netip.Addr,
+	routeSetExits []netip.Addr,
+	staticExits []netip.Addr,
+	pinnedVia []netip.Addr,
+	appExits []netip.Addr,
+	active netip.Addr,
+	now time.Time,
+) []ExitNodeView {
 	discovered := ec.mapFn(now)
 	mapByIP := make(map[netip.Addr]exitNatMapNode, len(discovered))
 	for _, n := range discovered {
@@ -705,10 +1074,15 @@ func (ec *exitClient) buildAvailableExits(exits []netip.Addr, active netip.Addr,
 		mapByIP[n.VPNAddr.Unmap()] = n
 	}
 
-	seen := make(map[netip.Addr]struct{}, len(exits)+len(mapByIP))
-	out := make([]ExitNodeView, 0, len(exits)+len(mapByIP))
+	healthSnap := ec.healthSnap.Load()
+	seen := make(map[netip.Addr]struct{}, len(exits)+len(routeSetExits)+len(staticExits)+len(pinnedVia)+len(appExits)+len(mapByIP))
+	out := make([]ExitNodeView, 0, len(exits)+len(routeSetExits)+len(staticExits)+len(pinnedVia)+len(appExits)+len(mapByIP))
 
 	appendView := func(ip netip.Addr, configured bool) {
+		if !ip.IsValid() {
+			return
+		}
+		ip = ip.Unmap()
 		if _, dup := seen[ip]; dup {
 			return
 		}
@@ -718,6 +1092,12 @@ func (ec *exitClient) buildAvailableExits(exits []netip.Addr, active netip.Addr,
 		name := h.Name
 		if name == "" {
 			name = mn.Name
+		}
+		healthy := h.isHealthy()
+		if healthy && !h.HasTunnel && healthSnap != nil {
+			if sh, ok := healthSnap.peers[ip]; ok && !sh.isHealthy() {
+				healthy = false
+			}
 		}
 		out = append(out, ExitNodeView{
 			VPNIP:      ip,
@@ -736,7 +1116,7 @@ func (ec *exitClient) buildAvailableExits(exits []netip.Addr, active netip.Addr,
 			AmRelay:    mn.AmRelay,
 			AgeS:       mn.AgeS,
 			HasTunnel:  h.HasTunnel,
-			Healthy:    h.isHealthy(),
+			Healthy:    healthy,
 		})
 	}
 
@@ -745,6 +1125,30 @@ func (ec *exitClient) buildAvailableExits(exits []netip.Addr, active netip.Addr,
 	}
 	if active.IsValid() {
 		appendView(active, false)
+	}
+	if len(exitGroups) > 0 {
+		names := make([]string, 0, len(exitGroups))
+		for name := range exitGroups {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			for _, ip := range exitGroups[name] {
+				appendView(ip, true)
+			}
+		}
+	}
+	for _, ip := range routeSetExits {
+		appendView(ip, true)
+	}
+	for _, ip := range staticExits {
+		appendView(ip, true)
+	}
+	for _, ip := range pinnedVia {
+		appendView(ip, true)
+	}
+	for _, ip := range appExits {
+		appendView(ip, false)
 	}
 	extra := make([]netip.Addr, 0, len(mapByIP))
 	for ip := range mapByIP {
@@ -760,13 +1164,14 @@ func (ec *exitClient) buildAvailableExits(exits []netip.Addr, active netip.Addr,
 }
 
 // Status returns a compact /status.json representation when exit_client is
-// configured (default enabled, exits listed, or split routes set), or nil when idle.
+// configured (default enabled, explicit default_action, exits listed, exit groups,
+// split routes, or route sets configured), or nil when idle.
 func (ec *exitClient) Status(now time.Time) *statusExitClient {
 	if ec == nil {
 		return nil
 	}
 	snap := ec.Snapshot(now)
-	if !snap.DefaultEnabled && len(snap.Exits) == 0 && len(snap.SplitRoutes) == 0 && !snap.ActiveExit.IsValid() {
+	if !snap.DefaultEnabled && !snap.DefaultActionExplicit && snap.DefaultAction != "direct" && len(snap.Exits) == 0 && len(snap.ExitGroups) == 0 && len(snap.SplitRoutes) == 0 && len(snap.RouteSets) == 0 && !snap.ActiveExit.IsValid() {
 		return nil
 	}
 	exitStrs := make([]string, len(snap.Exits))
@@ -774,13 +1179,20 @@ func (ec *exitClient) Status(now time.Time) *statusExitClient {
 		exitStrs[i] = ip.String()
 	}
 	st := &statusExitClient{
-		DefaultEnabled:   snap.DefaultEnabled,
-		Exits:            exitStrs,
-		AutoFailover:     snap.AutoFailover,
-		AutoFailback:     snap.AutoFailback,
-		LastSwitchReason: snap.LastSwitchReason,
-		SplitRoutes:      snap.SplitRoutes,
-		AvailableExits:   snap.AvailableExits,
+		DefaultEnabled:        snap.DefaultEnabled,
+		DefaultAction:         snap.DefaultAction,
+		DefaultActionExplicit: snap.DefaultActionExplicit,
+		Exits:                 exitStrs,
+		ExitGroups:            snap.ExitGroups,
+		AutoFailover:          snap.AutoFailover,
+		AutoFailback:          snap.AutoFailback,
+		LastSwitchReason:      snap.LastSwitchReason,
+		SplitRoutes:           snap.SplitRoutes,
+		RouteSets:             snap.RouteSets,
+		PendingSync:           snap.PendingSync,
+		DirectSuppressed:      snap.DirectSuppressed,
+		BlockingRouteSets:     snap.BlockingRouteSets,
+		AvailableExits:        snap.AvailableExits,
 	}
 	if snap.ActiveExit.IsValid() {
 		st.ActiveExit = snap.ActiveExit.String()
@@ -804,33 +1216,73 @@ func (ec *exitClient) Start(ctx context.Context) {
 	}
 	ec.started = true
 	ec.wg.Add(1)
+	var ownedReg *routetable.Registry
+	if ec.ownsRTReg && ec.rtReg != nil {
+		ownedReg = ec.rtReg
+	}
 	ec.mu.Unlock()
 
+	if ownedReg != nil {
+		ownedReg.Start(ctx)
+	}
 	go ec.monitorLoop(ctx)
 }
 
-// Close stops the health monitor goroutine and waits for it to exit.
+// Close stops the health monitor goroutine, releases route set handles,
+// closes any internally owned routetable.Registry, and waits for exit.
 func (ec *exitClient) Close() error {
 	if ec == nil {
 		return nil
 	}
+	ec.routeSetMu.Lock()
 	ec.mu.Lock()
 	if !ec.closed {
 		ec.closed = true
 		close(ec.stopCh)
 	}
+	oldSets := ec.cachedRouteSets
+	ec.cachedRouteSets = nil
+	var ownedReg *routetable.Registry
+	if ec.ownsRTReg && ec.rtReg != nil {
+		ownedReg = ec.rtReg
+		ec.rtReg = nil
+		ec.ownsRTReg = false
+	}
 	ec.mu.Unlock()
+	ec.routeSetMu.Unlock()
+
 	ec.wg.Wait()
+	releaseCompiledRouteSets(oldSets)
+	if ownedReg != nil {
+		ownedReg.Close()
+	}
 	return nil
+}
+
+func (ec *exitClient) hasMonitoredExitsLocked(appExits []netip.Addr) bool {
+	if len(ec.cachedRouteSetExits) > 0 || len(ec.cachedStaticExits) > 0 || len(ec.pinnedViaIPs) > 0 || len(appExits) > 0 {
+		return true
+	}
+	for _, grp := range ec.cfg.ExitGroups {
+		if len(grp) > 0 {
+			return true
+		}
+	}
+	if isDefaultActionActive(ec.cfg.DefaultAction) && (len(ec.cfg.Exits) > 0 || len(ec.exitPool) > 0 || ec.activeExit.IsValid()) {
+		return true
+	}
+	return false
 }
 
 func (ec *exitClient) monitorSchedule() (interval, warmup time.Duration, active bool) {
 	ec.mu.Lock()
 	defer ec.mu.Unlock()
 	appSnap := ec.appRulesSnap.Load()
-	hasAppExits := appSnap != nil && len(appSnap.extraExits) > 0
-	globalActive := ec.cfg.AutoFailover && (len(ec.cfg.Exits) >= 2 || len(ec.poolExitsLocked(ec.cfg.Exits)) >= 2)
-	if !ec.cfg.DefaultEnabled || (!globalActive && !hasAppExits) {
+	var appExits []netip.Addr
+	if appSnap != nil {
+		appExits = appSnap.extraExits
+	}
+	if !ec.hasMonitoredExitsLocked(appExits) {
 		return 0, 0, false
 	}
 	return ec.cfg.FailoverInterval, ec.cfg.StandbyWarmupInterval, true
@@ -844,13 +1296,15 @@ func (ec *exitClient) nudgeMonitor() {
 }
 
 // NotifyRebind opens a grace window and clears transient degradation counters
-// so temporary UDP/relay drops during Wi-Fi/cellular roaming do not trigger
-// an unwanted exit failover.
+// and per-peer cold timers so temporary UDP/relay drops during Wi-Fi/cellular
+// roaming do not trigger an unwanted exit failover.
+// Lock order: probeMu -> mu.
 func (ec *exitClient) NotifyRebind() {
 	if ec == nil {
 		return
 	}
 	now := ec.now()
+	ec.probeMu.Lock()
 	ec.mu.Lock()
 	grace := ec.rebindGraceDuration
 	if grace <= 0 {
@@ -864,21 +1318,34 @@ func (ec *exitClient) NotifyRebind() {
 	ec.failbackCandidate = netip.Addr{}
 	ec.failbackTicks = 0
 	ec.mu.Unlock()
+
+	for ip, st := range ec.peerCold {
+		st.coldSince = time.Time{}
+		ec.peerCold[ip] = st
+	}
+	ec.healthSnap.Store(nil)
+	ec.probeMu.Unlock()
+
+	ec.nudgeMonitor()
 }
 
 // NotifyPeerDegraded wakes the failover monitor immediately when the active exit
-// or any exit referenced by an active AppExitRule enters pendingDeletion or fails
-// a 32KB bulk probe, avoiding waiting for the next failover_interval tick.
+// or any exit referenced by exits, exit_groups, split_routes, route_sets, or
+// AppExitRules enters pendingDeletion or fails a 32KB bulk probe, avoiding
+// waiting for the next failover_interval tick.
 func (ec *exitClient) NotifyPeerDegraded(vpnIP netip.Addr) {
 	if ec == nil || !vpnIP.IsValid() {
 		return
 	}
 	ip := vpnIP.Unmap()
-	snap := ec.routeSnap.Load()
-	if snap == nil || !snap.defaultEnabled {
-		return
+	relevant := false
+	if snap := ec.routeSnap.Load(); snap != nil {
+		if snap.activeExit == ip {
+			relevant = true
+		} else if _, ok := snap.exits[ip]; ok {
+			relevant = true
+		}
 	}
-	relevant := snap.activeExit == ip
 	if !relevant {
 		if appSnap := ec.appRulesSnap.Load(); appSnap != nil {
 			_, relevant = appSnap.extraSet[ip]
@@ -910,6 +1377,7 @@ func (ec *exitClient) monitorLoop(ctx context.Context) {
 	defer ec.wg.Done()
 	var failoverTimer, warmupTimer *time.Timer
 	var curFailoverInterval, curWarmupInterval time.Duration
+	didInitialWarmup := false
 	defer stopExitTimer(&failoverTimer)
 	defer stopExitTimer(&warmupTimer)
 
@@ -920,6 +1388,7 @@ func (ec *exitClient) monitorLoop(ctx context.Context) {
 			stopExitTimer(&warmupTimer)
 			curFailoverInterval = 0
 			curWarmupInterval = 0
+			didInitialWarmup = false
 			select {
 			case <-ctx.Done():
 				return
@@ -930,6 +1399,10 @@ func (ec *exitClient) monitorLoop(ctx context.Context) {
 			case <-ec.degradedCh:
 				continue
 			}
+		}
+		if !didInitialWarmup && warmupInterval > 0 && ec.warmPeerFn != nil {
+			didInitialWarmup = true
+			ec.warmImmediateRouteSetPeers()
 		}
 		if failoverTimer == nil || curFailoverInterval != interval {
 			stopExitTimer(&failoverTimer)
@@ -972,9 +1445,109 @@ func (ec *exitClient) monitorLoop(ctx context.Context) {
 	}
 }
 
-// warmStandbyExits sends a lightweight probe to the top standby exits and all
-// exits referenced by active per-app rules so their tunnels and path_probe stats
-// remain warm and failover requires zero handshake RTT.
+func (ec *exitClient) collectRouteSetAndGroupWarmTargetsLocked() []netip.Addr {
+	seen := make(map[netip.Addr]struct{}, maxExitRouteSetWarmupCount)
+	targets := make([]netip.Addr, 0, min(maxExitRouteSetWarmupCount, len(ec.cachedRouteSetExits)+len(ec.cachedStaticExits)+len(ec.pinnedViaIPs)))
+	add := func(raw netip.Addr) bool {
+		if len(targets) >= maxExitRouteSetWarmupCount {
+			return false
+		}
+		if !raw.IsValid() {
+			return true
+		}
+		ip := raw.Unmap()
+		if _, dup := seen[ip]; dup {
+			return true
+		}
+		seen[ip] = struct{}{}
+		targets = append(targets, ip)
+		return len(targets) < maxExitRouteSetWarmupCount
+	}
+
+	for i := range ec.cachedRouteSets {
+		for _, ip := range ec.cachedRouteSets[i].candidates {
+			if !add(ip) {
+				return targets
+			}
+		}
+	}
+	if len(ec.cfg.ExitGroups) > 0 {
+		names := make([]string, 0, len(ec.cfg.ExitGroups))
+		for name := range ec.cfg.ExitGroups {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			for _, ip := range ec.cfg.ExitGroups[name] {
+				if !add(ip) {
+					return targets
+				}
+			}
+		}
+	}
+	for _, ip := range collectAddrSetSorted(ec.cachedStaticExits) {
+		if !add(ip) {
+			return targets
+		}
+	}
+	for _, ip := range ec.pinnedViaIPs {
+		if !add(ip) {
+			return targets
+		}
+	}
+	return targets
+}
+
+func (ec *exitClient) markPeersAttempted(peers []netip.Addr, now time.Time) {
+	if len(peers) == 0 {
+		return
+	}
+	ec.probeMu.Lock()
+	if ec.peerCold == nil {
+		ec.peerCold = make(map[netip.Addr]peerColdState, len(peers))
+	}
+	for _, raw := range peers {
+		if !raw.IsValid() {
+			continue
+		}
+		ip := raw.Unmap()
+		st := ec.peerCold[ip]
+		st.attempted = true
+		if st.coldSince.IsZero() && !st.hadTunnel {
+			st.coldSince = now
+		}
+		ec.peerCold[ip] = st
+	}
+	ec.probeMu.Unlock()
+}
+
+func (ec *exitClient) warmPeersNow(targets []netip.Addr, warmFn func(netip.Addr), now time.Time) {
+	if len(targets) == 0 || warmFn == nil {
+		return
+	}
+	ec.markPeersAttempted(targets, now)
+	for _, ip := range targets {
+		warmFn(ip)
+	}
+}
+
+func (ec *exitClient) warmImmediateRouteSetPeers() {
+	ec.mu.Lock()
+	if ec.closed || ec.cfg.StandbyWarmupInterval <= 0 || ec.warmPeerFn == nil {
+		ec.mu.Unlock()
+		return
+	}
+	targets := ec.collectRouteSetAndGroupWarmTargetsLocked()
+	warmFn := ec.warmPeerFn
+	ec.mu.Unlock()
+
+	ec.warmPeersNow(targets, warmFn, ec.now())
+}
+
+// warmStandbyExits sends a lightweight probe to the top standby exits, all
+// exits referenced by active per-app rules, and configured route-set/group/
+// static exits (including candidates[0], capped at 32) so their tunnels and
+// path_probe stats remain warm and failover requires zero handshake RTT.
 func (ec *exitClient) warmStandbyExits() {
 	ec.mu.Lock()
 	appSnap := ec.appRulesSnap.Load()
@@ -982,20 +1555,21 @@ func (ec *exitClient) warmStandbyExits() {
 	if appSnap != nil {
 		appExits = appSnap.extraExits
 	}
-	if !ec.cfg.DefaultEnabled || ec.cfg.StandbyWarmupInterval <= 0 || ec.warmPeerFn == nil {
+	if ec.cfg.StandbyWarmupInterval <= 0 || ec.warmPeerFn == nil {
 		ec.mu.Unlock()
 		return
 	}
-	hasGlobalStandby := ec.cfg.AutoFailover && len(ec.cfg.Exits) >= 2 && ec.cfg.StandbyWarmupCount > 0
-	if !hasGlobalStandby && len(appExits) == 0 {
+	hasGlobalStandby := ec.cfg.DefaultAction == "exit" && ec.cfg.AutoFailover && len(ec.cfg.Exits) >= 2 && ec.cfg.StandbyWarmupCount > 0
+	routeSetTargets := ec.collectRouteSetAndGroupWarmTargetsLocked()
+	if !hasGlobalStandby && len(appExits) == 0 && len(routeSetTargets) == 0 {
 		ec.mu.Unlock()
 		return
 	}
-	seen := make(map[netip.Addr]struct{}, len(ec.cfg.Exits)+len(appExits))
+	seen := make(map[netip.Addr]struct{}, len(ec.cfg.Exits)+len(appExits)+len(routeSetTargets))
 	var targets []netip.Addr
 	if hasGlobalStandby {
 		limit := min(ec.cfg.StandbyWarmupCount, len(ec.cfg.Exits)-1)
-		targets = make([]netip.Addr, 0, limit+len(appExits))
+		targets = make([]netip.Addr, 0, limit+len(appExits)+len(routeSetTargets))
 		for _, ip := range ec.cfg.Exits {
 			if ip == ec.activeExit {
 				continue
@@ -1011,9 +1585,16 @@ func (ec *exitClient) warmStandbyExits() {
 		}
 	}
 	for _, ip := range appExits {
-		if ip == ec.activeExit {
+		if ec.cfg.DefaultAction == "exit" && ip == ec.activeExit {
 			continue
 		}
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
+		targets = append(targets, ip)
+	}
+	for _, ip := range routeSetTargets {
 		if _, dup := seen[ip]; dup {
 			continue
 		}
@@ -1023,83 +1604,248 @@ func (ec *exitClient) warmStandbyExits() {
 	warmFn := ec.warmPeerFn
 	ec.mu.Unlock()
 
-	for _, ip := range targets {
-		warmFn(ip)
+	ec.warmPeersNow(targets, warmFn, ec.now())
+}
+
+func collectAddrSetSorted(m map[netip.Addr]struct{}) []netip.Addr {
+	if len(m) == 0 {
+		return nil
 	}
+	out := make([]netip.Addr, 0, len(m))
+	for ip := range m {
+		if ip.IsValid() {
+			out = append(out, ip.Unmap())
+		}
+	}
+	slices.SortFunc(out, netip.Addr.Compare)
+	return out
+}
+
+func collectExitGroupPeersLocked(groups map[string][]netip.Addr) (peers []netip.Addr, candidateSlices [][]netip.Addr) {
+	if len(groups) == 0 {
+		return nil, nil
+	}
+	names := make([]string, 0, len(groups))
+	for name := range groups {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	candidateSlices = make([][]netip.Addr, 0, len(names))
+	for _, name := range names {
+		grp := groups[name]
+		if len(grp) == 0 {
+			continue
+		}
+		candidateSlices = append(candidateSlices, slices.Clone(grp))
+		peers = append(peers, grp...)
+	}
+	return peers, candidateSlices
+}
+
+func collectRouteSetPeersLocked(sets []compiledRouteSet, exitSet map[netip.Addr]struct{}) (peers []netip.Addr, candidateSlices [][]netip.Addr) {
+	peers = collectAddrSetSorted(exitSet)
+	if len(sets) == 0 {
+		return peers, nil
+	}
+	candidateSlices = make([][]netip.Addr, 0, len(sets))
+	for i := range sets {
+		if len(sets[i].candidates) > 0 {
+			candidateSlices = append(candidateSlices, slices.Clone(sets[i].candidates))
+		}
+	}
+	return peers, candidateSlices
+}
+
+// probeAndTrackColdLocked probes ip and updates per-peer cold failover timers.
+// Caller must hold ec.probeMu (and MUST NOT hold ec.mu).
+func (ec *exitClient) probeAndTrackColdLocked(ip netip.Addr, now time.Time, coldGrace time.Duration, inRebindGrace bool) exitPeerHealth {
+	h := ec.probeFn(ip, now)
+	if ec.peerCold == nil {
+		ec.peerCold = make(map[netip.Addr]peerColdState)
+	}
+	st := ec.peerCold[ip]
+	if h.HasTunnel {
+		st.hadTunnel = true
+		st.attempted = true
+		st.coldSince = time.Time{}
+		h.ColdUnhealthy = false
+	} else {
+		if st.hadTunnel || h.HasPendingHandshake {
+			st.attempted = true
+			st.hadTunnel = false
+		}
+		if inRebindGrace {
+			st.coldSince = time.Time{}
+			h.ColdUnhealthy = false
+		} else if st.attempted {
+			if st.coldSince.IsZero() {
+				st.coldSince = now
+			}
+			if now.Sub(st.coldSince) >= coldGrace {
+				h.ColdUnhealthy = true
+			}
+		}
+	}
+	ec.peerCold[ip] = st
+	return h
 }
 
 // evaluateFailover performs one synchronous Active-Standby health check cycle
-// and refreshes the atomic peer health snapshot used by per-app routing.
+// and refreshes the atomic peer health snapshot used by route_sets and per-app
+// routing. Lock order: probeMu -> mu.
 // Safe to call directly in deterministic unit tests without sleeping.
 func (ec *exitClient) evaluateFailover(now time.Time) {
+	ec.probeMu.Lock()
+
 	ec.mu.Lock()
 	appSnap := ec.appRulesSnap.Load()
 	var appExits []netip.Addr
 	if appSnap != nil {
 		appExits = appSnap.extraExits
 	}
-	globalFailover := ec.cfg.DefaultEnabled && ec.cfg.AutoFailover && (len(ec.cfg.Exits) >= 2 || len(ec.poolExitsLocked(ec.cfg.Exits)) >= 2)
-	probeAppExits := ec.cfg.DefaultEnabled && len(appExits) > 0
-	if !globalFailover && !probeAppExits {
+	if !ec.hasMonitoredExitsLocked(appExits) {
 		ec.unhealthyTicks = 0
 		ec.lastUnhealthyAt = time.Time{}
 		ec.coldSince = time.Time{}
 		ec.failbackCandidate = netip.Addr{}
 		ec.failbackTicks = 0
 		ec.mu.Unlock()
+		ec.probeMu.Unlock()
 		return
 	}
+	globalFailover := ec.cfg.DefaultAction == "exit" && ec.cfg.AutoFailover && (len(ec.cfg.Exits) >= 2 || len(ec.poolExitsLocked(ec.cfg.Exits)) >= 2)
 	exits := slices.Clone(ec.cfg.Exits)
 	poolOrder := slices.Clone(ec.exitPoolOrder)
+	groupExits, groupSlices := collectExitGroupPeersLocked(ec.cfg.ExitGroups)
+	routeSetExits, routeSetSlices := collectRouteSetPeersLocked(ec.cachedRouteSets, ec.cachedRouteSetExits)
+	staticExits := collectAddrSetSorted(ec.cachedStaticExits)
+	pinnedVia := slices.Clone(ec.pinnedViaIPs)
 	active := ec.activeExit
 	gen := ec.gen
+	coldGrace := ec.coldGraceLocked()
+	rebindGraceUntil := ec.rebindGraceUntil
+	warmFn := ec.warmPeerFn
 	ec.mu.Unlock()
 
-	ec.probeMu.Lock()
-	health := make(map[netip.Addr]exitPeerHealth, len(exits)+len(poolOrder)+len(appExits)+1)
-	if active.IsValid() {
-		health[active] = ec.probeFn(active, now)
-	}
-	for _, ip := range exits {
-		if _, ok := health[ip]; !ok {
-			health[ip] = ec.probeFn(ip, now)
+	inRebindGrace := !rebindGraceUntil.IsZero() && now.Before(rebindGraceUntil)
+
+	health := make(map[netip.Addr]exitPeerHealth, len(exits)+len(poolOrder)+len(groupExits)+len(routeSetExits)+len(staticExits)+len(pinnedVia)+len(appExits)+1)
+	probePeer := func(raw netip.Addr) {
+		if !raw.IsValid() {
+			return
 		}
+		ip := raw.Unmap()
+		if _, ok := health[ip]; ok {
+			return
+		}
+		health[ip] = ec.probeAndTrackColdLocked(ip, now, coldGrace, inRebindGrace)
+	}
+
+	probePeer(active)
+	for _, ip := range exits {
+		probePeer(ip)
 	}
 	for _, ip := range poolOrder {
-		if _, ok := health[ip]; !ok {
-			health[ip] = ec.probeFn(ip, now)
-		}
+		probePeer(ip)
+	}
+	for _, ip := range groupExits {
+		probePeer(ip)
+	}
+	for _, ip := range routeSetExits {
+		probePeer(ip)
+	}
+	for _, ip := range staticExits {
+		probePeer(ip)
+	}
+	for _, ip := range pinnedVia {
+		probePeer(ip)
 	}
 	for _, ip := range appExits {
-		if _, ok := health[ip]; !ok {
-			health[ip] = ec.probeFn(ip, now)
+		probePeer(ip)
+	}
+	latestAppSnap := ec.appRulesSnap.Load()
+	if latestAppSnap != nil {
+		for _, ip := range latestAppSnap.extraExits {
+			probePeer(ip)
 		}
 	}
-	if latestAppSnap := ec.appRulesSnap.Load(); latestAppSnap != nil {
-		for _, ip := range latestAppSnap.extraExits {
-			if _, ok := health[ip]; !ok {
-				health[ip] = ec.probeFn(ip, now)
+
+	// On-demand chained warmup: when a candidate list has unhealthy predecessors
+	// (candidates[0..k-1] unhealthy) followed by a cold unattempted candidate[k],
+	// warm candidate[k] outside locks and start its coldSince timer so chained
+	// eu1 -> eu2 -> eu3 failover works even when standby_warmup_interval == 0.
+	var onDemandWarm []netip.Addr
+	if warmFn != nil {
+		warmSeen := make(map[netip.Addr]struct{})
+		checkCandidates := func(cands []netip.Addr) {
+			for idx, raw := range cands {
+				if !raw.IsValid() {
+					continue
+				}
+				ip := raw.Unmap()
+				h := health[ip]
+				if !h.isHealthy() {
+					continue
+				}
+				if idx > 0 && !h.HasTunnel {
+					st := ec.peerCold[ip]
+					if !st.attempted {
+						if _, dup := warmSeen[ip]; !dup {
+							warmSeen[ip] = struct{}{}
+							onDemandWarm = append(onDemandWarm, ip)
+							st.attempted = true
+							if st.coldSince.IsZero() && !inRebindGrace {
+								st.coldSince = now
+							}
+							if ec.peerCold == nil {
+								ec.peerCold = make(map[netip.Addr]peerColdState)
+							}
+							ec.peerCold[ip] = st
+						}
+					}
+				}
+				break
+			}
+		}
+		for _, cands := range routeSetSlices {
+			checkCandidates(cands)
+		}
+		for _, cands := range groupSlices {
+			checkCandidates(cands)
+		}
+		if latestAppSnap != nil {
+			for _, rule := range latestAppSnap.rules {
+				checkCandidates(rule.Exits)
 			}
 		}
 	}
+
 	ec.healthSnap.Store(&exitHealthSnapshot{peers: health})
 	ec.probeMu.Unlock()
+
+	for _, ip := range onDemandWarm {
+		warmFn(ip)
+	}
 
 	if !globalFailover {
 		return
 	}
 
 	ec.mu.Lock()
-	if ec.gen != gen || !ec.cfg.DefaultEnabled || !ec.cfg.AutoFailover || (len(ec.cfg.Exits) < 2 && len(ec.poolExitsLocked(ec.cfg.Exits)) < 2) {
+	if ec.gen != gen || ec.cfg.DefaultAction != "exit" || !ec.cfg.AutoFailover || (len(ec.cfg.Exits) < 2 && len(ec.poolExitsLocked(ec.cfg.Exits)) < 2) {
 		ec.mu.Unlock()
 		return
 	}
 	switched, from, to, reason := ec.applyFailoverLocked(now, health)
 	onChange := ec.onChange
+	onRouteChange := ec.onRouteChange
 	ec.mu.Unlock()
 
 	if switched {
 		ec.l.Info("Switched active exit gateway", "from", from, "to", to, "reason", reason)
+		if onRouteChange != nil {
+			onRouteChange()
+		}
 		if onChange != nil {
 			onChange(ec.Snapshot(now))
 		}
@@ -1246,6 +1992,9 @@ func (ec *exitClient) applyFailoverLocked(now time.Time, health map[netip.Addr]e
 }
 
 func (ec *exitClient) switchActiveLocked(next netip.Addr, reason string, now time.Time) {
+	if ec.activeExit != next {
+		ec.gen++
+	}
 	ec.activeExit = next
 	ec.unhealthyTicks = 0
 	ec.lastUnhealthyAt = time.Time{}
@@ -1378,14 +2127,14 @@ func bestFailbackCandidate(exits []netip.Addr, active netip.Addr, activeHealth e
 	return netip.Addr{}, false
 }
 
-// ActiveExitForDNS returns the active exit IP when default exit routing is
-// enabled and an active exit is selected, or (zero, false) otherwise.
+// ActiveExitForDNS returns the active exit IP when default_action is "exit"
+// and an active exit is selected, or (zero, false) otherwise.
 func (ec *exitClient) ActiveExitForDNS() (netip.Addr, bool) {
 	if ec == nil {
 		return netip.Addr{}, false
 	}
 	snap := ec.routeSnap.Load()
-	if snap == nil || !snap.defaultEnabled || !snap.activeExit.IsValid() {
+	if snap == nil || snap.defaultAction != "exit" || !snap.defaultEnabled || !snap.activeExit.IsValid() {
 		return netip.Addr{}, false
 	}
 	return snap.activeExit, true
@@ -1475,7 +2224,12 @@ func (ec *exitClient) UpsertDynamicSplitRoutes(entries []DynamicSplitRouteEntry)
 }
 
 func (ec *exitClient) knownExitIPsLocked() map[netip.Addr]struct{} {
-	out := make(map[netip.Addr]struct{}, len(ec.cfg.Exits)+len(ec.exitPool)+len(ec.cfg.SplitRoutes)+1)
+	appSnap := ec.appRulesSnap.Load()
+	appLen := 0
+	if appSnap != nil {
+		appLen = len(appSnap.extraExits)
+	}
+	out := make(map[netip.Addr]struct{}, len(ec.cfg.Exits)+len(ec.exitPool)+len(ec.cachedStaticExits)+len(ec.cachedRouteSetExits)+len(ec.pinnedViaIPs)+appLen+1)
 	if ec.activeExit.IsValid() {
 		out[ec.activeExit.Unmap()] = struct{}{}
 	}
@@ -1484,14 +2238,34 @@ func (ec *exitClient) knownExitIPsLocked() map[netip.Addr]struct{} {
 			out[ip.Unmap()] = struct{}{}
 		}
 	}
+	for _, grp := range ec.cfg.ExitGroups {
+		for _, ip := range grp {
+			if ip.IsValid() {
+				out[ip.Unmap()] = struct{}{}
+			}
+		}
+	}
 	for ip := range ec.exitPool {
 		if ip.IsValid() {
 			out[ip.Unmap()] = struct{}{}
 		}
 	}
-	for _, r := range ec.cfg.SplitRoutes {
-		if !r.Direct && r.Via.IsValid() {
-			out[r.Via.Unmap()] = struct{}{}
+	for ip := range ec.cachedStaticExits {
+		out[ip] = struct{}{}
+	}
+	for ip := range ec.cachedRouteSetExits {
+		out[ip] = struct{}{}
+	}
+	for _, ip := range ec.pinnedViaIPs {
+		if ip.IsValid() {
+			out[ip.Unmap()] = struct{}{}
+		}
+	}
+	if appSnap != nil {
+		for _, ip := range appSnap.extraExits {
+			if ip.IsValid() {
+				out[ip.Unmap()] = struct{}{}
+			}
 		}
 	}
 	return out
@@ -1615,74 +2389,97 @@ func (ec *exitClient) DynamicSplitRouteCount() int {
 }
 
 func (ec *exitClient) publishSnapshotLocked() {
-	if !ec.cfg.DefaultEnabled && len(ec.cfg.SplitRoutes) == 0 && len(ec.dynamicRoutes) == 0 {
+	if !ec.cfg.DefaultEnabled &&
+		!ec.cfg.DefaultActionExplicit &&
+		ec.cfg.DefaultAction != "direct" &&
+		len(ec.cfg.SplitRoutes) == 0 &&
+		len(ec.pinnedViaIPs) == 0 &&
+		len(ec.dynamicRoutes) == 0 &&
+		len(ec.cachedRouteSets) == 0 {
+		ec.pendingSync = false
+		ec.directSuppressed = false
+		ec.blockingRouteSets = nil
 		ec.routeSnap.Store(nil)
 		return
 	}
+
+	pendingSync, directSuppressed, blocking := computePendingSyncState(ec.cachedRouteSets, ec.cfg.DefaultAction)
+	ec.pendingSync = pendingSync
+	ec.directSuppressed = directSuppressed
+	ec.blockingRouteSets = blocking
+
 	now := ec.now()
-	var staticTbl *bart.Table[ExitSplitRoute]
-	var tbl *bart.Table[ExitSplitRoute]
-	ensureTable := func() *bart.Table[ExitSplitRoute] {
-		if tbl == nil {
-			tbl = new(bart.Table[ExitSplitRoute])
-		}
-		return tbl
-	}
-	if len(ec.cfg.SplitRoutes) > 0 {
-		staticTbl = new(bart.Table[ExitSplitRoute])
-		for _, r := range ec.cfg.SplitRoutes {
-			staticTbl.Insert(r.CIDR, r)
-		}
-	}
+	var dynTbl *bart.Table[ExitSplitRoute]
 	var dynPeers map[netip.Addr]struct{}
-	for pfx, dr := range ec.dynamicRoutes {
-		if !dr.expiresAt.After(now) {
-			continue
-		}
-		// Any covering static split_route (including broader CIDRs like 192.168.0.0/16)
-		// shadows dynamic DNS-injected routes in both RouteFor and RouteForPacket.
-		if staticTbl != nil {
-			if sr, ok := staticTbl.Lookup(pfx.Addr()); ok && sr.CIDR.Bits() <= pfx.Bits() {
+	if len(ec.dynamicRoutes) > 0 {
+		staticTbl := ec.cachedStaticTable
+		for pfx, dr := range ec.dynamicRoutes {
+			if !dr.expiresAt.After(now) {
 				continue
 			}
-		}
-		ensureTable().Insert(pfx, dr.route)
-		if !dr.route.Direct && dr.route.Via.IsValid() {
-			if dynPeers == nil {
-				dynPeers = make(map[netip.Addr]struct{})
+			// Any covering static split_route (including broader CIDRs like 192.168.0.0/16)
+			// shadows dynamic DNS-injected routes in both RouteExplicit and RouteFor.
+			if staticTbl != nil {
+				if sr, ok := staticTbl.Lookup(pfx.Addr()); ok && sr.CIDR.Bits() <= pfx.Bits() {
+					continue
+				}
 			}
-			dynPeers[dr.route.Via.Unmap()] = struct{}{}
-		}
-	}
-	if len(ec.cfg.SplitRoutes) > 0 {
-		t := ensureTable()
-		for _, r := range ec.cfg.SplitRoutes {
-			t.Insert(r.CIDR, r)
-		}
-	}
-	exits := buildExitPeerSet(ec.activeExit, ec.cfg.Exits, ec.cfg.SplitRoutes)
-	if len(dynPeers) > 0 {
-		if exits == nil {
-			exits = dynPeers
-		} else {
-			for ip := range dynPeers {
-				exits[ip] = struct{}{}
+			if dynTbl == nil {
+				dynTbl = new(bart.Table[ExitSplitRoute])
+			}
+			dynTbl.Insert(pfx, dr.route)
+			if !dr.route.Direct && dr.route.Via.IsValid() {
+				if dynPeers == nil {
+					dynPeers = make(map[netip.Addr]struct{})
+				}
+				dynPeers[dr.route.Via.Unmap()] = struct{}{}
 			}
 		}
 	}
+
+	var appExits []netip.Addr
+	if appSnap := ec.appRulesSnap.Load(); appSnap != nil {
+		appExits = appSnap.extraExits
+	}
+	exits := buildExitPeerSet(ec.activeExit, ec.cfg.Exits, ec.cfg.ExitGroups, ec.cachedStaticExits, ec.cachedRouteSetExits, dynPeers, ec.pinnedViaIPs, appExits)
+
+	var routeSetsCopy []compiledRouteSet
+	if len(ec.cachedRouteSets) > 0 {
+		routeSetsCopy = slices.Clone(ec.cachedRouteSets)
+	}
+
 	ec.routeSnap.Store(&exitRouteSnapshot{
-		splitTable:     tbl,
-		defaultEnabled: ec.cfg.DefaultEnabled,
-		activeExit:     ec.activeExit,
-		exits:          exits,
+		staticTable:           ec.cachedStaticTable,
+		dynamicTable:          dynTbl,
+		routeSets:             routeSetsCopy,
+		defaultEnabled:        ec.cfg.DefaultEnabled,
+		defaultAction:         ec.cfg.DefaultAction,
+		defaultActionExplicit: ec.cfg.DefaultActionExplicit,
+		activeExit:            ec.activeExit,
+		pendingSync:           pendingSync,
+		directSuppressed:      directSuppressed,
+		exits:                 exits,
 	})
 }
 
-func buildExitPeerSet(active netip.Addr, exits []netip.Addr, splitRoutes []ExitSplitRoute) map[netip.Addr]struct{} {
-	if !active.IsValid() && len(exits) == 0 && len(splitRoutes) == 0 {
+func buildExitPeerSet(
+	active netip.Addr,
+	exits []netip.Addr,
+	exitGroups map[string][]netip.Addr,
+	staticExits map[netip.Addr]struct{},
+	routeSetExits map[netip.Addr]struct{},
+	dynPeers map[netip.Addr]struct{},
+	pinnedVia []netip.Addr,
+	appExits []netip.Addr,
+) map[netip.Addr]struct{} {
+	total := len(exits) + len(staticExits) + len(routeSetExits) + len(dynPeers) + len(pinnedVia) + len(appExits) + 1
+	for _, grp := range exitGroups {
+		total += len(grp)
+	}
+	if !active.IsValid() && total <= 1 {
 		return nil
 	}
-	out := make(map[netip.Addr]struct{}, len(exits)+len(splitRoutes)+1)
+	out := make(map[netip.Addr]struct{}, total)
 	if active.IsValid() {
 		out[active.Unmap()] = struct{}{}
 	}
@@ -1691,12 +2488,653 @@ func buildExitPeerSet(active netip.Addr, exits []netip.Addr, splitRoutes []ExitS
 			out[ip.Unmap()] = struct{}{}
 		}
 	}
-	for _, r := range splitRoutes {
+	for _, grp := range exitGroups {
+		for _, ip := range grp {
+			if ip.IsValid() {
+				out[ip.Unmap()] = struct{}{}
+			}
+		}
+	}
+	for ip := range staticExits {
+		out[ip] = struct{}{}
+	}
+	for ip := range routeSetExits {
+		out[ip] = struct{}{}
+	}
+	for ip := range dynPeers {
+		out[ip] = struct{}{}
+	}
+	for _, ip := range pinnedVia {
+		if ip.IsValid() {
+			out[ip.Unmap()] = struct{}{}
+		}
+	}
+	for _, ip := range appExits {
+		if ip.IsValid() {
+			out[ip.Unmap()] = struct{}{}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// AllExitVPNIPs returns all deduplicated exit VPN IPs known to exitClient
+// (active exit, exits, exit_groups, split_routes, pinnedViaIPs, route_sets,
+// dynamic split routes, and per-app exit rules).
+func (ec *exitClient) AllExitVPNIPs() []netip.Addr {
+	if ec == nil {
+		return nil
+	}
+	seen := make(map[netip.Addr]struct{})
+	add := func(ip netip.Addr) {
+		if !ip.IsValid() {
+			return
+		}
+		seen[ip.Unmap()] = struct{}{}
+	}
+
+	ec.mu.Lock()
+	add(ec.activeExit)
+	for _, ip := range ec.cfg.Exits {
+		add(ip)
+	}
+	for _, grp := range ec.cfg.ExitGroups {
+		for _, ip := range grp {
+			add(ip)
+		}
+	}
+	for ip := range ec.cachedStaticExits {
+		add(ip)
+	}
+	for ip := range ec.cachedRouteSetExits {
+		add(ip)
+	}
+	for _, dr := range ec.dynamicRoutes {
+		if !dr.route.Direct {
+			add(dr.route.Via)
+		}
+	}
+	ec.mu.Unlock()
+
+	if appSnap := ec.appRulesSnap.Load(); appSnap != nil {
+		for _, ip := range appSnap.extraExits {
+			add(ip)
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]netip.Addr, 0, len(seen))
+	for ip := range seen {
+		out = append(out, ip)
+	}
+	slices.SortFunc(out, netip.Addr.Compare)
+	return out
+}
+
+// SetRouteTableRegistry sets the routetable.Registry used for route_set files
+// and recompiles any configured route_sets against it.
+func (ec *exitClient) SetRouteTableRegistry(reg *routetable.Registry) {
+	if ec == nil {
+		return
+	}
+	ec.routeSetMu.Lock()
+	defer ec.routeSetMu.Unlock()
+
+	ec.mu.Lock()
+	if ec.closed || ec.rtReg == reg {
+		ec.mu.Unlock()
+		return
+	}
+	oldReg := ec.rtReg
+	oldOwns := ec.ownsRTReg
+	ec.rtReg = reg
+	ec.ownsRTReg = false
+	routeSetCfgs := cloneExitRouteSets(ec.cfg.RouteSets)
+	exitGroups := cloneExitGroups(ec.cfg.ExitGroups)
+	resolver := ec.assetResolver
+	ec.mu.Unlock()
+
+	var compiled []compiledRouteSet
+	var nextReg *routetable.Registry
+	var nextOwns bool
+	if len(routeSetCfgs) > 0 {
+		compiled, nextReg, nextOwns = ec.buildCompiledRouteSets(routeSetCfgs, exitGroups, reg, false, resolver)
+	} else {
+		nextReg = reg
+	}
+
+	ec.mu.Lock()
+	if ec.closed {
+		ec.mu.Unlock()
+		releaseCompiledRouteSets(compiled)
+		if oldOwns && oldReg != nil {
+			oldReg.Close()
+		}
+		if nextOwns && nextReg != nil {
+			nextReg.Close()
+		}
+		return
+	}
+	oldSets := ec.cachedRouteSets
+	ec.rtReg = nextReg
+	ec.ownsRTReg = nextOwns
+	ec.setCompiledRouteSetsLocked(compiled)
+	ec.publishSnapshotLocked()
+	ec.mu.Unlock()
+
+	releaseCompiledRouteSets(oldSets)
+	if oldOwns && oldReg != nil {
+		oldReg.Close()
+	}
+}
+
+// SetRouteSetResolver configures the assetID -> local file path resolver used
+// by asset-backed route_sets.
+func (ec *exitClient) SetRouteSetResolver(fn func(assetID string) (path string, ok bool)) {
+	if ec == nil {
+		return
+	}
+	ec.mu.Lock()
+	ec.assetResolver = fn
+	ec.mu.Unlock()
+}
+
+// SetOnChange registers a notification callback invoked outside locks when
+// exitClient routing state changes (including ReloadRouteSets and OnSwap).
+func (ec *exitClient) SetOnChange(fn func()) {
+	if ec == nil {
+		return
+	}
+	ec.mu.Lock()
+	ec.onRouteChange = fn
+	ec.mu.Unlock()
+}
+
+// SetPinnedViaIPs configures /32 or /128 pinned via entries in Layer 3 staticTable.
+func (ec *exitClient) SetPinnedViaIPs(ips []netip.Addr) {
+	if ec == nil {
+		return
+	}
+	seen := make(map[netip.Addr]struct{}, len(ips))
+	norm := make([]netip.Addr, 0, len(ips))
+	for _, raw := range ips {
+		ip, err := validateExitAddr(raw, ec.isSelfFn)
+		if err != nil {
+			continue
+		}
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
+		norm = append(norm, ip)
+	}
+	slices.SortFunc(norm, netip.Addr.Compare)
+
+	now := ec.now()
+	ec.mu.Lock()
+	if ec.closed || slices.Equal(ec.pinnedViaIPs, norm) {
+		ec.mu.Unlock()
+		return
+	}
+	ec.pinnedViaIPs = norm
+	ec.rebuildStaticTableLocked()
+	ec.gen++
+	ec.publishSnapshotLocked()
+	onChange := ec.onChange
+	onRouteChange := ec.onRouteChange
+	ec.mu.Unlock()
+
+	if onRouteChange != nil {
+		onRouteChange()
+	}
+	if onChange != nil {
+		onChange(ec.Snapshot(now))
+	}
+}
+
+// ReloadRouteSets re-resolves asset/path route_sets, updates pending_sync state,
+// bumps Gen, and fires OnChange callbacks.
+func (ec *exitClient) ReloadRouteSets() {
+	if ec == nil {
+		return
+	}
+	now := ec.now()
+
+	ec.routeSetMu.Lock()
+
+	ec.mu.Lock()
+	if ec.closed {
+		ec.mu.Unlock()
+		ec.routeSetMu.Unlock()
+		return
+	}
+	routeSetCfgs := cloneExitRouteSets(ec.cfg.RouteSets)
+	exitGroups := cloneExitGroups(ec.cfg.ExitGroups)
+	reg := ec.rtReg
+	ownsReg := ec.ownsRTReg
+	resolver := ec.assetResolver
+	ec.mu.Unlock()
+
+	compiled, nextReg, nextOwns := ec.buildCompiledRouteSets(routeSetCfgs, exitGroups, reg, ownsReg, resolver)
+
+	ec.mu.Lock()
+	if ec.closed {
+		ec.mu.Unlock()
+		ec.routeSetMu.Unlock()
+		releaseCompiledRouteSets(compiled)
+		if nextOwns && nextReg != nil && nextReg != ec.rtReg {
+			nextReg.Close()
+		}
+		return
+	}
+	oldSets := ec.cachedRouteSets
+	ec.rtReg = nextReg
+	ec.ownsRTReg = nextOwns
+	ec.setCompiledRouteSetsLocked(compiled)
+	ec.gen++
+	ec.publishSnapshotLocked()
+	var immediateWarm []netip.Addr
+	var warmFn func(netip.Addr)
+	if ec.cfg.StandbyWarmupInterval > 0 && ec.warmPeerFn != nil {
+		immediateWarm = ec.collectRouteSetAndGroupWarmTargetsLocked()
+		warmFn = ec.warmPeerFn
+	}
+	onChange := ec.onChange
+	onRouteChange := ec.onRouteChange
+	ec.mu.Unlock()
+	ec.routeSetMu.Unlock()
+
+	releaseCompiledRouteSets(oldSets)
+	ec.warmPeersNow(immediateWarm, warmFn, now)
+	ec.nudgeMonitor()
+	if onRouteChange != nil {
+		onRouteChange()
+	}
+	if onChange != nil {
+		onChange(ec.Snapshot(now))
+	}
+}
+
+// RouteExplain evaluates the 7-layer routing pipeline for dst without performing
+// DNS lookups. Layer 2 (probe port overrides) and Layer 7 per-app UID rules
+// are skipped and reported in SkippedLayers.
+func (ec *exitClient) RouteExplain(
+	dst netip.Addr,
+	selfContains, meshContains func(netip.Addr) bool,
+	specificUnsafe func(netip.Addr) []netip.Addr,
+) ExitRouteExplainResult {
+	skipped := []string{"layer2:probe_port_overrides", "layer7:app_uid_rules"}
+	var snap *exitRouteSnapshot
+	if ec != nil {
+		snap = ec.routeSnap.Load()
+	}
+	pendingSync := snap != nil && snap.pendingSync
+	res := ExitRouteExplainResult{
+		IP:            dst,
+		PendingSync:   pendingSync,
+		SkippedLayers: skipped,
+	}
+	if !dst.IsValid() {
+		res.Layer = "invalid"
+		res.Decision = exitRouteNoMatch.String()
+		return res
+	}
+	dst = dst.Unmap()
+	res.IP = dst
+
+	// Layer 1: local self / mesh peer addresses.
+	if selfContains != nil && selfContains(dst) {
+		res.Layer = "layer1:self"
+		res.Decision = exitRouteDirect.String()
+		res.Rule = "self_vpn"
+		return res
+	}
+	if meshContains != nil && meshContains(dst) {
+		res.Layer = "layer1:mesh"
+		res.Decision = exitRoutePeer.String()
+		res.Target = dst
+		res.Rule = "mesh_vpn"
+		return res
+	}
+
+	// Layer 2: probePortOverrides (skipped in IP-only explain).
+	// Layer 3: staticTable (split_routes + pinnedViaIPs).
+	if snap != nil && snap.staticTable != nil {
+		if rule, ok := snap.staticTable.Lookup(dst); ok {
+			res.Layer = "layer3:static_split"
+			res.Rule = rule.CIDR.String()
+			if rule.Direct {
+				res.Decision = exitRouteDirect.String()
+			} else {
+				res.Decision = exitRoutePeer.String()
+				res.Target = rule.Via
+			}
+			return res
+		}
+	}
+
+	// Layer 4: dynamicTable (MeshDNS dynamic split routes).
+	if snap != nil && snap.dynamicTable != nil {
+		if rule, ok := snap.dynamicTable.Lookup(dst); ok {
+			res.Layer = "layer4:dynamic_split"
+			res.Rule = rule.CIDR.String()
+			if rule.Direct {
+				res.Decision = exitRouteDirect.String()
+			} else {
+				res.Decision = exitRoutePeer.String()
+				res.Target = rule.Via
+			}
+			return res
+		}
+	}
+
+	// Layer 5: routeSets in declared order.
+	if snap != nil && len(snap.routeSets) > 0 {
+		seenBlockingUnloaded := false
+		for i := range snap.routeSets {
+			rs := &snap.routeSets[i]
+			if !rs.loaded {
+				if !rs.optional && rs.action != "direct" {
+					seenBlockingUnloaded = true
+				}
+				continue
+			}
+			if !rs.handle.Contains(dst) {
+				continue
+			}
+			res.Layer = "layer5:route_set"
+			res.Rule = rs.name
+			switch rs.action {
+			case "direct":
+				if seenBlockingUnloaded {
+					res.Decision = exitRouteDrop.String()
+				} else {
+					res.Decision = exitRouteDirect.String()
+				}
+			case "drop":
+				res.Decision = exitRouteDrop.String()
+			case "via":
+				if len(rs.candidates) == 0 {
+					res.Decision = exitRouteDrop.String()
+				} else {
+					res.Decision = exitRoutePeer.String()
+					res.Target = selectFirstHealthyCandidate(rs.candidates, ec.healthSnap.Load())
+				}
+			}
+			return res
+		}
+	}
+
+	// Layer 6: unsafe_routes (SpecificRoutesFor).
+	if specificUnsafe != nil {
+		if gws := specificUnsafe(dst); len(gws) > 0 {
+			res.Layer = "layer6:unsafe_routes"
+			res.Decision = exitRoutePeer.String()
+			if gws[0].IsValid() {
+				res.Target = gws[0]
+			}
+			res.Rule = fmt.Sprintf("gateways=%d", len(gws))
+			return res
+		}
+	}
+
+	// Layer 7: defaultAction (app UID rules skipped in IP-only explain).
+	res.Layer = "layer7:default"
+	if snap == nil {
+		res.Decision = exitRouteNoMatch.String()
+		res.Rule = "unconfigured"
+		return res
+	}
+	switch snap.defaultAction {
+	case "exit":
+		if snap.activeExit.IsValid() {
+			res.Decision = exitRoutePeer.String()
+			res.Target = snap.activeExit
+			res.Rule = "default_action:exit"
+		} else {
+			res.Decision = exitRouteDrop.String()
+			res.Rule = "default_action:exit (no active exit)"
+		}
+	case "direct":
+		if snap.pendingSync {
+			res.Decision = exitRouteDrop.String()
+			res.Rule = "default_action:direct (pending_sync)"
+		} else {
+			res.Decision = exitRouteDirect.String()
+			res.Rule = "default_action:direct"
+		}
+	default:
+		if snap.defaultActionExplicit {
+			res.Decision = exitRouteDrop.String()
+			res.Rule = "default_action:drop"
+		} else {
+			res.Decision = exitRouteNoMatch.String()
+			res.Rule = "default_enabled:false"
+		}
+	}
+	return res
+}
+
+func (ec *exitClient) onRouteSetSwap() {
+	if ec == nil {
+		return
+	}
+	now := ec.now()
+	ec.mu.Lock()
+	if ec.closed {
+		ec.mu.Unlock()
+		return
+	}
+	ec.gen++
+	ec.publishSnapshotLocked()
+	onChange := ec.onChange
+	onRouteChange := ec.onRouteChange
+	ec.mu.Unlock()
+
+	if onRouteChange != nil {
+		onRouteChange()
+	}
+	if onChange != nil {
+		onChange(ec.Snapshot(now))
+	}
+}
+
+func (ec *exitClient) rebuildStaticTableLocked() {
+	if len(ec.cfg.SplitRoutes) == 0 && len(ec.pinnedViaIPs) == 0 {
+		ec.cachedStaticTable = nil
+		ec.cachedStaticExits = nil
+		return
+	}
+	tbl := new(bart.Table[ExitSplitRoute])
+	exits := make(map[netip.Addr]struct{}, len(ec.cfg.SplitRoutes)+len(ec.pinnedViaIPs))
+	for _, ip := range ec.pinnedViaIPs {
+		pfx := netip.PrefixFrom(ip, ip.BitLen())
+		tbl.Insert(pfx, ExitSplitRoute{
+			CIDR:    pfx,
+			Via:     ip,
+			Comment: "pinned",
+		})
+		exits[ip] = struct{}{}
+	}
+	for _, r := range ec.cfg.SplitRoutes {
+		tbl.Insert(r.CIDR, r)
 		if !r.Direct && r.Via.IsValid() {
-			out[r.Via.Unmap()] = struct{}{}
+			exits[r.Via.Unmap()] = struct{}{}
+		}
+	}
+	ec.cachedStaticTable = tbl
+	if len(exits) == 0 {
+		exits = nil
+	}
+	ec.cachedStaticExits = exits
+}
+
+func (ec *exitClient) buildCompiledRouteSets(
+	routeSetCfgs []ExitRouteSetConfig,
+	exitGroups map[string][]netip.Addr,
+	reg *routetable.Registry,
+	ownsReg bool,
+	resolver func(assetID string) (string, bool),
+) ([]compiledRouteSet, *routetable.Registry, bool) {
+	if len(routeSetCfgs) == 0 {
+		return nil, reg, ownsReg
+	}
+	compiled := make([]compiledRouteSet, 0, len(routeSetCfgs))
+	for _, rs := range routeSetCfgs {
+		crs := compiledRouteSet{
+			name:     rs.Name,
+			action:   rs.Action,
+			optional: rs.Optional,
+		}
+		if rs.Action == "via" {
+			if len(rs.Via) > 0 {
+				crs.candidates = slices.Clone(rs.Via)
+			} else if rs.ExitGroup != "" {
+				crs.candidates = slices.Clone(exitGroups[rs.ExitGroup])
+			}
+		}
+
+		path := rs.Path
+		resolved := path != ""
+		if !resolved && rs.Asset != "" && resolver != nil {
+			if p, ok := resolver(rs.Asset); ok && strings.TrimSpace(p) != "" {
+				path = p
+				resolved = true
+			}
+		}
+		if resolved {
+			if reg == nil {
+				reg = routetable.NewRegistry(ec.l)
+				ownsReg = true
+			}
+			var h *routetable.Handle
+			var err error
+			switch rs.Type {
+			case "cidr":
+				h, err = reg.OpenCIDR(path, rs.WatchInterval, rs.Bounds)
+			case "mmdb":
+				h, err = reg.OpenMMDB(path, rs.WatchInterval, rs.Countries, routetable.MMDBOptions{})
+			}
+			if err != nil {
+				ec.l.Warn("Failed to open route_set", "name", rs.Name, "type", rs.Type, "path", path, "asset", rs.Asset, "error", err)
+			} else {
+				crs.loaded = true
+				crs.handle = h
+				crs.unsub = h.SubscribeOnSwap(ec.onRouteSetSwap)
+			}
+		}
+		compiled = append(compiled, crs)
+	}
+	return compiled, reg, ownsReg
+}
+
+func (ec *exitClient) setCompiledRouteSetsLocked(compiled []compiledRouteSet) {
+	ec.cachedRouteSets = compiled
+	if len(compiled) == 0 {
+		ec.cachedRouteSetExits = nil
+		return
+	}
+	exits := make(map[netip.Addr]struct{})
+	for i := range compiled {
+		for _, ip := range compiled[i].candidates {
+			if ip.IsValid() {
+				exits[ip.Unmap()] = struct{}{}
+			}
+		}
+	}
+	if len(exits) == 0 {
+		exits = nil
+	}
+	ec.cachedRouteSetExits = exits
+}
+
+func releaseCompiledRouteSets(sets []compiledRouteSet) {
+	for i := range sets {
+		if sets[i].unsub != nil {
+			sets[i].unsub()
+		}
+		if sets[i].handle != nil {
+			sets[i].handle.Release()
+		}
+	}
+}
+
+func computePendingSyncState(routeSets []compiledRouteSet, defaultAction string) (pendingSync, directSuppressed bool, blocking []string) {
+	seenBlockingUnloaded := false
+	hasDirectBelow := false
+	for i := range routeSets {
+		rs := &routeSets[i]
+		if !rs.loaded {
+			if !rs.optional && rs.action != "direct" {
+				seenBlockingUnloaded = true
+				blocking = append(blocking, rs.name)
+			} else if rs.action == "direct" && seenBlockingUnloaded {
+				hasDirectBelow = true
+			}
+			continue
+		}
+		if rs.action == "direct" && seenBlockingUnloaded {
+			hasDirectBelow = true
+		}
+	}
+	pendingSync = len(blocking) > 0
+	directSuppressed = pendingSync && (hasDirectBelow || defaultAction == "direct")
+	return pendingSync, directSuppressed, blocking
+}
+
+func exitConfiguredSet(exits []netip.Addr, groups map[string][]netip.Addr) map[netip.Addr]struct{} {
+	out := make(map[netip.Addr]struct{}, len(exits))
+	for _, ip := range exits {
+		if ip.IsValid() {
+			out[ip.Unmap()] = struct{}{}
+		}
+	}
+	for _, grp := range groups {
+		for _, ip := range grp {
+			if ip.IsValid() {
+				out[ip.Unmap()] = struct{}{}
+			}
 		}
 	}
 	return out
+}
+
+func routeSetsEqual(a, b []ExitRouteSetConfig) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name ||
+			a[i].Type != b[i].Type ||
+			a[i].Path != b[i].Path ||
+			a[i].Asset != b[i].Asset ||
+			a[i].Action != b[i].Action ||
+			a[i].ExitGroup != b[i].ExitGroup ||
+			a[i].WatchInterval != b[i].WatchInterval ||
+			a[i].Optional != b[i].Optional ||
+			a[i].Bounds != b[i].Bounds ||
+			!slices.Equal(a[i].Countries, b[i].Countries) ||
+			!slices.Equal(a[i].Via, b[i].Via) {
+			return false
+		}
+	}
+	return true
+}
+
+func exitGroupsEqual(a, b map[string][]netip.Addr) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || !slices.Equal(va, vb) {
+			return false
+		}
+	}
+	return true
 }
 
 func (ec *exitClient) hasExitPeer(ip netip.Addr) bool {
@@ -1740,9 +3178,21 @@ func (ec *exitClient) ReloadConfig(c *config.C, r *config.Reload) {
 	}
 	exits := cfg.Exits
 	routes := cfg.SplitRoutes
+	exitGroups := cloneExitGroups(cfg.ExitGroups)
+	if exitGroups == nil {
+		exitGroups = map[string][]netip.Addr{}
+	}
+	routeSets := cloneExitRouteSets(cfg.RouteSets)
+	if routeSets == nil {
+		routeSets = []ExitRouteSetConfig{}
+	}
+	defaultAction := cfg.DefaultAction
+	defaultActionExplicit := cfg.DefaultActionExplicit
 	err = ec.Configure(ExitClientUpdate{
-		DefaultEnabled:        &cfg.DefaultEnabled,
+		DefaultAction:         &defaultAction,
+		defaultActionExplicit: &defaultActionExplicit,
 		Exits:                 &exits,
+		ExitGroups:            &exitGroups,
 		PinManualExit:         &cfg.PinManualExit,
 		AutoFailover:          &cfg.AutoFailover,
 		AutoFailback:          &cfg.AutoFailback,
@@ -1751,6 +3201,7 @@ func (ec *exitClient) ReloadConfig(c *config.C, r *config.Reload) {
 		StandbyWarmupInterval: &cfg.StandbyWarmupInterval,
 		StandbyWarmupCount:    &cfg.StandbyWarmupCount,
 		SplitRoutes:           &routes,
+		RouteSets:             &routeSets,
 	})
 	if err != nil {
 		ec.l.Error("Failed to apply reloaded exit_client config, keeping previous policy", "error", err)
@@ -1761,8 +3212,12 @@ func (ec *exitClient) ReloadConfig(c *config.C, r *config.Reload) {
 	}
 	ec.l.Info("Reloaded exit_client config",
 		"defaultEnabled", cfg.DefaultEnabled,
+		"defaultAction", cfg.DefaultAction,
+		"defaultActionExplicit", cfg.DefaultActionExplicit,
 		"exits", len(cfg.Exits),
+		"exitGroups", len(cfg.ExitGroups),
 		"splitRoutes", len(cfg.SplitRoutes),
+		"routeSets", len(cfg.RouteSets),
 	)
 }
 
@@ -1772,11 +3227,12 @@ func probeInterfacePeerHealth(f *Interface, ip netip.Addr, now time.Time) exitPe
 	if f == nil || f.hostMap == nil || !ip.IsValid() {
 		return exitPeerHealth{}
 	}
+	pending := f.handshakeManager != nil && f.handshakeManager.hasPendingVpnAddr(ip)
 	hi := f.hostMap.QueryVpnAddr(ip)
 	if hi == nil {
-		return exitPeerHealth{}
+		return exitPeerHealth{HasPendingHandshake: pending}
 	}
-	h := exitPeerHealth{HasTunnel: true}
+	h := exitPeerHealth{HasTunnel: true, HasPendingHandshake: pending}
 	if hc := hi.GetCert(); hc != nil && hc.Certificate != nil {
 		h.Name = trimOriginName(hc.Certificate.Name())
 	}
@@ -1843,8 +3299,28 @@ func parseExitClientConfig(c *config.C) (ExitClientConfig, error) {
 	if !c.IsSet("exit_client") {
 		return cfg, nil
 	}
+	hasDefaultEnabled := c.IsSet("exit_client.default_enabled")
+	hasDefaultAction := c.IsSet("exit_client.default_action")
+	if hasDefaultEnabled && hasDefaultAction {
+		return cfg, errors.New("exit_client.default_enabled and exit_client.default_action are mutually exclusive")
+	}
 	var err error
-	if cfg.DefaultEnabled, err = parseExitNatBool(c, "exit_client.default_enabled", false); err != nil {
+	if hasDefaultAction {
+		if err = parseExitClientDefaultAction(c, &cfg); err != nil {
+			return cfg, err
+		}
+	} else {
+		if cfg.DefaultEnabled, err = parseExitNatBool(c, "exit_client.default_enabled", false); err != nil {
+			return cfg, err
+		}
+		if cfg.DefaultEnabled {
+			cfg.DefaultAction = "exit"
+		} else {
+			cfg.DefaultAction = "drop"
+		}
+		cfg.DefaultActionExplicit = false
+	}
+	if cfg.DirectMode, err = parseExitClientDirectMode(c); err != nil {
 		return cfg, err
 	}
 	if cfg.PinManualExit, err = parseExitNatBool(c, "exit_client.pin_manual_exit", false); err != nil {
@@ -1871,10 +3347,322 @@ func parseExitClientConfig(c *config.C) (ExitClientConfig, error) {
 	if cfg.Exits, err = parseExitClientExits(c); err != nil {
 		return cfg, err
 	}
+	if cfg.ExitGroups, err = parseExitClientExitGroups(c); err != nil {
+		return cfg, err
+	}
 	if cfg.SplitRoutes, err = parseExitClientSplitRoutes(c); err != nil {
 		return cfg, err
 	}
+	if cfg.RouteSets, err = parseExitClientRouteSets(c); err != nil {
+		return cfg, err
+	}
 	return normalizeExitClientConfig(cfg, nil)
+}
+
+func parseExitClientDefaultAction(c *config.C, cfg *ExitClientConfig) error {
+	raw := c.Get("exit_client.default_action")
+	s, ok := raw.(string)
+	if !ok {
+		return fmt.Errorf("exit_client.default_action must be a string, got %T", raw)
+	}
+	s = strings.TrimSpace(s)
+	switch s {
+	case "exit", "direct", "drop":
+		cfg.DefaultAction = s
+		cfg.DefaultActionExplicit = true
+		cfg.DefaultEnabled = (s == "exit")
+		return nil
+	default:
+		return fmt.Errorf("exit_client.default_action %q must be \"exit\", \"direct\", or \"drop\"", s)
+	}
+}
+
+func parseExitClientDirectMode(c *config.C) (string, error) {
+	if !c.IsSet("exit_client.direct_mode") {
+		return "", nil
+	}
+	raw := c.Get("exit_client.direct_mode")
+	s, ok := raw.(string)
+	if !ok {
+		return "", fmt.Errorf("exit_client.direct_mode must be a string, got %T", raw)
+	}
+	s = strings.TrimSpace(s)
+	switch s {
+	case "", "userspace", "os":
+		return s, nil
+	default:
+		return "", fmt.Errorf("exit_client.direct_mode %q must be \"userspace\" or \"os\"", s)
+	}
+}
+
+func parseExitClientExitGroups(c *config.C) (map[string][]netip.Addr, error) {
+	raw := c.Get("exit_client.exit_groups")
+	if raw == nil {
+		return nil, nil
+	}
+	gm, ok := raw.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("exit_client.exit_groups must be a map, got %T", raw)
+	}
+	out := make(map[string][]netip.Addr, len(gm))
+	for k, v := range gm {
+		name := strings.TrimSpace(k)
+		if name == "" {
+			return nil, errors.New("exit_client.exit_groups: group name must not be empty")
+		}
+		if _, dup := out[name]; dup {
+			return nil, fmt.Errorf("exit_client.exit_groups: duplicate group %q", name)
+		}
+		addrs, err := parseExitClientAddrSlice(fmt.Sprintf("exit_client.exit_groups.%s", name), v)
+		if err != nil {
+			return nil, err
+		}
+		out[name] = addrs
+	}
+	return out, nil
+}
+
+func parseExitClientAddrSlice(field string, raw any) ([]netip.Addr, error) {
+	var rawStrs []string
+	switch v := raw.(type) {
+	case []string:
+		rawStrs = v
+	case []any:
+		rawStrs = make([]string, len(v))
+		for i, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("%s[%d] must be an IP string, got %T", field, i, item)
+			}
+			rawStrs[i] = s
+		}
+	default:
+		return nil, fmt.Errorf("%s must be a list of IP addresses, got %T", field, raw)
+	}
+	out := make([]netip.Addr, 0, len(rawStrs))
+	for i, rawStr := range rawStrs {
+		s := strings.TrimSpace(rawStr)
+		ip, err := netip.ParseAddr(s)
+		if err != nil {
+			return nil, fmt.Errorf("%s[%d] %q: %w", field, i, rawStr, err)
+		}
+		out = append(out, ip)
+	}
+	return out, nil
+}
+
+func parseExitClientRouteSets(c *config.C) ([]ExitRouteSetConfig, error) {
+	raw := c.Get("exit_client.route_sets")
+	if raw == nil {
+		return nil, nil
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("exit_client.route_sets must be a list, got %T", raw)
+	}
+	out := make([]ExitRouteSetConfig, 0, len(list))
+	for i, item := range list {
+		rs, err := parseExitClientRouteSet(item)
+		if err != nil {
+			return nil, fmt.Errorf("exit_client.route_sets[%d]: %w", i, err)
+		}
+		out = append(out, rs)
+	}
+	return out, nil
+}
+
+func parseExitClientRouteSet(item any) (ExitRouteSetConfig, error) {
+	rm, ok := item.(map[string]any)
+	if !ok {
+		return ExitRouteSetConfig{}, fmt.Errorf("entry must be a map, got %T", item)
+	}
+	var rs ExitRouteSetConfig
+
+	if rawName, exists := rm["name"]; exists && rawName != nil {
+		s, ok := rawName.(string)
+		if !ok {
+			return ExitRouteSetConfig{}, fmt.Errorf("name must be a string, got %T", rawName)
+		}
+		rs.Name = strings.TrimSpace(s)
+	}
+	if rawType, exists := rm["type"]; exists && rawType != nil {
+		s, ok := rawType.(string)
+		if !ok {
+			return ExitRouteSetConfig{}, fmt.Errorf("type must be a string, got %T", rawType)
+		}
+		rs.Type = strings.TrimSpace(s)
+	}
+	if rawPath, exists := rm["path"]; exists && rawPath != nil {
+		s, ok := rawPath.(string)
+		if !ok {
+			return ExitRouteSetConfig{}, fmt.Errorf("path must be a string, got %T", rawPath)
+		}
+		rs.Path = strings.TrimSpace(s)
+	}
+	if rawAsset, exists := rm["asset"]; exists && rawAsset != nil {
+		s, ok := rawAsset.(string)
+		if !ok {
+			return ExitRouteSetConfig{}, fmt.Errorf("asset must be a string, got %T", rawAsset)
+		}
+		rs.Asset = strings.TrimSpace(s)
+	}
+	if rawCountries, exists := rm["countries"]; exists && rawCountries != nil {
+		countries, err := parseRouteSetStringSlice("countries", rawCountries)
+		if err != nil {
+			return ExitRouteSetConfig{}, err
+		}
+		rs.Countries = countries
+	}
+	if rawAction, exists := rm["action"]; exists && rawAction != nil {
+		s, ok := rawAction.(string)
+		if !ok {
+			return ExitRouteSetConfig{}, fmt.Errorf("action must be a string, got %T", rawAction)
+		}
+		rs.Action = strings.TrimSpace(s)
+	}
+	if rawVia, exists := rm["via"]; exists && rawVia != nil {
+		via, err := parseExitClientAddrSlice("via", rawVia)
+		if err != nil {
+			return ExitRouteSetConfig{}, err
+		}
+		rs.Via = via
+	}
+	if rawGroup, exists := rm["exit_group"]; exists && rawGroup != nil {
+		s, ok := rawGroup.(string)
+		if !ok {
+			return ExitRouteSetConfig{}, fmt.Errorf("exit_group must be a string, got %T", rawGroup)
+		}
+		rs.ExitGroup = strings.TrimSpace(s)
+	}
+	if rawWI, exists := rm["watch_interval"]; exists && rawWI != nil {
+		d, err := parseRouteSetNonNegDuration("watch_interval", rawWI)
+		if err != nil {
+			return ExitRouteSetConfig{}, err
+		}
+		rs.WatchInterval = d
+	}
+	if rawOpt, exists := rm["optional"]; exists && rawOpt != nil {
+		if b, ok := config.AsBool(rawOpt); ok {
+			rs.Optional = b
+		} else if s, ok := rawOpt.(string); ok {
+			b, err := strconv.ParseBool(s)
+			if err != nil {
+				return ExitRouteSetConfig{}, fmt.Errorf("optional must be a boolean, got %v", rawOpt)
+			}
+			rs.Optional = b
+		} else {
+			return ExitRouteSetConfig{}, fmt.Errorf("optional must be a boolean, got %T", rawOpt)
+		}
+	}
+
+	bounds, err := parseRouteSetBounds(rm)
+	if err != nil {
+		return ExitRouteSetConfig{}, err
+	}
+	rs.Bounds = bounds
+	return rs, nil
+}
+
+func parseRouteSetStringSlice(field string, raw any) ([]string, error) {
+	switch v := raw.(type) {
+	case []string:
+		return slices.Clone(v), nil
+	case []any:
+		out := make([]string, len(v))
+		for i, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("%s[%d] must be a string, got %T", field, i, item)
+			}
+			out[i] = s
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("%s must be a list of strings, got %T", field, raw)
+	}
+}
+
+func parseRouteSetNonNegDuration(key string, raw any) (time.Duration, error) {
+	switch v := raw.(type) {
+	case int:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("%s must be a duration string or 0, got %d", key, v)
+	case int64:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("%s must be a duration string or 0, got %d", key, v)
+	case uint64:
+		if v == 0 {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("%s must be a duration string or 0, got %d", key, v)
+	case string:
+		if v == "0" {
+			return 0, nil
+		}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return 0, fmt.Errorf("%s: %w", key, err)
+		}
+		if d < 0 {
+			return 0, fmt.Errorf("%s must be >= 0, got %s", key, d)
+		}
+		return d, nil
+	default:
+		return 0, fmt.Errorf("%s must be a duration string or 0, got %T", key, raw)
+	}
+}
+
+func parseRouteSetBounds(rm map[string]any) (routetable.CIDRBounds, error) {
+	var bounds routetable.CIDRBounds
+	rawBounds, hasBoundsMap := rm["bounds"]
+	hasTopBound := false
+	for _, k := range []string{"min_prefixes", "max_prefixes", "min_v4_bits", "min_v6_bits"} {
+		if v, ok := rm[k]; ok && v != nil {
+			hasTopBound = true
+			break
+		}
+	}
+	if hasBoundsMap && rawBounds != nil && hasTopBound {
+		return routetable.CIDRBounds{}, errors.New("bounds sub-map and top-level bound fields are mutually exclusive")
+	}
+	src := rm
+	if hasBoundsMap && rawBounds != nil {
+		bm, ok := rawBounds.(map[string]any)
+		if !ok {
+			return routetable.CIDRBounds{}, fmt.Errorf("bounds must be a map, got %T", rawBounds)
+		}
+		src = bm
+	}
+	var err error
+	if bounds.MinPrefixes, err = parseOptionalNonNegInt(src, "min_prefixes"); err != nil {
+		return routetable.CIDRBounds{}, err
+	}
+	if bounds.MaxPrefixes, err = parseOptionalNonNegInt(src, "max_prefixes"); err != nil {
+		return routetable.CIDRBounds{}, err
+	}
+	if bounds.MinV4Bits, err = parseOptionalNonNegInt(src, "min_v4_bits"); err != nil {
+		return routetable.CIDRBounds{}, err
+	}
+	if bounds.MinV6Bits, err = parseOptionalNonNegInt(src, "min_v6_bits"); err != nil {
+		return routetable.CIDRBounds{}, err
+	}
+	return bounds, nil
+}
+
+func parseOptionalNonNegInt(m map[string]any, key string) (int, error) {
+	raw, exists := m[key]
+	if !exists || raw == nil {
+		return 0, nil
+	}
+	n, err := parseExitNatIntValue(raw, 10)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", key, err)
+	}
+	return n, nil
 }
 
 func parseExitClientNonNegDuration(c *config.C, key string, def time.Duration) (time.Duration, error) {
@@ -2007,6 +3795,33 @@ func parseExitClientSplitRoute(item any) (ExitSplitRoute, error) {
 
 func normalizeExitClientConfig(in ExitClientConfig, isSelf func(netip.Addr) bool) (ExitClientConfig, error) {
 	out := in
+
+	out.DefaultAction = strings.TrimSpace(out.DefaultAction)
+	if out.DefaultAction == "" {
+		if out.DefaultEnabled {
+			out.DefaultAction = "exit"
+		} else {
+			out.DefaultAction = "drop"
+		}
+	} else {
+		switch out.DefaultAction {
+		case "exit", "direct", "drop":
+		default:
+			return ExitClientConfig{}, fmt.Errorf("default_action %q must be \"exit\", \"direct\", or \"drop\"", out.DefaultAction)
+		}
+		if out.DefaultEnabled && out.DefaultAction != "exit" {
+			return ExitClientConfig{}, fmt.Errorf("default_enabled=true conflicts with default_action=%q", out.DefaultAction)
+		}
+		out.DefaultEnabled = (out.DefaultAction == "exit")
+	}
+
+	out.DirectMode = strings.TrimSpace(out.DirectMode)
+	switch out.DirectMode {
+	case "", "userspace", "os":
+	default:
+		return ExitClientConfig{}, fmt.Errorf("direct_mode %q must be \"userspace\" or \"os\"", out.DirectMode)
+	}
+
 	if out.FailoverInterval == 0 {
 		out.FailoverInterval = defaultExitFailoverInterval
 	} else if out.FailoverInterval < 0 {
@@ -2047,6 +3862,43 @@ func normalizeExitClientConfig(in ExitClientConfig, isSelf func(netip.Addr) bool
 		out.Exits = nil
 	}
 
+	if len(in.ExitGroups) > 0 {
+		groupNames := make([]string, 0, len(in.ExitGroups))
+		for name := range in.ExitGroups {
+			groupNames = append(groupNames, name)
+		}
+		slices.Sort(groupNames)
+
+		normGroups := make(map[string][]netip.Addr, len(in.ExitGroups))
+		for _, rawName := range groupNames {
+			name := strings.TrimSpace(rawName)
+			if name == "" {
+				return ExitClientConfig{}, errors.New("exit_groups: group name must not be empty")
+			}
+			if _, dup := normGroups[name]; dup {
+				return ExitClientConfig{}, fmt.Errorf("exit_groups: duplicate group %q", name)
+			}
+			rawAddrs := in.ExitGroups[rawName]
+			seen := make(map[netip.Addr]struct{}, len(rawAddrs))
+			dedup := make([]netip.Addr, 0, len(rawAddrs))
+			for i, raw := range rawAddrs {
+				ip, err := validateExitAddr(raw, isSelf)
+				if err != nil {
+					return ExitClientConfig{}, fmt.Errorf("exit_groups.%s[%d]: %w", name, i, err)
+				}
+				if _, dup := seen[ip]; dup {
+					continue
+				}
+				seen[ip] = struct{}{}
+				dedup = append(dedup, ip)
+			}
+			normGroups[name] = dedup
+		}
+		out.ExitGroups = normGroups
+	} else {
+		out.ExitGroups = nil
+	}
+
 	if len(in.SplitRoutes) > 0 {
 		seen := make(map[netip.Prefix]struct{}, len(in.SplitRoutes))
 		routes := make([]ExitSplitRoute, 0, len(in.SplitRoutes))
@@ -2065,7 +3917,153 @@ func normalizeExitClientConfig(in ExitClientConfig, isSelf func(netip.Addr) bool
 	} else {
 		out.SplitRoutes = nil
 	}
+
+	if len(in.RouteSets) > 0 {
+		seenNames := make(map[string]struct{}, len(in.RouteSets))
+		routeSets := make([]ExitRouteSetConfig, 0, len(in.RouteSets))
+		for i, rs := range in.RouteSets {
+			nrs, err := validateRouteSet(rs, out.ExitGroups, isSelf)
+			if err != nil {
+				return ExitClientConfig{}, fmt.Errorf("route_sets[%d]: %w", i, err)
+			}
+			if _, dup := seenNames[nrs.Name]; dup {
+				return ExitClientConfig{}, fmt.Errorf("route_sets[%d]: duplicate name %q", i, nrs.Name)
+			}
+			seenNames[nrs.Name] = struct{}{}
+			routeSets = append(routeSets, nrs)
+		}
+		out.RouteSets = routeSets
+	} else {
+		out.RouteSets = nil
+	}
 	return out, nil
+}
+
+func validateRouteSet(rs ExitRouteSetConfig, exitGroups map[string][]netip.Addr, isSelf func(netip.Addr) bool) (ExitRouteSetConfig, error) {
+	rs.Name = strings.TrimSpace(rs.Name)
+	if rs.Name == "" {
+		return ExitRouteSetConfig{}, errors.New("name is required")
+	}
+	rs.Type = strings.TrimSpace(rs.Type)
+	switch rs.Type {
+	case "cidr", "mmdb":
+	default:
+		return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: type %q must be \"cidr\" or \"mmdb\"", rs.Name, rs.Type)
+	}
+	rs.Path = strings.TrimSpace(rs.Path)
+	rs.Asset = strings.TrimSpace(rs.Asset)
+	if (rs.Path == "") == (rs.Asset == "") {
+		return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: exactly one of path or asset must be set", rs.Name)
+	}
+
+	if len(rs.Countries) > 0 {
+		if rs.Type == "cidr" {
+			return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: countries is not allowed for type \"cidr\"", rs.Name)
+		}
+		seenC := make(map[string]struct{}, len(rs.Countries))
+		countries := make([]string, 0, len(rs.Countries))
+		for i, c := range rs.Countries {
+			norm := strings.ToUpper(strings.TrimSpace(c))
+			if norm == "" {
+				return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: countries[%d] must not be empty", rs.Name, i)
+			}
+			if _, dup := seenC[norm]; dup {
+				continue
+			}
+			seenC[norm] = struct{}{}
+			countries = append(countries, norm)
+		}
+		rs.Countries = countries
+	} else {
+		if rs.Type == "mmdb" {
+			return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: countries is required for type \"mmdb\"", rs.Name)
+		}
+		rs.Countries = nil
+	}
+
+	rs.Action = strings.TrimSpace(rs.Action)
+	rs.ExitGroup = strings.TrimSpace(rs.ExitGroup)
+	switch rs.Action {
+	case "via":
+		hasVia := len(rs.Via) > 0
+		hasGroup := rs.ExitGroup != ""
+		if hasVia == hasGroup {
+			return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: action \"via\" requires exactly one of via or exit_group", rs.Name)
+		}
+		if hasVia {
+			seenV := make(map[netip.Addr]struct{}, len(rs.Via))
+			via := make([]netip.Addr, 0, len(rs.Via))
+			for i, raw := range rs.Via {
+				ip, err := validateExitAddr(raw, isSelf)
+				if err != nil {
+					return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: via[%d]: %w", rs.Name, i, err)
+				}
+				if _, dup := seenV[ip]; dup {
+					continue
+				}
+				seenV[ip] = struct{}{}
+				via = append(via, ip)
+			}
+			rs.Via = via
+		} else {
+			rs.Via = nil
+			if _, ok := exitGroups[rs.ExitGroup]; !ok {
+				return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: unknown exit_group %q", rs.Name, rs.ExitGroup)
+			}
+		}
+	case "direct", "drop":
+		if len(rs.Via) > 0 || rs.ExitGroup != "" {
+			return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: action %q forbids via and exit_group", rs.Name, rs.Action)
+		}
+		rs.Via = nil
+	default:
+		return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: action %q must be \"via\", \"direct\", or \"drop\"", rs.Name, rs.Action)
+	}
+
+	if rs.WatchInterval < 0 {
+		return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: watch_interval must be >= 0, got %s", rs.Name, rs.WatchInterval)
+	}
+	if rs.Bounds.MinPrefixes < 0 || rs.Bounds.MaxPrefixes < 0 || rs.Bounds.MinV4Bits < 0 || rs.Bounds.MinV6Bits < 0 {
+		return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: bounds must be >= 0", rs.Name)
+	}
+	if rs.Bounds.MinPrefixes > 0 && rs.Bounds.MaxPrefixes > 0 && rs.Bounds.MinPrefixes > rs.Bounds.MaxPrefixes {
+		return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: min_prefixes (%d) > max_prefixes (%d)", rs.Name, rs.Bounds.MinPrefixes, rs.Bounds.MaxPrefixes)
+	}
+	if rs.Bounds.MinV4Bits > 32 {
+		return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: min_v4_bits (%d) > 32", rs.Name, rs.Bounds.MinV4Bits)
+	}
+	if rs.Bounds.MinV6Bits > 128 {
+		return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: min_v6_bits (%d) > 128", rs.Name, rs.Bounds.MinV6Bits)
+	}
+	return rs, nil
+}
+
+func cloneExitGroups(in map[string][]netip.Addr) map[string][]netip.Addr {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string][]netip.Addr, len(in))
+	for k, v := range in {
+		if v == nil {
+			out[k] = []netip.Addr{}
+		} else {
+			out[k] = slices.Clone(v)
+		}
+	}
+	return out
+}
+
+func cloneExitRouteSets(in []ExitRouteSetConfig) []ExitRouteSetConfig {
+	if in == nil {
+		return nil
+	}
+	out := make([]ExitRouteSetConfig, len(in))
+	for i, rs := range in {
+		rs.Countries = slices.Clone(rs.Countries)
+		rs.Via = slices.Clone(rs.Via)
+		out[i] = rs
+	}
+	return out
 }
 
 func validateExitAddr(ip netip.Addr, isSelf func(netip.Addr) bool) (netip.Addr, error) {

@@ -40,21 +40,21 @@ const (
 	socks5AtypDomain = 0x03
 	socks5AtypIPv6   = 0x04
 
-	socks5RepSucceeded       = 0x00
-	socks5RepGeneralFailure  = 0x01
-	socks5RepNotAllowed      = 0x02
-	socks5RepNetUnreach      = 0x03
-	socks5RepHostUnreach     = 0x04
-	socks5RepConnRefused     = 0x05
-	socks5RepTTLExpired      = 0x06
-	socks5RepCmdNotSupported = 0x07
+	socks5RepSucceeded        = 0x00
+	socks5RepGeneralFailure   = 0x01
+	socks5RepNotAllowed       = 0x02
+	socks5RepNetUnreach       = 0x03
+	socks5RepHostUnreach      = 0x04
+	socks5RepConnRefused      = 0x05
+	socks5RepTTLExpired       = 0x06
+	socks5RepCmdNotSupported  = 0x07
 	socks5RepAddrNotSupported = 0x08
 )
 
 var (
-	errEgressProxyDenied   = errors.New("destination denied by egress_proxy policy")
-	errEgressProxyBadReq   = errors.New("malformed egress_proxy request")
-	egressProxyIPv4Bcast   = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+	errEgressProxyDenied = errors.New("destination denied by egress_proxy policy")
+	errEgressProxyBadReq = errors.New("malformed egress_proxy request")
+	egressProxyIPv4Bcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
 )
 
 type egressProxyResolver interface {
@@ -834,6 +834,30 @@ func dialProxyTarget(
 	literalIP netip.Addr,
 	port uint16,
 ) (net.Conn, error) {
+	return dialProxyTargetWithPinned(
+		parentCtx,
+		resolver,
+		dialTimeout,
+		isAllowed,
+		control,
+		host,
+		literalIP,
+		port,
+		nil,
+	)
+}
+
+func dialProxyTargetWithPinned(
+	parentCtx context.Context,
+	resolver egressProxyResolver,
+	dialTimeout time.Duration,
+	isAllowed func(netip.Addr) bool,
+	control func(network, address string, c syscall.RawConn) error,
+	host string,
+	literalIP netip.Addr,
+	port uint16,
+	pinnedIPs []netip.Addr,
+) (net.Conn, error) {
 	if port == 0 {
 		return nil, errEgressProxyDenied
 	}
@@ -847,6 +871,25 @@ func dialProxyTarget(
 			return nil, errEgressProxyDenied
 		}
 		candidates = []netip.Addr{literalIP.Unmap()}
+	} else if len(pinnedIPs) > 0 {
+		seen := make(map[netip.Addr]struct{}, len(pinnedIPs))
+		for _, raw := range pinnedIPs {
+			if !raw.IsValid() || raw.Zone() != "" {
+				continue
+			}
+			u := raw.Unmap()
+			if !isAllowed(u) {
+				continue
+			}
+			if _, dup := seen[u]; dup {
+				continue
+			}
+			seen[u] = struct{}{}
+			candidates = append(candidates, u)
+		}
+		if len(candidates) == 0 {
+			return nil, errEgressProxyDenied
+		}
 	} else {
 		if host == "" || len(host) > 255 || strings.ContainsAny(host, " \t\r\n\x00") {
 			return nil, errEgressProxyBadReq
