@@ -451,21 +451,31 @@ func writeStatusJSON(w http.ResponseWriter, rep statusReport) error {
 }
 
 var statusTmpl = template.Must(template.New("status").Funcs(template.FuncMap{"deref": func(p *float64) float64 { return *p }}).Parse(`<!doctype html>
+<html lang="en">
 <meta charset="utf-8"><title>nebula status</title>
 <style>
 body{font:14px/1.4 system-ui,sans-serif;margin:2rem;color:#222}
+.hdr{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:.75rem}
+.hdr h1{margin:0}
+.seg{display:inline-flex;border:1px solid #ccc;border-radius:6px;overflow:hidden}
+.seg button{border:0;border-right:1px solid #ccc;background:#f4f4f4;color:#555;padding:3px 9px;font:600 12px/1.3 system-ui,sans-serif;cursor:pointer}
+.seg button:last-child{border-right:0}
+.seg button.active{background:#0969da;color:#fff}
 table{border-collapse:collapse}th,td{padding:.25rem .6rem;border-bottom:1px solid #ddd;text-align:left}
 th{background:#f4f4f4}td.n{text-align:right;font-variant-numeric:tabular-nums}
 .d{color:#0a0}.r{color:#b60}
 </style>
+<div class="hdr">
 <h1>nebula {{.Version}}</h1>
-<p>uptime {{.Uptime}}{{if .AmLighthouse}} &middot; lighthouse{{end}} &middot; <a href="/map">map</a> &middot; <a href="/map.json">map.json</a>{{if .AmRelay}} &middot; relay{{end}}<br>
-peers {{.Counts.Peers}} &middot; direct {{.Counts.Direct}} &middot; relayed {{.Counts.Relayed}} &middot;
-pinned {{.Counts.Pinned}} &middot; relaying for {{.Counts.RelaysThroughMe}}</p>
-<table><tr><th>peer<th>path<th>rtt ms<th>loss %<th>remote<th>relays to me<th>relaying through me<th>messages</tr>
+<div class="seg" id="langSeg" role="group" aria-label="Language"><button type="button" data-lang="en" class="active">EN</button><button type="button" data-lang="ru">RU</button></div>
+</div>
+<p><span data-i18n="uptime">uptime</span> {{.Uptime}}{{if .AmLighthouse}} &middot; <span data-i18n="lighthouse">lighthouse</span>{{end}} &middot; <a href="/map" data-i18n="map">map</a> &middot; <a href="/map.json">map.json</a>{{if .AmRelay}} &middot; <span data-i18n="relay">relay</span>{{end}}<br>
+<span data-i18n="peers">peers</span> {{.Counts.Peers}} &middot; <span data-i18n="direct">direct</span> {{.Counts.Direct}} &middot; <span data-i18n="relayed">relayed</span> {{.Counts.Relayed}} &middot;
+<span data-i18n="pinned">pinned</span> {{.Counts.Pinned}} &middot; <span data-i18n="relaying_for">relaying for</span> {{.Counts.RelaysThroughMe}}</p>
+<table><tr><th data-i18n="th_peer">peer<th data-i18n="th_path">path<th data-i18n="th_rtt">rtt ms<th data-i18n="th_loss">loss %<th data-i18n="th_remote">remote<th data-i18n="th_relays_to_me">relays to me<th data-i18n="th_relaying_through_me">relaying through me<th data-i18n="th_messages">messages</tr>
 {{range .Peers}}<tr>
 <td>{{range .VpnAddrs}}{{.}} {{end}}
-<td class="{{if eq .Path "direct"}}d{{else}}r{{end}}">{{.Path}}{{if and (eq .Path "direct") .Uplink}} / uplink {{.Uplink}}{{end}}
+<td class="path-cell {{if eq .Path "direct"}}d{{else}}r{{end}}">{{.Path}}{{if and (eq .Path "direct") .Uplink}} / uplink {{.Uplink}}{{end}}
 <td class="n">{{if .RttMs}}{{printf "%.1f" (deref .RttMs)}}{{end}}
 <td class="n">{{if .LossPct}}{{printf "%.1f" (deref .LossPct)}}{{end}}
 <td>{{.Remote}}
@@ -473,17 +483,139 @@ pinned {{.Counts.Pinned}} &middot; relaying for {{.Counts.RelaysThroughMe}}</p>
 <td>{{range .ForwardingFor}}{{.}} {{end}}
 <td class="n">{{.Messages}}
 </tr>{{end}}</table>
-{{if .Lighthouses}}<h2>lighthouses</h2>
-<table><tr><th>vpn<th>source<th>state<th>addrs<th>from<th>last seen</tr>
+{{if .Lighthouses}}<h2><span data-i18n="lighthouses">lighthouses</span></h2>
+<table><tr><th data-i18n="lh_vpn">vpn<th data-i18n="lh_source">source<th data-i18n="lh_state">state<th data-i18n="lh_addrs">addrs<th data-i18n="lh_from">from<th data-i18n="lh_last_seen">last seen</tr>
 {{range .Lighthouses}}<tr>
 <td>{{.VpnAddr}}
 <td>{{.Source}}
 <td>{{.State}}
 <td>{{range .Addrs}}{{.}} {{end}}
 <td>{{range .From}}{{.}} {{end}}
-<td class="n">{{if lt .LastSeenS 0}}never{{else}}{{.LastSeenS}} s{{end}}
+<td class="n">{{if lt .LastSeenS 0}}<span data-i18n="never">never</span>{{else}}{{.LastSeenS}} <span data-i18n="sec_unit">s</span>{{end}}
 </tr>{{end}}</table>
-{{end}}`))
+{{end}}
+<script>
+(function(){
+  var I18N = {
+    en: {
+      title: "nebula status",
+      uptime: "uptime",
+      lighthouse: "lighthouse",
+      map: "map",
+      relay: "relay",
+      peers: "peers",
+      direct: "direct",
+      relayed: "relayed",
+      pinned: "pinned",
+      relaying_for: "relaying for",
+      th_peer: "peer",
+      th_path: "path",
+      th_rtt: "rtt ms",
+      th_loss: "loss %",
+      th_remote: "remote",
+      th_relays_to_me: "relays to me",
+      th_relaying_through_me: "relaying through me",
+      th_messages: "messages",
+      lighthouses: "lighthouses",
+      lh_vpn: "vpn",
+      lh_source: "source",
+      lh_state: "state",
+      lh_addrs: "addrs",
+      lh_from: "from",
+      lh_last_seen: "last seen",
+      never: "never",
+      sec_unit: "s"
+    },
+    ru: {
+      title: "Статус Nebula",
+      uptime: "аптайм",
+      lighthouse: "маяк",
+      map: "карта",
+      relay: "ретранслятор",
+      peers: "пиры",
+      direct: "прямые",
+      relayed: "через ретранслятор",
+      pinned: "закреплено",
+      relaying_for: "ретрансляция для",
+      th_peer: "пир",
+      th_path: "путь",
+      th_rtt: "RTT, мс",
+      th_loss: "потери, %",
+      th_remote: "внешний адрес",
+      th_relays_to_me: "ретрансляторы ко мне",
+      th_relaying_through_me: "ретрансляция через меня",
+      th_messages: "сообщения",
+      lighthouses: "маяки",
+      lh_vpn: "VPN",
+      lh_source: "источник",
+      lh_state: "состояние",
+      lh_addrs: "адреса",
+      lh_from: "от",
+      lh_last_seen: "посл. активность",
+      never: "никогда",
+      sec_unit: "с"
+    }
+  };
+  function detectLang(){
+    try {
+      var q = new URLSearchParams(window.location.search).get("lang");
+      if(q === "ru" || q === "en") return q;
+    } catch(_e){}
+    try {
+      var s = localStorage.getItem("dabula_lang");
+      if(s === "ru" || s === "en") return s;
+    } catch(_e){}
+    return "en";
+  }
+  function translatePath(raw, lang){
+    if(lang !== "ru") return raw;
+    if(raw === "direct") return "прямой";
+    if(raw.indexOf("direct / uplink ") === 0) return "прямой / аплинк " + raw.slice(16);
+    if(raw === "unknown") return "неизвестен";
+    if(raw.indexOf("relay ") === 0){
+      var rest = raw.slice(6);
+      if(rest.slice(-8) === " (chain)") return "ретранслятор " + rest.slice(0, -8) + " (цепочка)";
+      if(rest.slice(-11) === " (measured)") return "ретранслятор " + rest.slice(0, -11) + " (измерено)";
+      return "ретранслятор " + rest;
+    }
+    return raw;
+  }
+  function applyLang(lang, persist){
+    if(lang !== "ru" && lang !== "en") lang = "en";
+    if(persist){
+      try { localStorage.setItem("dabula_lang", lang); } catch(_e){}
+    }
+    document.documentElement.lang = lang;
+    var dict = I18N[lang];
+    document.title = dict.title;
+    var btns = document.querySelectorAll("#langSeg button[data-lang]");
+    for(var i = 0; i < btns.length; i++){
+      var b = btns[i];
+      var active = b.getAttribute("data-lang") === lang;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+    var els = document.querySelectorAll("[data-i18n]");
+    for(var j = 0; j < els.length; j++){
+      var el = els[j];
+      var k = el.getAttribute("data-i18n");
+      if(dict[k] !== undefined) el.textContent = dict[k];
+    }
+    var cells = document.querySelectorAll("td.path-cell");
+    for(var m = 0; m < cells.length; m++){
+      var c = cells[m];
+      if(!c.dataset.orig) c.dataset.orig = c.textContent;
+      c.textContent = translatePath(c.dataset.orig, lang);
+    }
+  }
+  document.getElementById("langSeg").addEventListener("click", function(e){
+    var btn = e.target.closest("button[data-lang]");
+    if(btn) applyLang(btn.getAttribute("data-lang"), true);
+  });
+  applyLang(detectLang(), false);
+})();
+</script>
+</html>`))
 
 func (s *statusServer) serveHTML(w http.ResponseWriter, r *http.Request) {
 	if err := writeStatusHTML(w, s.report()); err != nil {

@@ -109,7 +109,7 @@ button.primary:disabled{opacity:.55;cursor:wait}
   <h1 id="title">nebula mesh map</h1>
   <div id="badges"></div>
   <div class="nav">
-    <a href="/status">status</a>
+    <a href="/status" data-i18n="nav_status">status</a>
     <a href="/status.json">status.json</a>
     <a href="/map.json">map.json</a>
     <a href="/bulk-test">bulk-test</a>
@@ -117,29 +117,30 @@ button.primary:disabled{opacity:.55;cursor:wait}
   <div class="controls">
     <span class="muted" id="stamp">loading...</span>
     <select id="edgeFilter">
-      <option value="all">all direct links</option>
-      <option value="lossy">lossy links only</option>
-      <option value="relays">relay nodes only</option>
+      <option value="all" data-i18n="filter_all">all direct links</option>
+      <option value="lossy" data-i18n="filter_lossy">lossy links only</option>
+      <option value="relays" data-i18n="filter_relays">relay nodes only</option>
     </select>
-    <button id="bulkBtn" class="primary" title="Send 30x1152B (~34.5 KB) bidirectional burst from this node to all peers">Test 32 KB</button>
+    <button id="bulkBtn" class="primary" data-i18n="btn_test_32k" data-i18n-title="btn_test_32k_tip" title="Send 30x1152B (~34.5 KB) bidirectional burst from this node to all peers">Test 32 KB</button>
     <button id="toggleAuto">pause</button>
-    <button id="refreshBtn">refresh</button>
+    <button id="refreshBtn" data-i18n="btn_refresh">refresh</button>
+    <div class="seg lang-seg" id="langSeg" role="group" aria-label="Language"><button type="button" data-lang="en" class="active">EN</button><button type="button" data-lang="ru">RU</button></div>
   </div>
 </header>
 
 <main>
   <section>
-    <h2><span>Topology graph</span><span class="muted" id="graphMeta">click a node or cell</span></h2>
+    <h2><span data-i18n="sec_topo">Topology graph</span><span class="muted" id="graphMeta" data-i18n="graph_meta_idle">click a node or cell</span></h2>
     <svg id="graph" viewBox="0 0 520 460"></svg>
     <div id="detail">Click any node or matrix cell to inspect links, hops &amp; detours.</div>
   </section>
   <section>
     <h2>
-      <span id="matTitle">Reachability matrix</span>
+      <span id="matTitle" data-i18n="sec_matrix">Reachability matrix</span>
       <span class="seg" id="matMode">
-        <button type="button" data-mode="hops" class="active">Hops</button>
-        <button type="button" data-mode="direct">Direct RTT</button>
-        <button type="button" data-mode="rtt">Effective RTT</button>
+        <button type="button" data-mode="hops" class="active" data-i18n="mode_hops">Hops</button>
+        <button type="button" data-mode="direct" data-i18n="mode_direct">Direct RTT</button>
+        <button type="button" data-mode="rtt" data-i18n="mode_rtt">Effective RTT</button>
       </span>
       <span class="muted" id="matMeta"></span>
     </h2>
@@ -150,18 +151,18 @@ button.primary:disabled{opacity:.55;cursor:wait}
 
 <div class="bulk-wrap">
   <section>
-    <h2><span>32 KB real-data probe (from this node)</span><span class="muted" id="bulkMeta">click "Test 32 KB" or wait for background staggered probe</span></h2>
+    <h2><span data-i18n="sec_bulk">32 KB real-data probe (from this node)</span><span class="muted" id="bulkMeta">click "Test 32 KB" or wait for background staggered probe</span></h2>
     <div class="scroll table-wrap"><table id="bulkTbl"></table></div>
   </section>
 </div>
 
 <div class="grid2">
   <section>
-    <h2><span>Local peers &amp; uplinks</span><span class="muted" id="uplinkMeta"></span></h2>
+    <h2><span data-i18n="sec_local">Local peers &amp; uplinks</span><span class="muted" id="uplinkMeta"></span></h2>
     <div class="scroll table-wrap"><table id="peersTbl"></table></div>
   </section>
   <section>
-    <h2><span>Computed detours &amp; lighthouses</span><span class="muted" id="detMeta"></span></h2>
+    <h2><span data-i18n="sec_detours">Computed detours &amp; lighthouses</span><span class="muted" id="detMeta"></span></h2>
     <div class="scroll table-wrap">
       <table id="lhTbl"></table>
       <table id="detTbl" style="margin-top:10px"></table>
@@ -173,7 +174,369 @@ button.primary:disabled{opacity:.55;cursor:wait}
 (function(){
   const SVG_NS = "http://www.w3.org/2000/svg";
   const MAX_AGE_S = 360;
-  let auto = true, timer = null, selected = null, selectedPair = null, matMode = "hops", lastMap = null, lastStatus = null, lastBulk = null, lastModel = null, nameByIp = new Map();
+  const I18N = {
+    en: {
+      page_title: "nebula mesh map",
+      default_title: "nebula mesh map",
+      nav_status: "status",
+      stamp_loading: "loading...",
+      stamp_updated: "updated {time}",
+      stamp_err: "fetch error: {err}",
+      filter_all: "all direct links",
+      filter_lossy: "lossy links only",
+      filter_relays: "relay nodes only",
+      btn_test_32k: "Test 32 KB",
+      btn_testing_32k: "Testing 32 KB...",
+      btn_test_32k_tip: "Send 30x1152B (~34.5 KB) bidirectional burst from this node to all peers",
+      btn_pause: "pause",
+      btn_resume: "resume",
+      btn_refresh: "refresh",
+      sec_topo: "Topology graph",
+      graph_meta_idle: "click a node or cell",
+      detail_idle: "Click any node or matrix cell to inspect links, hops & detours.",
+      sec_matrix: "Reachability matrix",
+      mode_hops: "Hops",
+      mode_direct: "Direct RTT",
+      mode_rtt: "Effective RTT",
+      sec_bulk: "32 KB real-data probe (from this node)",
+      bulk_meta_idle: "click \"Test 32 KB\" or wait for background staggered probe",
+      sec_local: "Local peers & uplinks",
+      sec_detours: "Computed detours & lighthouses",
+      hdr_up: "up {v}",
+      hdr_lighthouse: "lighthouse",
+      hdr_relay: "relay",
+      hdr_bulkgate_on: "bulkGate: ON",
+      hdr_bulkgate_obs: "bulkGate: observe",
+      hdr_counts: "peers {p} · direct {d} · relayed {r} · pinned {pin}",
+      hdr_fwd: "fwd {n}",
+      hdr_chains: "chains {n}",
+      via_unreachable: "unreachable",
+      via_chain_active: "via {r}->{c} (active)",
+      via_relay_active_dir: "via {r} (active, direct exists)",
+      via_relay_active: "via {r} (active)",
+      via_direct_active: "direct (active)",
+      via_direct: "direct",
+      via_direct_sym: "direct (sym)",
+      via_relay_meas: "via {r}",
+      via_relay_est: "via {r} (est)",
+      via_chain_meas: "via {r}->{c}",
+      via_chain_est: "via {r}->{c} (est)",
+      no_rows: "No link map rows yet",
+      graph_pair_meta: "{from} -> {to} ({info})",
+      graph_pair_hops: "{h}h",
+      graph_counts: "{n} nodes · {e} direct edges",
+      node_client: "client",
+      node_summary: "{lbl}  {ip}  [{flags}]  age={age}s  direct={dir}  lossy={lossy}",
+      node_reach: "reachability from {lbl}: 1h={h1}  2h={h2}  3h={h3}  unreachable={h0}",
+      node_detours: "local detours -> {ip}: {list}",
+      unreachable_upper: "UNREACHABLE",
+      hop_1: "1 hop",
+      hop_n: "{h} hops",
+      pair_det2: "computed 2h relays: {list}",
+      pair_det3: "computed 3h chains: {list}",
+      pair_meas_hdr: "measured entries ({n}):",
+      pair_meas_none: "measured entries: none (on-demand tunnel idle; path above computed from link map)",
+      pair_active_tag: " [ACTIVE]",
+      pair_line_via: "  via={via}{chain}{uplink} rtt={rtt}ms loss={loss}% age={age}s{bulk}{active}",
+      mat_empty: "empty",
+      mat_corner: "from \\ to",
+      tip_direct: " direct {rtt}ms loss {loss}%{bulk}",
+      tip_no_dir_2h: " no direct; reachable in 2h ({via}) ~{rtt}ms",
+      tip_no_dir_3h: " no direct; reachable in 3h ({via}) ~{rtt}ms",
+      tip_unreach_full: " UNREACHABLE (no direct, no relay, no chain)",
+      tip_bulk_local: " ({recv}/{sent} KB, contig {contig} KB)",
+      tip_bulk_map: " (from map)",
+      tip_bulk_prefix: " 32KB bulk {st}{detail} | {via}",
+      tip_1h: " 1 hop ({via}) {rtt}ms{loss}{bulk}",
+      tip_2h: " 2 hops ({via}) {tild}{rtt}ms{bulk}",
+      tip_3h: " 3 hops ({via}) {tild}{rtt}ms{bulk}",
+      tip_eff: " {h}h ({via}) {rtt}ms",
+      tip_unreach_short: " UNREACHABLE",
+      tip_loss_part: " loss {loss}%",
+      mat_meta_hops: "1h: {h1} · 2h: {h2}{pin} · 3h: {h3} · 32K ok: {ok}{bad} · unreachable: {h0}",
+      mat_meta_pin: " ({n} pinned)",
+      mat_meta_bad: " bad: {n}",
+      mat_meta_dir: "direct: {d} · lossy(>20%): {l} · unreachable: {h0}",
+      mat_meta_rtt: "1h: {h1} · 2h²: {h2} · 3h³: {h3} · unreachable: {h0}",
+      leg_1h_dir: "1h direct",
+      leg_2h_meas: "2h relay (measured)",
+      leg_2h_est: "2h~ relay (computed, idle)",
+      leg_2h_pin: "2h* pinned relay (direct exists)",
+      leg_3h: "3h chain",
+      leg_16k: "16K! 32KB cut/fail",
+      leg_unreach: "✕ UNREACHABLE",
+      leg_le12: "≤12ms",
+      leg_le35: "≤35ms",
+      leg_gt35: ">35ms / 1-20% loss",
+      leg_loss20: "loss >20%",
+      leg_r2r3: "R2/R3 via relay only",
+      leg_eff_1: "direct ms",
+      leg_eff_2: "2-hop ms²",
+      leg_eff_3: "3-hop ms³",
+      badge_pending: "pending",
+      badge_ok: "OK 32K",
+      badge_cut: "CUT ~{k}K",
+      badge_no_tunnel: "NO TUNNEL",
+      badge_fail: "FAIL",
+      bulk_meta_sweep: "sweep {at} ({ms}ms) · OK {ok} · CUT {cut} · FAIL {fail} · no_tunnel {nt}",
+      bulk_meta_bg: "background 32 KB probes: {m}/{tot} peers · click \"Test 32 KB\" for full sweep",
+      bulk_meta_prompt: "click \"Test 32 KB\" to send 30x1152B (~34.5 KB) to all peers now",
+      th_peer: "peer",
+      th_active_path: "active path",
+      th_hops: "hops",
+      th_delivered: "delivered",
+      th_pkts: "pkts",
+      th_contig: "contig",
+      th_rtt: "rtt",
+      th_direct_32k: "direct 32K",
+      th_status: "status",
+      bulk_same: "same",
+      single_uplink: "single uplink",
+      th_path: "path",
+      th_loss: "loss",
+      th_32k: "32K",
+      th_remote: "remote",
+      th_fwd: "fwd",
+      th_lh: "lighthouse",
+      th_source: "source",
+      th_state: "state",
+      th_from: "from",
+      th_seen: "seen",
+      never: "never",
+      detours_count: "{n} detours",
+      th_target: "target",
+      th_via: "via",
+      th_cost_ms: "cost ms",
+      bulk_sending: "sending 30x1152B (~34.5 KB) bursts to all peers...",
+      bulk_cooldown: "cooldown active — retry in {s}s",
+      bulk_running: "bulk test already running",
+      bulk_err: "bulk test error: {err}",
+      bulk_fail: "bulk test failed: {err}",
+      kb_unit: "KB",
+      ms_unit: "ms",
+      s_unit: "s",
+      hop_short: "h"
+    },
+    ru: {
+      page_title: "Карта mesh-сети Nebula",
+      default_title: "Карта mesh-сети Nebula",
+      nav_status: "статус",
+      stamp_loading: "загрузка...",
+      stamp_updated: "обновлено {time}",
+      stamp_err: "ошибка загрузки: {err}",
+      filter_all: "все прямые каналы",
+      filter_lossy: "только каналы с потерями",
+      filter_relays: "только узлы-ретрансляторы",
+      btn_test_32k: "Тест 32 КБ",
+      btn_testing_32k: "Тест 32 КБ...",
+      btn_test_32k_tip: "Отправить двунаправленную серию 30×1152 Б (~34,5 КБ) с этого узла ко всем пирам",
+      btn_pause: "пауза",
+      btn_resume: "продолжить",
+      btn_refresh: "обновить",
+      sec_topo: "Граф топологии",
+      graph_meta_idle: "нажмите на узел или ячейку",
+      detail_idle: "Нажмите на любой узел или ячейку матрицы, чтобы просмотреть каналы, хопы и обходы.",
+      sec_matrix: "Матрица связности",
+      mode_hops: "Хопы",
+      mode_direct: "Прямой RTT",
+      mode_rtt: "Итоговый RTT",
+      sec_bulk: "Проба реальными данными 32 КБ (с этого узла)",
+      bulk_meta_idle: "нажмите «Тест 32 КБ» или дождитесь фоновой поэтапной пробы",
+      sec_local: "Локальные пиры и аплинки",
+      sec_detours: "Расчётные обходы и маяки",
+      hdr_up: "аптайм {v}",
+      hdr_lighthouse: "маяк",
+      hdr_relay: "ретранслятор",
+      hdr_bulkgate_on: "bulkGate: ВКЛ",
+      hdr_bulkgate_obs: "bulkGate: наблюдение",
+      hdr_counts: "пиры {p} · прямые {d} · через ретранслятор {r} · закреплено {pin}",
+      hdr_fwd: "пересылка {n}",
+      hdr_chains: "цепочки {n}",
+      via_unreachable: "недоступен",
+      via_chain_active: "через {r}->{c} (активен)",
+      via_relay_active_dir: "через {r} (активен, есть прямой)",
+      via_relay_active: "через {r} (активен)",
+      via_direct_active: "прямой (активен)",
+      via_direct: "прямой",
+      via_direct_sym: "прямой (симм.)",
+      via_relay_meas: "через {r}",
+      via_relay_est: "через {r} (расчёт)",
+      via_chain_meas: "через {r}->{c}",
+      via_chain_est: "через {r}->{c} (расчёт)",
+      no_rows: "Данных карты связей пока нет",
+      graph_pair_meta: "{from} -> {to} ({info})",
+      graph_pair_hops: "{h} х.",
+      graph_counts: "узлов: {n} · прямых рёбер: {e}",
+      node_client: "клиент",
+      node_summary: "{lbl}  {ip}  [{flags}]  возраст={age}с  прямых={dir}  с потерями={lossy}",
+      node_reach: "достижимость от {lbl}: 1х={h1}  2х={h2}  3х={h3}  недоступно={h0}",
+      node_detours: "локальные обходы -> {ip}: {list}",
+      unreachable_upper: "НЕДОСТУПЕН",
+      hop_1: "1 хоп",
+      hop_n: "{h} хопа",
+      pair_det2: "расчётные ретрансляторы (2х): {list}",
+      pair_det3: "расчётные цепочки (3х): {list}",
+      pair_meas_hdr: "измеренные маршруты ({n}):",
+      pair_meas_none: "измеренные маршруты: нет (туннель по требованию неактивен; путь выше рассчитан по карте)",
+      pair_active_tag: " [АКТИВЕН]",
+      pair_line_via: "  через={via}{chain}{uplink} RTT={rtt}мс потери={loss}% возраст={age}с{bulk}{active}",
+      mat_empty: "пусто",
+      mat_corner: "от \\ к",
+      tip_direct: " прямой {rtt}мс потери {loss}%{bulk}",
+      tip_no_dir_2h: " нет прямого; достижим за 2х ({via}) ~{rtt}мс",
+      tip_no_dir_3h: " нет прямого; достижим за 3х ({via}) ~{rtt}мс",
+      tip_unreach_full: " НЕДОСТУПЕН (нет прямого канала, ретранслятора и цепочки)",
+      tip_bulk_local: " ({recv}/{sent} КБ, непрерывно {contig} КБ)",
+      tip_bulk_map: " (по карте)",
+      tip_bulk_prefix: " проба 32КБ {st}{detail} | {via}",
+      tip_1h: " 1 хоп ({via}) {rtt}мс{loss}{bulk}",
+      tip_2h: " 2 хопа ({via}) {tild}{rtt}мс{bulk}",
+      tip_3h: " 3 хопа ({via}) {tild}{rtt}мс{bulk}",
+      tip_eff: " {h}х ({via}) {rtt}мс",
+      tip_unreach_short: " НЕДОСТУПЕН",
+      tip_loss_part: " потери {loss}%",
+      mat_meta_hops: "1х: {h1} · 2х: {h2}{pin} · 3х: {h3} · 32K ok: {ok}{bad} · недоступно: {h0}",
+      mat_meta_pin: " ({n} закрепл.)",
+      mat_meta_bad: " сбой: {n}",
+      mat_meta_dir: "прямые: {d} · потери(>20%): {l} · недоступно: {h0}",
+      mat_meta_rtt: "1х: {h1} · 2х²: {h2} · 3х³: {h3} · недоступно: {h0}",
+      leg_1h_dir: "1х прямой",
+      leg_2h_meas: "2х ретранслятор (измерен)",
+      leg_2h_est: "2х~ ретранслятор (расчёт, неактивен)",
+      leg_2h_pin: "2х* закрепл. ретранслятор (есть прямой)",
+      leg_3h: "3х цепочка",
+      leg_16k: "16K! обрыв/сбой 32 КБ",
+      leg_unreach: "✕ НЕДОСТУПЕН",
+      leg_le12: "≤12 мс",
+      leg_le35: "≤35 мс",
+      leg_gt35: ">35 мс / потери 1–20%",
+      leg_loss20: "потери >20%",
+      leg_r2r3: "R2/R3 только через ретранслятор",
+      leg_eff_1: "прямой, мс",
+      leg_eff_2: "2 хопа, мс²",
+      leg_eff_3: "3 хопа, мс³",
+      badge_pending: "ожидание",
+      badge_ok: "OK 32K",
+      badge_cut: "ОБРЫВ ~{k}K",
+      badge_no_tunnel: "НЕТ ТУННЕЛЯ",
+      badge_fail: "СБОЙ",
+      bulk_meta_sweep: "прогон {at} ({ms}мс) · OK {ok} · ОБРЫВ {cut} · СБОЙ {fail} · нет туннеля {nt}",
+      bulk_meta_bg: "фоновые пробы 32 КБ: {m}/{tot} пиров · нажмите «Тест 32 КБ» для полного прогона",
+      bulk_meta_prompt: "нажмите «Тест 32 КБ», чтобы отправить 30×1152 Б (~34,5 КБ) всем пирам",
+      th_peer: "пир",
+      th_active_path: "активный путь",
+      th_hops: "хопы",
+      th_delivered: "доставлено",
+      th_pkts: "пакеты",
+      th_contig: "непрерывно",
+      th_rtt: "RTT",
+      th_direct_32k: "прямой 32K",
+      th_status: "статус",
+      bulk_same: "тот же",
+      single_uplink: "один аплинк",
+      th_path: "путь",
+      th_loss: "потери",
+      th_32k: "32K",
+      th_remote: "внешний адрес",
+      th_fwd: "пересылка",
+      th_lh: "маяк",
+      th_source: "источник",
+      th_state: "состояние",
+      th_from: "от",
+      th_seen: "активность",
+      never: "никогда",
+      detours_count: "обходов: {n}",
+      th_target: "цель",
+      th_via: "через",
+      th_cost_ms: "стоимость, мс",
+      bulk_sending: "отправка серий 30×1152 Б (~34,5 КБ) всем пирам...",
+      bulk_cooldown: "действует пауза — повтор через {s} с",
+      bulk_running: "тест 32 КБ уже выполняется",
+      bulk_err: "ошибка теста 32 КБ: {err}",
+      bulk_fail: "сбой теста 32 КБ: {err}",
+      kb_unit: "КБ",
+      ms_unit: "мс",
+      s_unit: "с",
+      hop_short: "х"
+    }
+  };
+  let lang = "en", auto = true, timer = null, bulkTesting = false, stampState = {kind:"loading", value:""}, selected = null, selectedPair = null, matMode = "hops", lastMap = null, lastStatus = null, lastBulk = null, lastModel = null, nameByIp = new Map();
+
+  function detectLang(){
+    try {
+      const q = new URLSearchParams(window.location.search).get("lang");
+      if(q === "ru" || q === "en") return q;
+    } catch(_e){}
+    try {
+      const s = localStorage.getItem("dabula_lang");
+      if(s === "ru" || s === "en") return s;
+    } catch(_e){}
+    return "en";
+  }
+  function t(key, vars){
+    const dict = I18N[lang] || I18N.en;
+    let s = dict[key] !== undefined ? dict[key] : (I18N.en[key] !== undefined ? I18N.en[key] : key);
+    if(vars){
+      for(const [k, v] of Object.entries(vars)){
+        s = s.split("{" + k + "}").join(v === undefined || v === null ? "" : String(v));
+      }
+    }
+    return s;
+  }
+  function renderStamp(){
+    const elStamp = document.getElementById("stamp");
+    if(stampState.kind === "updated") elStamp.textContent = t("stamp_updated", {time: stampState.value});
+    else if(stampState.kind === "err") elStamp.textContent = t("stamp_err", {err: stampState.value});
+    else elStamp.textContent = t("stamp_loading");
+  }
+  function applyLang(nextLang, persist){
+    lang = (nextLang === "ru") ? "ru" : "en";
+    if(persist){
+      try { localStorage.setItem("dabula_lang", lang); } catch(_e){}
+    }
+    document.documentElement.lang = lang;
+    document.title = t("page_title");
+    document.querySelectorAll("#langSeg button[data-lang]").forEach(b=>{
+      const active = b.getAttribute("data-lang") === lang;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    document.querySelectorAll("[data-i18n]").forEach(node=>{
+      const k = node.getAttribute("data-i18n");
+      node.textContent = t(k);
+    });
+    document.querySelectorAll("[data-i18n-title]").forEach(node=>{
+      node.setAttribute("title", t(node.getAttribute("data-i18n-title")));
+    });
+    document.getElementById("toggleAuto").textContent = t(auto ? "btn_pause" : "btn_resume");
+    document.getElementById("bulkBtn").textContent = t(bulkTesting ? "btn_testing_32k" : "btn_test_32k");
+    renderStamp();
+    if(lastStatus){
+      renderHeader(lastStatus);
+    } else {
+      document.getElementById("title").textContent = t("default_title");
+    }
+    if(lastMap){
+      const rows = (lastMap.rows ? lastMap.rows.slice() : []).sort((a,b)=>ipNum(a.origin)-ipNum(b.origin));
+      lastModel = buildHopModel(rows);
+      renderGraph(lastMap);
+      renderMatrix(lastMap);
+      if(!selected && !selectedPair){
+        document.getElementById("detail").textContent = t("detail_idle");
+      }
+    } else {
+      document.getElementById("detail").textContent = t("detail_idle");
+      document.getElementById("graphMeta").textContent = t("graph_meta_idle");
+    }
+    if(lastStatus || lastBulk){
+      renderBulk(lastStatus, lastBulk);
+    } else if(!bulkTesting){
+      document.getElementById("bulkMeta").textContent = t("bulk_meta_idle");
+    }
+    if(lastStatus || lastMap){
+      renderLocal(lastStatus, lastMap);
+    }
+  }
 
   function el(tag, attrs, text){
     const e = document.createElement(tag);
@@ -320,7 +683,7 @@ button.primary:disabled{opacity:.55;cursor:wait}
 
       const best2 = measuredRelays[0] || det2[0] || null;
       const best3 = measuredChains[0] || det3[0] || null;
-      let hops = 0, pathNodes = [], rttMs = 0, lossPct = 100, measured = false, directLossyDetour = false, viaLabel = "unreachable";
+      let hops = 0, pathNodes = [], rttMs = 0, lossPct = 100, measured = false, directLossyDetour = false, viaLabel = t("via_unreachable");
 
       if(selfPeer){
         const srtt = selfPeer.rttMs !== undefined ? selfPeer.rttMs : (dir ? dir.rttMs : 0);
@@ -328,46 +691,46 @@ button.primary:disabled{opacity:.55;cursor:wait}
         if(selfPeer.pinnedRelay){
           if(selfPeer.pinnedChainNext){
             hops = 3; pathNodes = [a, selfPeer.pinnedRelay, selfPeer.pinnedChainNext, b]; rttMs = srtt; lossPct = sloss; measured = true;
-            viaLabel = "via " + shortIp(selfPeer.pinnedRelay) + "->" + shortIp(selfPeer.pinnedChainNext) + " (active)";
+            viaLabel = t("via_chain_active", {r: shortIp(selfPeer.pinnedRelay), c: shortIp(selfPeer.pinnedChainNext)});
           } else {
             hops = 2; pathNodes = [a, selfPeer.pinnedRelay, b]; rttMs = srtt; lossPct = sloss; measured = true;
             directLossyDetour = !!dir;
-            viaLabel = "via " + shortIp(selfPeer.pinnedRelay) + " (active" + (dir ? ", direct exists" : "") + ")";
+            viaLabel = t(dir ? "via_relay_active_dir" : "via_relay_active", {r: shortIp(selfPeer.pinnedRelay)});
           }
         } else if(selfPeer.path === "direct"){
           hops = 1; pathNodes = [a, b]; rttMs = srtt; lossPct = sloss; measured = true;
-          viaLabel = "direct (active)";
+          viaLabel = t("via_direct_active");
         } else if(selfPeer.relaysToMe && selfPeer.relaysToMe.length){
           const rx = selfPeer.relaysToMe[0];
           hops = 2; pathNodes = [a, rx, b]; rttMs = srtt; lossPct = sloss; measured = true;
-          viaLabel = "via " + shortIp(rx) + " (active)";
+          viaLabel = t("via_relay_active", {r: shortIp(rx)});
         }
       }
 
       if(!hops && activeEntry){
         if(activeEntry.via === "direct"){
           hops = 1; pathNodes = [a, b]; rttMs = activeEntry.rttMs; lossPct = activeEntry.lossPct; measured = true;
-          viaLabel = "direct (active)";
+          viaLabel = t("via_direct_active");
         } else if(activeEntry.chain){
           hops = 3; pathNodes = [a, activeEntry.via, activeEntry.chain, b]; rttMs = activeEntry.rttMs; lossPct = activeEntry.lossPct; measured = true;
-          viaLabel = "via " + shortIp(activeEntry.via) + "->" + shortIp(activeEntry.chain) + " (active)";
+          viaLabel = t("via_chain_active", {r: shortIp(activeEntry.via), c: shortIp(activeEntry.chain)});
         } else {
           hops = 2; pathNodes = [a, activeEntry.via, b]; rttMs = activeEntry.rttMs; lossPct = activeEntry.lossPct; measured = true;
           directLossyDetour = !!dir;
-          viaLabel = "via " + shortIp(activeEntry.via) + " (active" + (dir ? ", direct exists" : "") + ")";
+          viaLabel = t(dir ? "via_relay_active_dir" : "via_relay_active", {r: shortIp(activeEntry.via)});
         }
       }
 
       if(!hops){
         if(dir){
           hops = 1; pathNodes = [a, b]; rttMs = dir.rttMs; lossPct = dir.lossPct; measured = dir.own;
-          viaLabel = dir.own ? "direct" : "direct (sym)";
+          viaLabel = t(dir.own ? "via_direct" : "via_direct_sym");
         } else if(best2){
           hops = 2; pathNodes = [a, best2.via, b]; rttMs = best2.rttMs; lossPct = best2.lossPct; measured = best2.measured;
-          viaLabel = "via " + shortIp(best2.via) + (best2.measured ? "" : " (est)");
+          viaLabel = t(best2.measured ? "via_relay_meas" : "via_relay_est", {r: shortIp(best2.via)});
         } else if(best3){
           hops = 3; pathNodes = [a, best3.via, best3.chain, b]; rttMs = best3.rttMs; lossPct = best3.lossPct; measured = best3.measured;
-          viaLabel = "via " + shortIp(best3.via) + "->" + shortIp(best3.chain) + (best3.measured ? "" : " (est)");
+          viaLabel = t(best3.measured ? "via_chain_meas" : "via_chain_est", {r: shortIp(best3.via), c: shortIp(best3.chain)});
         }
       }
 
@@ -418,14 +781,14 @@ button.primary:disabled{opacity:.55;cursor:wait}
     if(!st) return;
     document.getElementById("title").textContent = "nebula " + (st.version || "") + (st.selfName ? " · " + st.selfName : "");
     const add = (cls, txt) => b.appendChild(el("span", {class:"pill " + cls}, txt));
-    add("", "up " + (st.uptime || "?"));
-    if(st.amLighthouse) add("ok", "lighthouse");
-    if(st.amRelay) add("ok", "relay");
-    add(st.bulkGate ? "ok" : "warn", st.bulkGate ? "bulkGate: ON" : "bulkGate: observe");
+    add("", t("hdr_up", {v: st.uptime || "?"}));
+    if(st.amLighthouse) add("ok", t("hdr_lighthouse"));
+    if(st.amRelay) add("ok", t("hdr_relay"));
+    add(st.bulkGate ? "ok" : "warn", t(st.bulkGate ? "hdr_bulkgate_on" : "hdr_bulkgate_obs"));
     const c = st.counts || {};
-    add("", "peers " + (c.peers||0) + " · direct " + (c.direct||0) + " · relayed " + (c.relayed||0) + " · pinned " + (c.pinned||0));
-    if(c.relaysThroughMe) add("", "fwd " + c.relaysThroughMe);
-    if(c.chainsThroughMe) add("chain", "chains " + c.chainsThroughMe);
+    add("", t("hdr_counts", {p: c.peers||0, d: c.direct||0, r: c.relayed||0, pin: c.pinned||0}));
+    if(c.relaysThroughMe) add("", t("hdr_fwd", {n: c.relaysThroughMe}));
+    if(c.chainsThroughMe) add("chain", t("hdr_chains", {n: c.chainsThroughMe}));
   }
 
   function renderGraph(map){
@@ -433,9 +796,10 @@ button.primary:disabled{opacity:.55;cursor:wait}
     svg.textContent = "";
     const rows = (map && map.rows ? map.rows.slice() : []).sort((a,b)=>ipNum(a.origin)-ipNum(b.origin));
     if(!rows.length){
-      const t = svgEl("text", {x:260, y:230, fill:"#8b949e", "text-anchor":"middle"});
-      t.textContent = "No link map rows yet";
-      svg.appendChild(t);
+      const txt = svgEl("text", {x:260, y:230, fill:"#8b949e", "text-anchor":"middle"});
+      txt.textContent = t("no_rows");
+      svg.appendChild(txt);
+      document.getElementById("graphMeta").textContent = t("graph_meta_idle");
       return;
     }
     const filter = document.getElementById("edgeFilter").value;
@@ -496,8 +860,8 @@ button.primary:disabled{opacity:.55;cursor:wait}
     }
 
     document.getElementById("graphMeta").textContent = pairInfo
-      ? nodeLabel(selectedPair.from) + " -> " + nodeLabel(selectedPair.to) + " (" + (pairInfo.hops ? pairInfo.hops + "h" : "unreachable") + ")"
-      : rows.length + " nodes · " + edgeCount + " direct edges";
+      ? t("graph_pair_meta", {from: nodeLabel(selectedPair.from), to: nodeLabel(selectedPair.to), info: pairInfo.hops ? t("graph_pair_hops", {h: pairInfo.hops}) : t("via_unreachable")})
+      : t("graph_counts", {n: rows.length, e: edgeCount});
 
     for(const r of rows){
       const p = pos.get(r.origin);
@@ -533,7 +897,7 @@ button.primary:disabled{opacity:.55;cursor:wait}
   function showNodeDetail(origin, byOrigin){
     const box = document.getElementById("detail");
     if(!origin || !byOrigin.has(origin)){
-      box.textContent = "Click any node or matrix cell to inspect links, hops & detours.";
+      box.textContent = t("detail_idle");
       return;
     }
     const r = byOrigin.get(origin);
@@ -552,12 +916,12 @@ button.primary:disabled{opacity:.55;cursor:wait}
         if(info) hc[info.hops]++;
       }
     }
-    let txt = nodeLabel(origin) + "  " + origin + "  [" + (flags.join(", ") || "client") + "]  age=" + r.ageS + "s  direct=" + directs.length + "  lossy=" + lossy.length;
-    txt += "\nreachability from " + nodeLabel(origin) + ": 1h=" + hc[1] + "  2h=" + hc[2] + "  3h=" + hc[3] + "  unreachable=" + hc[0];
+    let txt = t("node_summary", {lbl: nodeLabel(origin), ip: origin, flags: flags.join(", ") || t("node_client"), age: r.ageS, dir: directs.length, lossy: lossy.length});
+    txt += "\n" + t("node_reach", {lbl: nodeLabel(origin), h1: hc[1], h2: hc[2], h3: hc[3], h0: hc[0]});
     if(lastMap && lastMap.detours){
       const ds = lastMap.detours.filter(d=>d.target === origin);
       if(ds.length){
-        txt += "\nlocal detours -> " + origin + ": " + ds.map(d=>(d.chain ? d.relay + "->" + d.chain : d.relay) + " (" + d.costMs + "ms)").join(", ");
+        txt += "\n" + t("node_detours", {ip: origin, list: ds.map(d=>(d.chain ? d.relay + "->" + d.chain : d.relay) + " (" + d.costMs + t("ms_unit") + ")").join(", ")});
       }
     }
     box.textContent = txt;
@@ -570,24 +934,34 @@ button.primary:disabled{opacity:.55;cursor:wait}
     const info = lastModel.pairs.get(fromIp + "|" + toIp);
     const lines = [];
     if(info){
-      const route = info.pathNodes.length ? info.pathNodes.map(nodeLabel).join(" -> ") : "UNREACHABLE";
-      lines.push(nodeLabel(fromIp) + " -> " + nodeLabel(toIp) + "  |  " + (info.hops ? info.hops + " hop" + (info.hops > 1 ? "s" : "") : "UNREACHABLE") + "  [" + route + "]  " + (info.hops ? (info.measured ? "" : "~") + info.rttMs.toFixed(1) + "ms (" + info.viaLabel + ")" : "") + (info.activeBulk ? "  32K=" + info.activeBulk : ""));
+      const route = info.pathNodes.length ? info.pathNodes.map(nodeLabel).join(" -> ") : t("unreachable_upper");
+      const hopLbl = info.hops ? (info.hops === 1 ? t("hop_1") : t("hop_n", {h: info.hops})) : t("unreachable_upper");
+      lines.push(nodeLabel(fromIp) + " -> " + nodeLabel(toIp) + "  |  " + hopLbl + "  [" + route + "]  " + (info.hops ? (info.measured ? "" : "~") + info.rttMs.toFixed(1) + t("ms_unit") + " (" + info.viaLabel + ")" : "") + (info.activeBulk ? "  32K=" + info.activeBulk : ""));
       if(info.topDet2.length){
-        lines.push("computed 2h relays: " + info.topDet2.map(d=>nodeLabel(d.via) + " (~" + d.rttMs.toFixed(1) + "ms)").join(", "));
+        lines.push(t("pair_det2", {list: info.topDet2.map(d=>nodeLabel(d.via) + " (~" + d.rttMs.toFixed(1) + t("ms_unit") + ")").join(", ")}));
       } else if(info.topDet3.length){
-        lines.push("computed 3h chains: " + info.topDet3.map(d=>nodeLabel(d.via) + "->" + nodeLabel(d.chain) + " (~" + d.rttMs.toFixed(1) + "ms)").join(", "));
+        lines.push(t("pair_det3", {list: info.topDet3.map(d=>nodeLabel(d.via) + "->" + nodeLabel(d.chain) + " (~" + d.rttMs.toFixed(1) + t("ms_unit") + ")").join(", ")}));
       }
     } else {
       lines.push(nodeLabel(fromIp) + " -> " + nodeLabel(toIp));
     }
     const all = (r.entries || []).filter(x=>x.peer === toIp);
     if(all.length){
-      lines.push("measured entries (" + all.length + "):");
+      lines.push(t("pair_meas_hdr", {n: all.length}));
       for(const x of all){
-        lines.push("  via=" + x.via + (x.chain ? "->" + x.chain : "") + (x.uplink ? " u" + x.uplink : "") + " rtt=" + x.rttMs + "ms loss=" + x.lossPct + "% age=" + x.ageS + "s" + (x.bulk ? " 32K=" + x.bulk : "") + (x.active ? " [ACTIVE]" : ""));
+        lines.push(t("pair_line_via", {
+          via: x.via,
+          chain: x.chain ? "->" + x.chain : "",
+          uplink: x.uplink ? " u" + x.uplink : "",
+          rtt: x.rttMs,
+          loss: x.lossPct,
+          age: x.ageS,
+          bulk: x.bulk ? " 32K=" + x.bulk : "",
+          active: x.active ? t("pair_active_tag") : ""
+        }));
       }
     } else {
-      lines.push("measured entries: none (on-demand tunnel idle; path above computed from link map)");
+      lines.push(t("pair_meas_none"));
     }
     box.textContent = lines.join("\n");
   }
@@ -597,12 +971,12 @@ button.primary:disabled{opacity:.55;cursor:wait}
     tbl.textContent = "";
     const rows = (map && map.rows ? map.rows.slice() : []).sort((a,b)=>ipNum(a.origin)-ipNum(b.origin));
     if(!rows.length){
-      document.getElementById("matMeta").textContent = "empty";
+      document.getElementById("matMeta").textContent = t("mat_empty");
       return;
     }
     const model = lastModel || buildHopModel(rows);
     const thead = el("thead"), htr = el("tr");
-    htr.appendChild(el("th", {}, "from \\ to"));
+    htr.appendChild(el("th", {}, t("mat_corner")));
     const colHeaders = [];
     for(const c of rows){
       const nm = nodeName(c.origin);
@@ -652,16 +1026,16 @@ button.primary:disabled{opacity:.55;cursor:wait}
           if(e){
             txt = e.lossPct >= 100 ? "X" : (e.lossPct > 0 ? e.rttMs.toFixed(0) + "/" + e.lossPct.toFixed(0) + "%" : e.rttMs.toFixed(1));
             cls = cellClass(e);
-            tip += " direct " + e.rttMs + "ms loss " + e.lossPct + "%" + (e.bulk ? " 32K=" + e.bulk : "");
+            tip += t("tip_direct", {rtt: e.rttMs, loss: e.lossPct, bulk: e.bulk ? " 32K=" + e.bulk : ""});
           } else if(info && info.hops === 2){
             txt = "R2"; cls = "r2dim";
-            tip += " no direct; reachable in 2h (" + info.viaLabel + ") ~" + info.rttMs.toFixed(1) + "ms";
+            tip += t("tip_no_dir_2h", {via: info.viaLabel, rtt: info.rttMs.toFixed(1)});
           } else if(info && info.hops === 3){
             txt = "R3"; cls = "r3dim";
-            tip += " no direct; reachable in 3h (" + info.viaLabel + ") ~" + info.rttMs.toFixed(1) + "ms";
+            tip += t("tip_no_dir_3h", {via: info.viaLabel, rtt: info.rttMs.toFixed(1)});
           } else {
             txt = "✕"; cls = "h0";
-            tip += " UNREACHABLE (no direct, no relay, no chain)";
+            tip += t("tip_unreach_full");
           }
         } else if(matMode === "hops"){
           if(info){
@@ -669,19 +1043,23 @@ button.primary:disabled{opacity:.55;cursor:wait}
             if(effBulkState === "cut" || effBulkState === "fail"){
               cls = "hcut";
               txt = effBulkState === "cut" ? "16K!" : "BLK!";
-              tip += " 32KB bulk " + effBulkState + (selfBulk ? (" (" + (selfBulk.recvBytes/1024).toFixed(1) + "/" + (selfBulk.sentBytes/1024).toFixed(1) + " KB, contig " + (selfBulk.maxContigBytes/1024).toFixed(1) + " KB)") : " (from map)") + " | " + info.viaLabel;
+              tip += t("tip_bulk_prefix", {
+                st: effBulkState,
+                detail: selfBulk ? t("tip_bulk_local", {recv: (selfBulk.recvBytes/1024).toFixed(1), sent: (selfBulk.sentBytes/1024).toFixed(1), contig: (selfBulk.maxContigBytes/1024).toFixed(1)}) : t("tip_bulk_map"),
+                via: info.viaLabel
+              });
             } else if(info.hops === 0){
               txt = "✕";
-              tip += " UNREACHABLE (no direct, no relay, no chain)";
+              tip += t("tip_unreach_full");
             } else if(info.hops === 1){
-              txt = info.lossPct > 20 ? "1h!" : "1h";
-              tip += " 1 hop (" + info.viaLabel + ") " + info.rttMs.toFixed(1) + "ms" + (info.lossPct > 0 ? " loss " + info.lossPct.toFixed(0) + "%" : "") + (effBulkState ? " 32K=" + effBulkState : "");
+              txt = (info.lossPct > 20 ? "1" : "1") + t("hop_short") + (info.lossPct > 20 ? "!" : "");
+              tip += t("tip_1h", {via: info.viaLabel, rtt: info.rttMs.toFixed(1), loss: info.lossPct > 0 ? t("tip_loss_part", {loss: info.lossPct.toFixed(0)}) : "", bulk: effBulkState ? " 32K=" + effBulkState : ""});
             } else if(info.hops === 2){
-              txt = info.directLossyDetour ? "2h*" : (info.measured ? "2h" : "2h~");
-              tip += " 2 hops (" + info.viaLabel + ") " + (info.measured ? "" : "~") + info.rttMs.toFixed(1) + "ms" + (effBulkState ? " 32K=" + effBulkState : "");
+              txt = "2" + t("hop_short") + (info.directLossyDetour ? "*" : (info.measured ? "" : "~"));
+              tip += t("tip_2h", {via: info.viaLabel, tild: info.measured ? "" : "~", rtt: info.rttMs.toFixed(1), bulk: effBulkState ? " 32K=" + effBulkState : ""});
             } else {
-              txt = info.measured ? "3h" : "3h~";
-              tip += " 3 hops (" + info.viaLabel + ") " + (info.measured ? "" : "~") + info.rttMs.toFixed(1) + "ms" + (effBulkState ? " 32K=" + effBulkState : "");
+              txt = "3" + t("hop_short") + (info.measured ? "" : "~");
+              tip += t("tip_3h", {via: info.viaLabel, tild: info.measured ? "" : "~", rtt: info.rttMs.toFixed(1), bulk: effBulkState ? " 32K=" + effBulkState : ""});
             }
           }
         } else {
@@ -689,9 +1067,9 @@ button.primary:disabled{opacity:.55;cursor:wait}
             cls = info.hops === 1 ? (info.lossPct > 20 ? "r" : (info.rttMs <= 12 ? "g1" : (info.rttMs <= 35 ? "g2" : "y"))) : (info.hops === 2 ? (info.directLossyDetour ? "h2w" : "h2") : "h3");
             const sup = info.hops === 1 ? "" : (info.hops === 2 ? "²" : "³");
             txt = (info.measured ? "" : "~") + (info.rttMs < 10 ? info.rttMs.toFixed(1) : info.rttMs.toFixed(0)) + sup;
-            tip += " " + info.hops + "h (" + info.viaLabel + ") " + info.rttMs.toFixed(1) + "ms";
+            tip += t("tip_eff", {h: info.hops, via: info.viaLabel, rtt: info.rttMs.toFixed(1)});
           } else {
-            cls = "h0"; txt = "✕"; tip += " UNREACHABLE";
+            cls = "h0"; txt = "✕"; tip += t("tip_unreach_short");
           }
         }
         const isSelCell = selectedPair && selectedPair.from === r.origin && selectedPair.to === c.origin;
@@ -731,28 +1109,34 @@ button.primary:disabled{opacity:.55;cursor:wait}
       legend.appendChild(sp);
     };
     if(matMode === "hops"){
-      document.getElementById("matMeta").textContent = "1h: " + hopCounts[1] + " · 2h: " + hopCounts[2] + (detouredDirect ? " (" + detouredDirect + " pinned)" : "") + " · 3h: " + hopCounts[3] + " · 32K ok: " + bulkOk + (bulkBad ? " bad: " + bulkBad : "") + " · unreachable: " + hopCounts[0];
-      addLeg("rgba(46,160,67,.45)", "1h direct");
-      addLeg("rgba(88,166,255,.4)", "2h relay (measured)");
-      addLeg("rgba(88,166,255,.2)", "2h~ relay (computed, idle)");
-      addLeg("rgba(210,153,34,.45)", "2h* pinned relay (direct exists)");
-      addLeg("rgba(163,113,247,.45)", "3h chain");
-      addLeg("rgba(240,136,62,.45)", "16K! 32KB cut/fail");
-      addLeg("rgba(248,81,73,.5)", "✕ UNREACHABLE");
+      document.getElementById("matMeta").textContent = t("mat_meta_hops", {
+        h1: hopCounts[1], h2: hopCounts[2],
+        pin: detouredDirect ? t("mat_meta_pin", {n: detouredDirect}) : "",
+        h3: hopCounts[3], ok: bulkOk,
+        bad: bulkBad ? t("mat_meta_bad", {n: bulkBad}) : "",
+        h0: hopCounts[0]
+      });
+      addLeg("rgba(46,160,67,.45)", t("leg_1h_dir"));
+      addLeg("rgba(88,166,255,.4)", t("leg_2h_meas"));
+      addLeg("rgba(88,166,255,.2)", t("leg_2h_est"));
+      addLeg("rgba(210,153,34,.45)", t("leg_2h_pin"));
+      addLeg("rgba(163,113,247,.45)", t("leg_3h"));
+      addLeg("rgba(240,136,62,.45)", t("leg_16k"));
+      addLeg("rgba(248,81,73,.5)", t("leg_unreach"));
     } else if(matMode === "direct"){
-      document.getElementById("matMeta").textContent = "direct: " + directCells + " · lossy(>20%): " + lossyCells + " · unreachable: " + hopCounts[0];
-      addLeg("rgba(46,160,67,.45)", "≤12ms");
-      addLeg("rgba(46,160,67,.25)", "≤35ms");
-      addLeg("rgba(210,153,34,.4)", ">35ms / 1-20% loss");
-      addLeg("rgba(248,81,73,.45)", "loss >20%");
-      addLeg("rgba(88,166,255,.25)", "R2/R3 via relay only");
-      addLeg("rgba(248,81,73,.55)", "✕ UNREACHABLE");
+      document.getElementById("matMeta").textContent = t("mat_meta_dir", {d: directCells, l: lossyCells, h0: hopCounts[0]});
+      addLeg("rgba(46,160,67,.45)", t("leg_le12"));
+      addLeg("rgba(46,160,67,.25)", t("leg_le35"));
+      addLeg("rgba(210,153,34,.4)", t("leg_gt35"));
+      addLeg("rgba(248,81,73,.45)", t("leg_loss20"));
+      addLeg("rgba(88,166,255,.25)", t("leg_r2r3"));
+      addLeg("rgba(248,81,73,.55)", t("leg_unreach"));
     } else {
-      document.getElementById("matMeta").textContent = "1h: " + hopCounts[1] + " · 2h²: " + hopCounts[2] + " · 3h³: " + hopCounts[3] + " · unreachable: " + hopCounts[0];
-      addLeg("rgba(46,160,67,.45)", "direct ms");
-      addLeg("rgba(88,166,255,.4)", "2-hop ms²");
-      addLeg("rgba(163,113,247,.45)", "3-hop ms³");
-      addLeg("rgba(248,81,73,.5)", "✕ UNREACHABLE");
+      document.getElementById("matMeta").textContent = t("mat_meta_rtt", {h1: hopCounts[1], h2: hopCounts[2], h3: hopCounts[3], h0: hopCounts[0]});
+      addLeg("rgba(46,160,67,.45)", t("leg_eff_1"));
+      addLeg("rgba(88,166,255,.4)", t("leg_eff_2"));
+      addLeg("rgba(163,113,247,.45)", t("leg_eff_3"));
+      addLeg("rgba(248,81,73,.5)", t("leg_unreach"));
     }
   }
 
@@ -769,11 +1153,11 @@ button.primary:disabled{opacity:.55;cursor:wait}
   }
 
   function bulkBadge(b){
-    if(!b) return el("span", {class:"badge b-idle"}, "pending");
-    if(b.state === "ok") return el("span", {class:"badge b-ok"}, "OK 32K");
-    if(b.state === "cut") return el("span", {class:"badge b-cut"}, "CUT ~" + (b.maxContigBytes/1024).toFixed(0) + "K");
-    if(b.state === "no_tunnel") return el("span", {class:"badge b-idle"}, "NO TUNNEL");
-    return el("span", {class:"badge b-fail"}, "FAIL");
+    if(!b) return el("span", {class:"badge b-idle"}, t("badge_pending"));
+    if(b.state === "ok") return el("span", {class:"badge b-ok"}, t("badge_ok"));
+    if(b.state === "cut") return el("span", {class:"badge b-cut"}, t("badge_cut", {k: (b.maxContigBytes/1024).toFixed(0)}));
+    if(b.state === "no_tunnel") return el("span", {class:"badge b-idle"}, t("badge_no_tunnel"));
+    return el("span", {class:"badge b-fail"}, t("badge_fail"));
   }
 
   function renderBulk(st, bulk){
@@ -782,13 +1166,13 @@ button.primary:disabled{opacity:.55;cursor:wait}
     tbl.textContent = "";
     const rows = [];
     if(bulk && bulk.results && bulk.results.length){
-      meta.textContent = "sweep " + (bulk.startedAt || "") + " (" + bulk.elapsedMs + "ms) · OK " + bulk.summary.ok + " · CUT " + bulk.summary.cut + " · FAIL " + bulk.summary.fail + " · no_tunnel " + bulk.summary.noTunnel;
+      meta.textContent = t("bulk_meta_sweep", {at: bulk.startedAt || "", ms: bulk.elapsedMs, ok: bulk.summary.ok, cut: bulk.summary.cut, fail: bulk.summary.fail, nt: bulk.summary.noTunnel});
       for(const r of bulk.results) rows.push(r);
     } else if(st && st.peers){
       const measured = st.peers.filter(p=>p.bulk);
       meta.textContent = measured.length
-        ? ("background 32 KB probes: " + measured.length + "/" + st.peers.length + " peers · click \"Test 32 KB\" for full sweep")
-        : "click \"Test 32 KB\" to send 30x1152B (~34.5 KB) to all peers now";
+        ? t("bulk_meta_bg", {m: measured.length, tot: st.peers.length})
+        : t("bulk_meta_prompt");
       for(const p of st.peers){
         const ip = (p.vpnAddrs||[])[0] || "";
         const b = p.bulk;
@@ -813,23 +1197,23 @@ button.primary:disabled{opacity:.55;cursor:wait}
     }
     if(!rows.length) return;
     const hdr = el("tr");
-    ["peer","active path","hops","delivered","pkts","contig","rtt","direct 32K","status"].forEach(h=>hdr.appendChild(el("th", {}, h)));
+    ["th_peer","th_active_path","th_hops","th_delivered","th_pkts","th_contig","th_rtt","th_direct_32k","th_status"].forEach(k=>hdr.appendChild(el("th", {}, t(k))));
     tbl.appendChild(el("thead")).appendChild(hdr);
     const tb = tbl.appendChild(el("tbody"));
     for(const r of rows){
       const tr = el("tr");
       tr.appendChild(el("td", {}, nodeLabel(r.peer)));
       tr.appendChild(el("td", {}, r.activePath || ""));
-      tr.appendChild(el("td", {}, r.hops ? r.hops + "h" : "✕"));
-      tr.appendChild(el("td", {}, r.sentBytes ? ((r.recvBytes/1024).toFixed(1) + " / " + (r.sentBytes/1024).toFixed(1) + " KB") : "—"));
+      tr.appendChild(el("td", {}, r.hops ? r.hops + t("hop_short") : "✕"));
+      tr.appendChild(el("td", {}, r.sentBytes ? ((r.recvBytes/1024).toFixed(1) + " / " + (r.sentBytes/1024).toFixed(1) + " " + t("kb_unit")) : "—"));
       tr.appendChild(el("td", {}, r.sentPackets ? (r.recvPackets + "/" + r.sentPackets) : "—"));
-      tr.appendChild(el("td", {}, r.sentBytes ? ((r.maxContigBytes/1024).toFixed(1) + " KB") : "—"));
-      tr.appendChild(el("td", {}, r.rttMs ? r.rttMs.toFixed(1) + "ms" : "—"));
+      tr.appendChild(el("td", {}, r.sentBytes ? ((r.maxContigBytes/1024).toFixed(1) + " " + t("kb_unit")) : "—"));
+      tr.appendChild(el("td", {}, r.rttMs ? r.rttMs.toFixed(1) + t("ms_unit") : "—"));
       const dtd = el("td", {});
       if(r.directBulk){
         dtd.appendChild(bulkBadge(r.directBulk));
       } else {
-        dtd.textContent = r.hops === 1 ? "same" : "—";
+        dtd.textContent = r.hops === 1 ? t("bulk_same") : "—";
       }
       tr.appendChild(dtd);
       const std = el("td", {});
@@ -846,11 +1230,11 @@ button.primary:disabled{opacity:.55;cursor:wait}
     if(st && st.uplinks && st.uplinks.length){
       upMeta.textContent = st.uplinks.map(u=>u.name + "(" + u.local + (u.mark ? " " + u.mark : "") + ") obs=" + (u.observed||[]).join(",")).join(" | ");
     } else {
-      upMeta.textContent = "single uplink";
+      upMeta.textContent = t("single_uplink");
     }
     if(st && st.peers){
       const hdr = el("tr");
-      ["peer","path","rtt","loss","32K","remote","fwd"].forEach(h=>hdr.appendChild(el("th", {}, h)));
+      ["th_peer","th_path","th_rtt","th_loss","th_32k","th_remote","th_fwd"].forEach(k=>hdr.appendChild(el("th", {}, t(k))));
       pt.appendChild(el("thead")).appendChild(hdr);
       const tb = pt.appendChild(el("tbody"));
       for(const p of st.peers){
@@ -872,7 +1256,7 @@ button.primary:disabled{opacity:.55;cursor:wait}
     lt.textContent = "";
     if(st && st.lighthouses && st.lighthouses.length){
       const hdr = el("tr");
-      ["lighthouse","source","state","from","seen"].forEach(h=>hdr.appendChild(el("th", {}, h)));
+      ["th_lh","th_source","th_state","th_from","th_seen"].forEach(k=>hdr.appendChild(el("th", {}, t(k))));
       lt.appendChild(el("thead")).appendChild(hdr);
       const tb = lt.appendChild(el("tbody"));
       for(const l of st.lighthouses){
@@ -881,7 +1265,7 @@ button.primary:disabled{opacity:.55;cursor:wait}
         tr.appendChild(el("td", {}, l.source));
         tr.appendChild(el("td", {}, l.state));
         tr.appendChild(el("td", {}, (l.from||[]).map(shortIp).join(",")));
-        tr.appendChild(el("td", {}, l.lastSeenS >= 0 ? l.lastSeenS + "s" : "never"));
+        tr.appendChild(el("td", {}, l.lastSeenS >= 0 ? l.lastSeenS + t("s_unit") : t("never")));
         tb.appendChild(tr);
       }
     }
@@ -889,10 +1273,10 @@ button.primary:disabled{opacity:.55;cursor:wait}
     const dt = document.getElementById("detTbl");
     dt.textContent = "";
     const dets = (map && map.detours) || [];
-    document.getElementById("detMeta").textContent = dets.length + " detours";
+    document.getElementById("detMeta").textContent = t("detours_count", {n: dets.length});
     if(dets.length){
       const hdr = el("tr");
-      ["target","via","cost ms"].forEach(h=>hdr.appendChild(el("th", {}, h)));
+      ["th_target","th_via","th_cost_ms"].forEach(k=>hdr.appendChild(el("th", {}, t(k))));
       dt.appendChild(el("thead")).appendChild(hdr);
       const tb = dt.appendChild(el("tbody"));
       for(const d of dets){
@@ -923,39 +1307,47 @@ button.primary:disabled{opacity:.55;cursor:wait}
       renderMatrix(lastMap);
       renderBulk(lastStatus, lastBulk);
       renderLocal(lastStatus, lastMap);
-      document.getElementById("stamp").textContent = "updated " + new Date().toLocaleTimeString();
+      stampState = {kind:"updated", value: new Date().toLocaleTimeString()};
+      renderStamp();
     }catch(err){
-      document.getElementById("stamp").textContent = "fetch error: " + err.message;
+      stampState = {kind:"err", value: err.message};
+      renderStamp();
     }
   }
 
   async function runBulkTest(){
     const btn = document.getElementById("bulkBtn");
     const meta = document.getElementById("bulkMeta");
+    bulkTesting = true;
     btn.disabled = true;
-    btn.textContent = "Testing 32 KB...";
-    meta.textContent = "sending 30x1152B (~34.5 KB) bursts to all peers...";
+    btn.textContent = t("btn_testing_32k");
+    meta.textContent = t("bulk_sending");
     try{
       const resp = await fetch("/bulk-test", {method:"POST"});
       const data = await resp.json().catch(()=>({}));
       if(resp.status === 429){
-        meta.textContent = "cooldown active — retry in " + (data.retryAfterS || "a few") + "s";
+        meta.textContent = t("bulk_cooldown", {s: data.retryAfterS || "a few"});
       } else if(resp.status === 409){
-        meta.textContent = "bulk test already running";
+        meta.textContent = t("bulk_running");
       } else if(!resp.ok){
-        meta.textContent = "bulk test error: " + (data.error || resp.status);
+        meta.textContent = t("bulk_err", {err: data.error || resp.status});
       } else {
         lastBulk = data;
         await refresh();
       }
     }catch(err){
-      meta.textContent = "bulk test failed: " + err.message;
+      meta.textContent = t("bulk_fail", {err: err.message});
     }finally{
+      bulkTesting = false;
       btn.disabled = false;
-      btn.textContent = "Test 32 KB";
+      btn.textContent = t("btn_test_32k");
     }
   }
 
+  document.getElementById("langSeg").addEventListener("click", (e)=>{
+    const btn = e.target.closest("button[data-lang]");
+    if(btn) applyLang(btn.getAttribute("data-lang"), true);
+  });
   document.getElementById("bulkBtn").addEventListener("click", runBulkTest);
   document.getElementById("refreshBtn").addEventListener("click", refresh);
   document.getElementById("edgeFilter").addEventListener("change", ()=>renderGraph(lastMap));
@@ -968,9 +1360,10 @@ button.primary:disabled{opacity:.55;cursor:wait}
   });
   document.getElementById("toggleAuto").addEventListener("click", (e)=>{
     auto = !auto;
-    e.target.textContent = auto ? "pause" : "resume";
+    e.target.textContent = t(auto ? "btn_pause" : "btn_resume");
     if(auto) refresh();
   });
+  applyLang(detectLang(), false);
   refresh();
   timer = setInterval(()=>{ if(auto) refresh(); }, 5000);
 })();

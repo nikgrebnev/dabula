@@ -100,6 +100,10 @@ code, pre, .mono { font-family: var(--mono); }
 .pill.accent { color: #7dd3fc; background: var(--accent-bg); border-color: rgba(56, 189, 248, 0.4); }
 
 .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.seg { display: inline-flex; border: 1px solid var(--border-hi); border-radius: 6px; overflow: hidden; }
+.seg button { border: 0; border-right: 1px solid var(--border-hi); border-radius: 0; padding: 5px 9px; font-size: 11.5px; background: var(--bg-card); color: var(--text-dim); }
+.seg button:last-child { border-right: 0; }
+.seg button.active { background: var(--accent-bg); color: var(--accent); font-weight: 700; }
 .token-banner {
   display: none; align-items: center; gap: 10px; flex-wrap: wrap;
   padding: 10px 18px; background: rgba(245, 158, 11, 0.12);
@@ -223,31 +227,32 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 <div class="app-shell">
   <header class="topbar">
     <div class="brand-row">
-      <span class="brand-title">Dabula Control Plane</span>
+      <span class="brand-title" data-i18n="brand_title">Dabula Control Plane</span>
       <span id="hdr-network" class="pill accent">network: -</span>
       <span id="hdr-rev" class="pill">rev #0</span>
       <span id="hdr-online" class="pill">0 / 0 online</span>
       <span id="hdr-draft" class="pill ok">Synced</span>
     </div>
     <div class="top-actions">
-      <button id="btn-refresh" type="button">Refresh</button>
-      <button id="btn-quick-publish" type="button" class="primary">Validate &amp; Publish</button>
-      <button id="btn-clear-token" type="button" class="sm" style="display:none;">Clear Token</button>
+      <div class="seg lang-seg" id="lang-seg" role="group" aria-label="Language"><button type="button" data-lang="en" class="active">EN</button><button type="button" data-lang="ru">RU</button></div>
+      <button id="btn-refresh" type="button" data-i18n="btn_refresh">Refresh</button>
+      <button id="btn-quick-publish" type="button" class="primary" data-i18n="btn_publish">Validate &amp; Publish</button>
+      <button id="btn-clear-token" type="button" class="sm" style="display:none;" data-i18n="btn_clear_token">Clear Token</button>
     </div>
   </header>
 
   <div id="token-banner" class="token-banner">
-    <strong>Admin Token Required:</strong>
-    <input id="token-input" type="password" placeholder="Paste X-Dabula-Admin-Token" style="min-width:260px;">
-    <button id="btn-save-token" type="button" class="primary sm">Authenticate</button>
+    <strong data-i18n="token_required_lbl">Admin Token Required:</strong>
+    <input id="token-input" type="password" placeholder="Paste X-Dabula-Admin-Token" data-i18n-placeholder="token_placeholder" style="min-width:260px;">
+    <button id="btn-save-token" type="button" class="primary sm" data-i18n="btn_authenticate">Authenticate</button>
     <span id="token-msg" class="muted"></span>
   </div>
 
   <nav class="tabs" role="tablist">
-    <button class="tab-btn active" data-tab="topology" type="button">1. Topology &amp; Fleet</button>
-    <button class="tab-btn" data-tab="nodes" type="button">2. Nodes &amp; Profiles</button>
-    <button class="tab-btn" data-tab="policies" type="button">3. Groups, Domains &amp; Policies</button>
-    <button class="tab-btn" data-tab="yaml" type="button">4. Raw YAML, Diff &amp; History</button>
+    <button class="tab-btn active" data-tab="topology" type="button" data-i18n="tab_topology">1. Topology &amp; Fleet</button>
+    <button class="tab-btn" data-tab="nodes" type="button" data-i18n="tab_nodes">2. Nodes &amp; Profiles</button>
+    <button class="tab-btn" data-tab="policies" type="button" data-i18n="tab_policies">3. Groups, Domains &amp; Policies</button>
+    <button class="tab-btn" data-tab="yaml" type="button" data-i18n="tab_yaml">4. Raw YAML, Diff &amp; History</button>
   </nav>
 
   <main class="main-wrap">
@@ -258,8 +263,8 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
       <div class="grid-2">
         <div class="card" style="padding:0; overflow:hidden;">
           <div style="padding:10px 14px; border-bottom:1px solid var(--border); display:flex; align-items:center; justify-content:space-between; gap:8px;">
-            <strong>Mesh Graph</strong>
-            <span class="muted" style="font-size:11.5px;">Solid: relay_chains &middot; Dashed: pair_mtu &middot; Dotted: explicit relays</span>
+            <strong data-i18n="mesh_graph">Mesh Graph</strong>
+            <span class="muted" style="font-size:11.5px;" data-i18n="graph_legend_hint">Solid: relay_chains &middot; Dashed: pair_mtu &middot; Dotted: explicit relays</span>
           </div>
           <div class="topo-canvas-wrap">
             <svg id="topo-svg" viewBox="0 0 900 540"></svg>
@@ -269,7 +274,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 
         <div class="card">
           <h3 class="card-title">
-            <span>Node Inspector</span>
+            <span data-i18n="node_inspector">Node Inspector</span>
             <span id="insp-badge" class="pill">Select a node</span>
           </h3>
           <div id="inspector-body" class="muted">Click any node in the graph to inspect telemetry, certificate expiry, force rotation, or view compiled Nebula YAML.</div>
@@ -277,12 +282,12 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
       </div>
 
       <div class="card" style="margin-top:14px;">
-        <h3 class="card-title"><span>Live Fleet Telemetry</span><span id="fleet-count" class="muted"></span></h3>
+        <h3 class="card-title"><span data-i18n="live_fleet">Live Fleet Telemetry</span><span id="fleet-count" class="muted"></span></h3>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>Node</th><th>VPN IP</th><th>Role</th><th>DC</th><th>Status</th><th>Rev</th><th>Binary</th><th>Cert Expires</th><th>Rollback / Flags</th><th>Actions</th>
+                <th data-i18n="th_node">Node</th><th data-i18n="th_vpn_ip">VPN IP</th><th data-i18n="th_role">Role</th><th data-i18n="th_dc">DC</th><th data-i18n="th_status">Status</th><th data-i18n="th_rev">Rev</th><th data-i18n="th_binary">Binary</th><th data-i18n="th_cert_exp">Cert Expires</th><th data-i18n="th_rollback_flags">Rollback / Flags</th><th data-i18n="th_actions">Actions</th>
               </tr>
             </thead>
             <tbody id="fleet-tbody"></tbody>
@@ -296,15 +301,15 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
       <div class="card">
         <div class="card-title">
           <div class="row-flex">
-            <span>Nodes</span>
-            <input id="node-search" type="search" placeholder="Search id, name, IP, role, dc, group..." style="min-width:250px;">
+            <span data-i18n="nodes_heading">Nodes</span>
+            <input id="node-search" type="search" placeholder="Search id, name, IP, role, dc, group..." data-i18n-placeholder="node_search_ph" style="min-width:250px;">
           </div>
-          <button id="btn-add-node" type="button" class="primary sm">+ Add Node</button>
+          <button id="btn-add-node" type="button" class="primary sm" data-i18n="btn_add_node">+ Add Node</button>
         </div>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>ID</th><th>Name</th><th>VPN IP</th><th>Role</th><th>Profiles</th><th>DC</th><th>Flags</th><th>Actions</th></tr>
+              <tr><th data-i18n="th_id">ID</th><th data-i18n="th_name">Name</th><th data-i18n="th_vpn_ip">VPN IP</th><th data-i18n="th_role">Role</th><th data-i18n="th_profiles">Profiles</th><th data-i18n="th_dc">DC</th><th data-i18n="th_flags">Flags</th><th data-i18n="th_actions">Actions</th></tr>
             </thead>
             <tbody id="nodes-tbody"></tbody>
           </table>
@@ -314,19 +319,19 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
           <h3 class="card-title">
             <span id="node-drawer-title">Edit Node</span>
             <div class="row-flex">
-              <button id="btn-node-preview-yaml" type="button" class="sm">Preview Compiled YAML</button>
-              <button id="btn-node-delete" type="button" class="danger sm">Delete Node</button>
-              <button id="btn-node-close" type="button" class="sm">Close</button>
+              <button id="btn-node-preview-yaml" type="button" class="sm" data-i18n="btn_preview_compiled">Preview Compiled YAML</button>
+              <button id="btn-node-delete" type="button" class="danger sm" data-i18n="btn_delete_node">Delete Node</button>
+              <button id="btn-node-close" type="button" class="sm" data-i18n="btn_close">Close</button>
             </div>
           </h3>
           <div class="form-grid">
-            <div class="field"><label>ID *</label><input id="nf-id" type="text"></div>
-            <div class="field"><label>Name *</label><input id="nf-name" type="text"></div>
-            <div class="field"><label>VPN IP *</label><input id="nf-vpn-ip" type="text" placeholder="10.100.0.10"></div>
+            <div class="field"><label data-i18n="lbl_id">ID *</label><input id="nf-id" type="text"></div>
+            <div class="field"><label data-i18n="lbl_name">Name *</label><input id="nf-name" type="text"></div>
+            <div class="field"><label data-i18n="lbl_vpn_ip">VPN IP *</label><input id="nf-vpn-ip" type="text" placeholder="10.100.0.10"></div>
             <div class="field">
-              <label>Role</label>
+              <label data-i18n="lbl_role">Role</label>
               <select id="nf-role">
-                <option value="">(from profile)</option>
+                <option value="" data-i18n="opt_from_profile">(from profile)</option>
                 <option value="lighthouse">lighthouse</option>
                 <option value="front">front</option>
                 <option value="relay">relay</option>
@@ -338,26 +343,26 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
                 <option value="worker">worker</option>
               </select>
             </div>
-            <div class="field"><label>Profiles (comma-separated)</label><input id="nf-profiles" type="text" placeholder="server, base"></div>
-            <div class="field"><label>DC</label><input id="nf-dc" type="text" placeholder="dc1"></div>
-            <div class="field"><label>Groups (comma-separated)</label><input id="nf-groups" type="text" placeholder="servers, admins"></div>
-            <div class="field"><label>Platform</label><input id="nf-platform" type="text" placeholder="linux/amd64"></div>
-            <div class="field"><label>Public Endpoints (comma-separated)</label><input id="nf-pub-eps" type="text" placeholder="203.0.113.10:4242"></div>
-            <div class="field"><label>LAN Endpoints (comma-separated)</label><input id="nf-lan-eps" type="text" placeholder="192.0.2.10:4242"></div>
-            <div class="field"><label>NoDirect CIDRs (comma-separated)</label><input id="nf-nodirect" type="text" placeholder="192.168.0.0/16"></div>
+            <div class="field"><label data-i18n="lbl_profiles">Profiles (comma-separated)</label><input id="nf-profiles" type="text" placeholder="server, base"></div>
+            <div class="field"><label data-i18n="lbl_dc">DC</label><input id="nf-dc" type="text" placeholder="dc1"></div>
+            <div class="field"><label data-i18n="lbl_groups">Groups (comma-separated)</label><input id="nf-groups" type="text" placeholder="servers, admins"></div>
+            <div class="field"><label data-i18n="lbl_platform">Platform</label><input id="nf-platform" type="text" placeholder="linux/amd64"></div>
+            <div class="field"><label data-i18n="lbl_pub_eps">Public Endpoints (comma-separated)</label><input id="nf-pub-eps" type="text" placeholder="203.0.113.10:4242"></div>
+            <div class="field"><label data-i18n="lbl_lan_eps">LAN Endpoints (comma-separated)</label><input id="nf-lan-eps" type="text" placeholder="192.0.2.10:4242"></div>
+            <div class="field"><label data-i18n="lbl_nodirect">NoDirect CIDRs (comma-separated)</label><input id="nf-nodirect" type="text" placeholder="192.168.0.0/16"></div>
             <div class="field">
-              <label>Exit NAT Mode</label>
+              <label data-i18n="lbl_exit_nat">Exit NAT Mode</label>
               <select id="nf-exit-nat">
-                <option value="">(none)</option>
+                <option value="" data-i18n="opt_none">(none)</option>
                 <option value="internet">internet</option>
                 <option value="lan">lan</option>
               </select>
             </div>
-            <div class="field"><label>Egress Proxy Port</label><input id="nf-egress-port" type="number" min="0" max="65535" placeholder="4289"></div>
-            <div class="field"><label>Proxy Router</label><input id="nf-proxy-router" type="text" placeholder="dc-egress"></div>
-            <div class="field"><label>Exit Group (exit_client)</label><input id="nf-exit-group" type="text" placeholder="eu-exits"></div>
-            <div class="field"><label>Firewall Policies (comma-separated)</label><input id="nf-fw-policies" type="text" placeholder="base-mesh"></div>
-            <div class="field"><label>Cert Subnets (comma-separated)</label><input id="nf-cert-subnets" type="text" placeholder="0.0.0.0/0"></div>
+            <div class="field"><label data-i18n="lbl_egress_port">Egress Proxy Port</label><input id="nf-egress-port" type="number" min="0" max="65535" placeholder="4289"></div>
+            <div class="field"><label data-i18n="lbl_proxy_router">Proxy Router</label><input id="nf-proxy-router" type="text" placeholder="dc-egress"></div>
+            <div class="field"><label data-i18n="lbl_exit_group">Exit Group (exit_client)</label><input id="nf-exit-group" type="text" placeholder="eu-exits"></div>
+            <div class="field"><label data-i18n="lbl_fw_policies">Firewall Policies (comma-separated)</label><input id="nf-fw-policies" type="text" placeholder="base-mesh"></div>
+            <div class="field"><label data-i18n="lbl_cert_subnets">Cert Subnets (comma-separated)</label><input id="nf-cert-subnets" type="text" placeholder="0.0.0.0/0"></div>
           </div>
 
           <div class="checks-row">
@@ -372,14 +377,14 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 
           <div style="margin-top:12px;">
             <div class="row-flex" style="margin-bottom:6px;">
-              <strong style="font-size:12px;">Multi-Uplink Listeners</strong>
-              <button id="btn-add-uplink" type="button" class="sm">+ Add Uplink</button>
+              <strong style="font-size:12px;" data-i18n="multi_uplink">Multi-Uplink Listeners</strong>
+              <button id="btn-add-uplink" type="button" class="sm" data-i18n="btn_add_uplink">+ Add Uplink</button>
             </div>
             <div id="uplinks-container"></div>
           </div>
 
           <div class="row-flex" style="margin-top:12px;">
-            <button id="btn-save-node" type="button" class="primary">Save Node to Draft</button>
+            <button id="btn-save-node" type="button" class="primary" data-i18n="btn_save_node">Save Node to Draft</button>
           </div>
         </div>
       </div>
@@ -389,31 +394,31 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     <section id="tab-policies" class="tab-panel">
       <div class="grid-policies">
         <div class="card">
-          <h3 class="card-title"><span>Exit Groups</span><button id="btn-add-eg" type="button" class="sm">+ Add</button></h3>
+          <h3 class="card-title"><span data-i18n="pol_exit_groups">Exit Groups</span><button id="btn-add-eg" type="button" class="sm" data-i18n="btn_add">+ Add</button></h3>
           <div id="eg-editor"></div>
         </div>
         <div class="card">
-          <h3 class="card-title"><span>Domain Routes</span><button id="btn-add-dr" type="button" class="sm">+ Add</button></h3>
+          <h3 class="card-title"><span data-i18n="pol_domain_routes">Domain Routes</span><button id="btn-add-dr" type="button" class="sm" data-i18n="btn_add">+ Add</button></h3>
           <div id="dr-editor"></div>
         </div>
         <div class="card">
-          <h3 class="card-title"><span>Firewall Policies</span><button id="btn-add-fw" type="button" class="sm">+ Add</button></h3>
+          <h3 class="card-title"><span data-i18n="pol_fw_policies">Firewall Policies</span><button id="btn-add-fw" type="button" class="sm" data-i18n="btn_add">+ Add</button></h3>
           <div id="fw-editor"></div>
         </div>
         <div class="card">
-          <h3 class="card-title"><span>Pair MTU</span><button id="btn-add-pmtu" type="button" class="sm">+ Add</button></h3>
+          <h3 class="card-title"><span data-i18n="pol_pair_mtu">Pair MTU</span><button id="btn-add-pmtu" type="button" class="sm" data-i18n="btn_add">+ Add</button></h3>
           <div id="pmtu-editor"></div>
         </div>
         <div class="card">
-          <h3 class="card-title"><span>Relay Chains</span><button id="btn-add-chain" type="button" class="sm">+ Add</button></h3>
+          <h3 class="card-title"><span data-i18n="pol_relay_chains">Relay Chains</span><button id="btn-add-chain" type="button" class="sm" data-i18n="btn_add">+ Add</button></h3>
           <div id="chain-editor"></div>
         </div>
         <div class="card">
-          <h3 class="card-title"><span>Proxy Routers</span><button id="btn-add-pr" type="button" class="sm">+ Add</button></h3>
+          <h3 class="card-title"><span data-i18n="pol_proxy_routers">Proxy Routers</span><button id="btn-add-pr" type="button" class="sm" data-i18n="btn_add">+ Add</button></h3>
           <div id="pr-editor"></div>
         </div>
         <div class="card">
-          <h3 class="card-title"><span>Profiles</span><button id="btn-add-prof" type="button" class="sm">+ Add</button></h3>
+          <h3 class="card-title"><span data-i18n="pol_profiles">Profiles</span><button id="btn-add-prof" type="button" class="sm" data-i18n="btn_add">+ Add</button></h3>
           <div id="prof-editor"></div>
         </div>
       </div>
@@ -427,12 +432,12 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
             <span>topology.yaml</span>
             <div class="row-flex">
               <label class="sm" style="cursor:pointer; border:1px solid var(--border-hi); border-radius:6px; padding:4px 8px; background:var(--bg-card);">
-                Upload .yaml <input id="file-upload-yaml" type="file" accept=".yaml,.yml,text/yaml" style="display:none;">
+                <span data-i18n="btn_upload_yaml">Upload .yaml</span> <input id="file-upload-yaml" type="file" accept=".yaml,.yml,text/yaml" style="display:none;">
               </label>
-              <button id="btn-download-yaml" type="button" class="sm">Download .yaml</button>
-              <button id="btn-sync-from-yaml" type="button" class="sm">Sync YAML to Visual</button>
-              <button id="btn-preview-diff" type="button" class="sm">Preview Diff</button>
-              <button id="btn-publish-yaml" type="button" class="primary sm">Validate &amp; Publish</button>
+              <button id="btn-download-yaml" type="button" class="sm" data-i18n="btn_download_yaml">Download .yaml</button>
+              <button id="btn-sync-from-yaml" type="button" class="sm" data-i18n="btn_sync_yaml">Sync YAML to Visual</button>
+              <button id="btn-preview-diff" type="button" class="sm" data-i18n="btn_preview_diff">Preview Diff</button>
+              <button id="btn-publish-yaml" type="button" class="primary sm" data-i18n="btn_publish">Validate &amp; Publish</button>
             </div>
           </div>
           <textarea id="raw-yaml-editor" class="yaml-editor" spellcheck="false"></textarea>
@@ -440,14 +445,14 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 
         <div style="display:flex; flex-direction:column; gap:14px;">
           <div class="card">
-            <h3 class="card-title"><span>Diff Preview</span><span id="diff-rev-badge" class="pill">-</span></h3>
+            <h3 class="card-title"><span data-i18n="diff_preview">Diff Preview</span><span id="diff-rev-badge" class="pill">-</span></h3>
             <div id="diff-output" class="muted">Click "Preview Diff" to inspect validation errors, affected nodes, and per-node compiled YAML line diffs before publishing.</div>
           </div>
           <div class="card">
-            <h3 class="card-title"><span>Revision History</span><button id="btn-reload-history" type="button" class="sm">Reload</button></h3>
+            <h3 class="card-title"><span data-i18n="rev_history">Revision History</span><button id="btn-reload-history" type="button" class="sm" data-i18n="btn_reload">Reload</button></h3>
             <div class="table-wrap">
               <table>
-                <thead><tr><th>Rev</th><th>Updated</th><th>Size</th><th>Actions</th></tr></thead>
+                <thead><tr><th data-i18n="th_rev">Rev</th><th data-i18n="th_updated">Updated</th><th data-i18n="th_size">Size</th><th data-i18n="th_actions">Actions</th></tr></thead>
                 <tbody id="history-tbody"></tbody>
               </table>
             </div>
@@ -463,8 +468,8 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     <div class="card-title">
       <span id="modal-title">Compiled YAML</span>
       <div class="row-flex">
-        <button id="btn-modal-copy" type="button" class="sm">Copy</button>
-        <button id="btn-modal-close" type="button" class="sm">Close</button>
+        <button id="btn-modal-copy" type="button" class="sm" data-i18n="btn_copy">Copy</button>
+        <button id="btn-modal-close" type="button" class="sm" data-i18n="btn_close">Close</button>
       </div>
     </div>
     <pre id="modal-pre" class="modal-pre"></pre>
@@ -488,7 +493,351 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     offline: "#64748b"
   };
 
+  var I18N = {
+    en: {
+      page_title: "Dabula Control Plane",
+      brand_title: "Dabula Control Plane",
+      btn_refresh: "Refresh",
+      btn_publish: "Validate & Publish",
+      btn_clear_token: "Clear Token",
+      token_required_lbl: "Admin Token Required:",
+      token_placeholder: "Paste X-Dabula-Admin-Token",
+      btn_authenticate: "Authenticate",
+      token_msg_default: "Mesh access requires admin token (stored in sessionStorage only).",
+      token_msg_401: "Invalid or missing admin token (HTTP 401).",
+      token_msg_cleared: "Admin token cleared.",
+      tab_topology: "1. Topology & Fleet",
+      tab_nodes: "2. Nodes & Profiles",
+      tab_policies: "3. Groups, Domains & Policies",
+      tab_yaml: "4. Raw YAML, Diff & History",
+      mesh_graph: "Mesh Graph",
+      graph_legend_hint: "Solid: relay_chains · Dashed: pair_mtu · Dotted: explicit relays",
+      no_nodes_topo: "No nodes in topology",
+      node_inspector: "Node Inspector",
+      insp_select_node: "Select a node",
+      insp_idle: "Click any node in the graph to inspect telemetry, certificate expiry, force rotation, or view compiled Nebula YAML.",
+      insp_not_found: "Not found",
+      insp_not_in_draft: "Node not present in draft.",
+      kv_id: "ID",
+      kv_name: "Name",
+      kv_vpn_ip: "VPN IP",
+      kv_dc_platform: "DC / Platform",
+      kv_groups: "Groups",
+      kv_online: "Online",
+      kv_yes: "Yes",
+      kv_no: "No",
+      kv_reported_rev: "Reported Rev",
+      kv_rev_target: "{rev} / target {target}",
+      kv_binary: "Binary",
+      kv_cert_expires: "Cert Expires",
+      kv_force_rotate: "Force Rotate",
+      kv_pending: "Pending",
+      kv_rollback: "Rollback",
+      btn_view_yaml: "View Compiled YAML",
+      btn_force_rotate: "Force Rotate Cert",
+      btn_edit_node: "Edit Node",
+      live_fleet: "Live Fleet Telemetry",
+      fleet_count: "{n} nodes",
+      th_node: "Node",
+      th_vpn_ip: "VPN IP",
+      th_role: "Role",
+      th_dc: "DC",
+      th_status: "Status",
+      th_rev: "Rev",
+      th_binary: "Binary",
+      th_cert_exp: "Cert Expires",
+      th_rollback_flags: "Rollback / Flags",
+      th_actions: "Actions",
+      th_id: "ID",
+      th_name: "Name",
+      th_profiles: "Profiles",
+      th_flags: "Flags",
+      th_updated: "Updated",
+      th_size: "Size",
+      st_revoked: "revoked",
+      st_offline: "offline",
+      st_online: "online",
+      st_stale: "stale",
+      btn_yaml_short: "YAML",
+      btn_rotate_short: "Rotate",
+      nodes_heading: "Nodes",
+      node_search_ph: "Search id, name, IP, role, dc, group...",
+      btn_add_node: "+ Add Node",
+      btn_edit: "Edit",
+      drawer_edit: "Edit Node: {id}",
+      drawer_add: "Add New Node",
+      btn_preview_compiled: "Preview Compiled YAML",
+      btn_delete_node: "Delete Node",
+      btn_close: "Close",
+      lbl_id: "ID *",
+      lbl_name: "Name *",
+      lbl_vpn_ip: "VPN IP *",
+      lbl_role: "Role",
+      opt_from_profile: "(from profile)",
+      lbl_profiles: "Profiles (comma-separated)",
+      lbl_dc: "DC",
+      lbl_groups: "Groups (comma-separated)",
+      lbl_platform: "Platform",
+      lbl_pub_eps: "Public Endpoints (comma-separated)",
+      lbl_lan_eps: "LAN Endpoints (comma-separated)",
+      lbl_nodirect: "NoDirect CIDRs (comma-separated)",
+      lbl_exit_nat: "Exit NAT Mode",
+      opt_none: "(none)",
+      lbl_egress_port: "Egress Proxy Port",
+      lbl_proxy_router: "Proxy Router",
+      lbl_exit_group: "Exit Group (exit_client)",
+      lbl_fw_policies: "Firewall Policies (comma-separated)",
+      lbl_cert_subnets: "Cert Subnets (comma-separated)",
+      multi_uplink: "Multi-Uplink Listeners",
+      btn_add_uplink: "+ Add Uplink",
+      btn_save_node: "Save Node to Draft",
+      ul_name_ph: "name",
+      ul_host_ph: "host (0.0.0.0)",
+      ul_port_ph: "port",
+      ul_mark_ph: "mark (0x11)",
+      btn_remove: "Remove",
+      pol_exit_groups: "Exit Groups",
+      pol_domain_routes: "Domain Routes",
+      pol_fw_policies: "Firewall Policies",
+      pol_pair_mtu: "Pair MTU",
+      pol_relay_chains: "Relay Chains",
+      pol_proxy_routers: "Proxy Routers",
+      pol_profiles: "Profiles",
+      btn_add: "+ Add",
+      btn_delete: "Delete",
+      btn_apply: "Apply",
+      lbl_label: "Label",
+      lbl_exits: "Exits (comma-separated)",
+      dr_pattern_ph: "pattern",
+      dr_route_opt: "(route)",
+      pmtu_node_a_ph: "node A",
+      pmtu_node_b_ph: "node B",
+      chain_ph: "node1, node2",
+      btn_upload_yaml: "Upload .yaml",
+      btn_download_yaml: "Download .yaml",
+      btn_sync_yaml: "Sync YAML to Visual",
+      btn_preview_diff: "Preview Diff",
+      diff_preview: "Diff Preview",
+      diff_idle: "Click \"Preview Diff\" to inspect validation errors, affected nodes, and per-node compiled YAML line diffs before publishing.",
+      diff_invalid: "Invalid",
+      diff_valid: "Valid",
+      diff_val_failed: "Validation failed",
+      diff_affected: "Affected nodes: {list}",
+      diff_none: "none",
+      diff_changed: "Changed: {flags}",
+      rev_history: "Revision History",
+      btn_reload: "Reload",
+      btn_load: "Load",
+      btn_rollback: "Rollback",
+      modal_title_default: "Compiled YAML",
+      modal_title_fmt: "Compiled YAML: {id} (rev #{rev})",
+      btn_copy: "Copy",
+      hdr_network: "network: {net}",
+      hdr_rev: "rev #{rev}",
+      hdr_online: "{on} / {tot} online",
+      hdr_draft_dirty: "Draft Modified",
+      hdr_draft_synced: "Synced",
+      toast_node_req: "Node ID, Name, and VPN IP are required.",
+      toast_node_saved: "Saved node {id} to draft. Click Validate & Publish to apply.",
+      toast_pol_updated: "Updated policy {name}",
+      toast_pol_json_err: "Invalid JSON for {name}: {msg}",
+      toast_pr_updated: "Updated proxy_router {name}",
+      toast_json_err: "Invalid JSON: {msg}",
+      toast_prof_updated: "Updated profile {name}",
+      toast_load_err: "Failed to load control plane data: {msg}",
+      toast_val_err: "Validation request failed: {msg}",
+      toast_published: "Published rev #{rev} ({n} affected nodes)",
+      toast_pub_err: "Publish failed: {msg}",
+      toast_yaml_errs: "YAML has validation errors; see Diff Preview.",
+      toast_yaml_synced: "Synced raw YAML into visual draft.",
+      toast_rev_loaded: "Loaded rev #{rev} into draft (not yet published).",
+      confirm_rollback: "Roll back active topology to historical rev #{rev}? This publishes a new monotonic revision.",
+      toast_rolled_back: "Rolled back to rev #{old} as new rev #{new}",
+      toast_rollback_err: "Rollback failed: {msg}",
+      toast_compile_err: "Compile failed: {msg}",
+      toast_rotate_ok: "Scheduled forced cert rotation for {id}",
+      toast_rotate_err: "Force rotate failed: {msg}",
+      toast_removed_node: "Removed {id} from draft.",
+      toast_loaded_file: "Loaded {name} into YAML editor.",
+      prompt_eg: "New Exit Group name:",
+      prompt_fw: "New Firewall Policy name:",
+      prompt_pr: "New Proxy Router profile name:",
+      prompt_prof: "New Node Profile name:"
+    },
+    ru: {
+      page_title: "Панель управления Dabula",
+      brand_title: "Панель управления Dabula",
+      btn_refresh: "Обновить",
+      btn_publish: "Проверить и опубликовать",
+      btn_clear_token: "Сбросить токен",
+      token_required_lbl: "Требуется токен администратора:",
+      token_placeholder: "Вставьте X-Dabula-Admin-Token",
+      btn_authenticate: "Войти",
+      token_msg_default: "Для доступа к mesh требуется токен администратора (хранится только в sessionStorage).",
+      token_msg_401: "Неверный или отсутствующий токен администратора (HTTP 401).",
+      token_msg_cleared: "Токен администратора сброшен.",
+      tab_topology: "1. Топология и флот",
+      tab_nodes: "2. Узлы и профили",
+      tab_policies: "3. Группы, домены и политики",
+      tab_yaml: "4. YAML, Diff и история",
+      mesh_graph: "Граф mesh-сети",
+      graph_legend_hint: "Сплошная: relay_chains · Штриховая: pair_mtu · Пунктир: явные relays",
+      no_nodes_topo: "В топологии нет узлов",
+      node_inspector: "Инспектор узла",
+      insp_select_node: "Выберите узел",
+      insp_idle: "Нажмите на любой узел на графе, чтобы увидеть телеметрию, срок действия сертификата, запустить ротацию или открыть скомпилированный Nebula YAML.",
+      insp_not_found: "Не найден",
+      insp_not_in_draft: "Узел отсутствует в черновике.",
+      kv_id: "ID",
+      kv_name: "Имя",
+      kv_vpn_ip: "VPN IP",
+      kv_dc_platform: "ЦОД / Платформа",
+      kv_groups: "Группы",
+      kv_online: "Онлайн",
+      kv_yes: "Да",
+      kv_no: "Нет",
+      kv_reported_rev: "Текущая рев.",
+      kv_rev_target: "{rev} / цель {target}",
+      kv_binary: "Бинарник",
+      kv_cert_expires: "Сертификат до",
+      kv_force_rotate: "Ротация",
+      kv_pending: "Ожидает",
+      kv_rollback: "Откат",
+      btn_view_yaml: "Скомпилированный YAML",
+      btn_force_rotate: "Ротация сертификата",
+      btn_edit_node: "Редактировать узел",
+      live_fleet: "Телеметрия флота",
+      fleet_count: "узлов: {n}",
+      th_node: "Узел",
+      th_vpn_ip: "VPN IP",
+      th_role: "Роль",
+      th_dc: "ЦОД",
+      th_status: "Статус",
+      th_rev: "Рев.",
+      th_binary: "Бинарник",
+      th_cert_exp: "Срок сертификата",
+      th_rollback_flags: "Откат / Флаги",
+      th_actions: "Действия",
+      th_id: "ID",
+      th_name: "Имя",
+      th_profiles: "Профили",
+      th_flags: "Флаги",
+      th_updated: "Обновлено",
+      th_size: "Размер",
+      st_revoked: "отозван",
+      st_offline: "офлайн",
+      st_online: "онлайн",
+      st_stale: "неактивен",
+      btn_yaml_short: "YAML",
+      btn_rotate_short: "Ротация",
+      nodes_heading: "Узлы",
+      node_search_ph: "Поиск по id, имени, IP, роли, ЦОД, группе...",
+      btn_add_node: "+ Добавить узел",
+      btn_edit: "Изменить",
+      drawer_edit: "Редактирование узла: {id}",
+      drawer_add: "Новый узел",
+      btn_preview_compiled: "Предпросмотр YAML",
+      btn_delete_node: "Удалить узел",
+      btn_close: "Закрыть",
+      lbl_id: "ID *",
+      lbl_name: "Имя *",
+      lbl_vpn_ip: "VPN IP *",
+      lbl_role: "Роль",
+      opt_from_profile: "(из профиля)",
+      lbl_profiles: "Профили (через запятую)",
+      lbl_dc: "ЦОД",
+      lbl_groups: "Группы (через запятую)",
+      lbl_platform: "Платформа",
+      lbl_pub_eps: "Публичные эндпоинты (через запятую)",
+      lbl_lan_eps: "LAN-эндпоинты (через запятую)",
+      lbl_nodirect: "NoDirect CIDR (через запятую)",
+      lbl_exit_nat: "Режим Exit NAT",
+      opt_none: "(нет)",
+      lbl_egress_port: "Порт Egress Proxy",
+      lbl_proxy_router: "Proxy Router",
+      lbl_exit_group: "Exit-группа (exit_client)",
+      lbl_fw_policies: "Политики файрвола (через запятую)",
+      lbl_cert_subnets: "Подсети сертификата (через запятую)",
+      multi_uplink: "Multi-Uplink слушатели",
+      btn_add_uplink: "+ Добавить аплинк",
+      btn_save_node: "Сохранить узел в черновик",
+      ul_name_ph: "имя",
+      ul_host_ph: "хост (0.0.0.0)",
+      ul_port_ph: "порт",
+      ul_mark_ph: "метка (0x11)",
+      btn_remove: "Удалить",
+      pol_exit_groups: "Exit-группы",
+      pol_domain_routes: "Доменные маршруты",
+      pol_fw_policies: "Политики файрвола",
+      pol_pair_mtu: "Парный MTU",
+      pol_relay_chains: "Цепочки ретрансляции",
+      pol_proxy_routers: "Прокси-маршрутизаторы",
+      pol_profiles: "Профили",
+      btn_add: "+ Добавить",
+      btn_delete: "Удалить",
+      btn_apply: "Применить",
+      lbl_label: "Метка",
+      lbl_exits: "Exit-узлы (через запятую)",
+      dr_pattern_ph: "шаблон",
+      dr_route_opt: "(маршрут)",
+      pmtu_node_a_ph: "узел A",
+      pmtu_node_b_ph: "узел B",
+      chain_ph: "узел1, узел2",
+      btn_upload_yaml: "Загрузить .yaml",
+      btn_download_yaml: "Скачать .yaml",
+      btn_sync_yaml: "Синхр. YAML в конструктор",
+      btn_preview_diff: "Предпросмотр Diff",
+      diff_preview: "Предпросмотр Diff",
+      diff_idle: "Нажмите «Предпросмотр Diff», чтобы увидеть ошибки валидации, затронутые узлы и построчный diff скомпилированного YAML до публикации.",
+      diff_invalid: "Ошибка",
+      diff_valid: "Валидно",
+      diff_val_failed: "Ошибка валидации",
+      diff_affected: "Затронутые узлы: {list}",
+      diff_none: "нет",
+      diff_changed: "Изменено: {flags}",
+      rev_history: "История ревизий",
+      btn_reload: "Обновить",
+      btn_load: "Загрузить",
+      btn_rollback: "Откатить",
+      modal_title_default: "Скомпилированный YAML",
+      modal_title_fmt: "Скомпилированный YAML: {id} (рев. #{rev})",
+      btn_copy: "Копировать",
+      hdr_network: "сеть: {net}",
+      hdr_rev: "рев. #{rev}",
+      hdr_online: "{on} / {tot} онлайн",
+      hdr_draft_dirty: "Черновик изменён",
+      hdr_draft_synced: "Синхронизировано",
+      toast_node_req: "Необходимо указать ID, имя и VPN IP узла.",
+      toast_node_saved: "Узел {id} сохранён в черновик. Нажмите «Проверить и опубликовать» для применения.",
+      toast_pol_updated: "Политика {name} обновлена",
+      toast_pol_json_err: "Некорректный JSON для {name}: {msg}",
+      toast_pr_updated: "Прокси-маршрутизатор {name} обновлён",
+      toast_json_err: "Некорректный JSON: {msg}",
+      toast_prof_updated: "Профиль {name} обновлён",
+      toast_load_err: "Не удалось загрузить данные панели управления: {msg}",
+      toast_val_err: "Ошибка запроса валидации: {msg}",
+      toast_published: "Опубликована рев. #{rev} (затронуто узлов: {n})",
+      toast_pub_err: "Ошибка публикации: {msg}",
+      toast_yaml_errs: "В YAML есть ошибки валидации; подробности в разделе «Предпросмотр Diff».",
+      toast_yaml_synced: "YAML синхронизирован с визуальным черновиком.",
+      toast_rev_loaded: "Загружена рев. #{rev} в черновик (ещё не опубликована).",
+      confirm_rollback: "Откатить активную топологию к исторической рев. #{rev}? Это опубликует новую монотонную ревизию.",
+      toast_rolled_back: "Откат к рев. #{old} выполнен (новая рев. #{new})",
+      toast_rollback_err: "Ошибка отката: {msg}",
+      toast_compile_err: "Ошибка компиляции: {msg}",
+      toast_rotate_ok: "Запланирована принудительная ротация сертификата для {id}",
+      toast_rotate_err: "Ошибка принудительной ротации: {msg}",
+      toast_removed_node: "Узел {id} удалён из черновика.",
+      toast_loaded_file: "Файл {name} загружен в редактор YAML.",
+      prompt_eg: "Имя новой Exit-группы:",
+      prompt_fw: "Имя новой политики файрвола:",
+      prompt_pr: "Имя нового профиля proxy_router:",
+      prompt_prof: "Имя нового профиля узла:"
+    }
+  };
+
   var state = {
+    lang: "en",
     rev: 0,
     topology: null,
     draft: null,
@@ -499,8 +848,81 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     history: [],
     selectedNodeId: null,
     editingNodeIdx: -1,
-    activeTab: "topology"
+    activeTab: "topology",
+    tokenMsgKey: null,
+    lastDiffResult: null,
+    modalMeta: null
   };
+
+  function detectLang() {
+    try {
+      var q = new URLSearchParams(window.location.search).get("lang");
+      if (q === "ru" || q === "en") { return q; }
+    } catch (_e) {}
+    try {
+      var s = localStorage.getItem("dabula_lang");
+      if (s === "ru" || s === "en") { return s; }
+    } catch (_e) {}
+    return "en";
+  }
+
+  function t(key, vars) {
+    var dict = I18N[state.lang] || I18N.en;
+    var s = dict[key] !== undefined ? dict[key] : (I18N.en[key] !== undefined ? I18N.en[key] : key);
+    if (vars) {
+      Object.keys(vars).forEach(function(k) {
+        s = s.split("{" + k + "}").join(vars[k] === undefined || vars[k] === null ? "" : String(vars[k]));
+      });
+    }
+    return s;
+  }
+
+  function applyLang(nextLang, persist) {
+    state.lang = nextLang === "ru" ? "ru" : "en";
+    if (persist) {
+      try { localStorage.setItem("dabula_lang", state.lang); } catch (_e) {}
+    }
+    document.documentElement.lang = state.lang;
+    document.title = t("page_title");
+    document.querySelectorAll("#lang-seg button[data-lang]").forEach(function(b) {
+      var active = b.getAttribute("data-lang") === state.lang;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    document.querySelectorAll("[data-i18n]").forEach(function(node) {
+      node.textContent = t(node.getAttribute("data-i18n"));
+    });
+    document.querySelectorAll("[data-i18n-placeholder]").forEach(function(node) {
+      node.setAttribute("placeholder", t(node.getAttribute("data-i18n-placeholder")));
+    });
+    document.querySelectorAll("#uplinks-container .uplink-row").forEach(function(row) {
+      var ulN = row.querySelector(".ul-name");
+      var ulH = row.querySelector(".ul-host");
+      var ulP = row.querySelector(".ul-port");
+      var ulM = row.querySelector(".ul-mark");
+      var rmB = row.querySelector("button.danger");
+      if (ulN) { ulN.setAttribute("placeholder", t("ul_name_ph")); }
+      if (ulH) { ulH.setAttribute("placeholder", t("ul_host_ph")); }
+      if (ulP) { ulP.setAttribute("placeholder", t("ul_port_ph")); }
+      if (ulM) { ulM.setAttribute("placeholder", t("ul_mark_ph")); }
+      if (rmB) { rmB.textContent = t("btn_remove"); }
+    });
+    var drawer = document.getElementById("node-drawer");
+    if (drawer && drawer.style.display !== "none") {
+      var curId = document.getElementById("nf-id").value.trim();
+      document.getElementById("node-drawer-title").textContent = state.editingNodeIdx >= 0
+        ? t("drawer_edit", { id: curId || (state.draft && state.draft.nodes[state.editingNodeIdx] ? state.draft.nodes[state.editingNodeIdx].id : "") })
+        : t("drawer_add");
+    }
+    if (state.modalMeta) {
+      document.getElementById("modal-title").textContent = t("modal_title_fmt", { id: state.modalMeta.nodeID, rev: state.modalMeta.rev });
+    } else {
+      document.getElementById("modal-title").textContent = t("modal_title_default");
+    }
+    updateTokenBanner(state.tokenMsgKey ? t(state.tokenMsgKey) : undefined);
+    renderDiffResult(state.lastDiffResult);
+    renderAll();
+  }
 
   function el(tag, attrs, children) {
     var node = document.createElement(tag);
@@ -554,16 +976,22 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     return !!(meta && (meta.getAttribute("content") || "").trim());
   }
 
-  function updateTokenBanner(msg) {
+  function updateTokenBanner(msgKeyOrText) {
     var banner = document.getElementById("token-banner");
     var clearBtn = document.getElementById("btn-clear-token");
     var msgEl = document.getElementById("token-msg");
     var tok = getAdminToken();
     clearBtn.style.display = (!hasEmbeddedToken() && tok) ? "inline-block" : "none";
-    if (!tok || msg) {
+    if (!tok || msgKeyOrText) {
       banner.classList.add("visible");
-      msgEl.textContent = msg || (hasEmbeddedToken() ? "" : "Mesh access requires admin token (stored in sessionStorage only).");
+      if (msgKeyOrText && I18N.en[msgKeyOrText]) {
+        state.tokenMsgKey = msgKeyOrText;
+        msgEl.textContent = t(msgKeyOrText);
+      } else {
+        msgEl.textContent = msgKeyOrText || (hasEmbeddedToken() ? "" : t("token_msg_default"));
+      }
     } else {
+      state.tokenMsgKey = null;
       banner.classList.remove("visible");
       msgEl.textContent = "";
     }
@@ -601,7 +1029,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
         var data = null;
         try { data = txt ? JSON.parse(txt) : null; } catch (_e) { data = { error: txt }; }
         if (resp.status === 401) {
-          updateTokenBanner("Invalid or missing admin token (HTTP 401).");
+          updateTokenBanner("token_msg_401");
         }
         if (!resp.ok) {
           var errMsg = (data && data.error) ? data.error : ("HTTP " + resp.status);
@@ -683,20 +1111,21 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 
   function updateHeader() {
     var net = (state.draft && state.draft.network) ? state.draft.network : {};
-    document.getElementById("hdr-network").textContent = "network: " + (net.name || "-") + (net.cidr ? " (" + net.cidr + ")" : "");
-    document.getElementById("hdr-rev").textContent = "rev #" + state.rev;
+    var netStr = (net.name || "-") + (net.cidr ? " (" + net.cidr + ")" : "");
+    document.getElementById("hdr-network").textContent = t("hdr_network", { net: netStr });
+    document.getElementById("hdr-rev").textContent = t("hdr_rev", { rev: state.rev });
     var activeNodes = state.fleet.filter(function(n) { return n.active; });
     var onlineCount = activeNodes.filter(function(n) { return n.online; }).length;
     var onlineEl = document.getElementById("hdr-online");
-    onlineEl.textContent = onlineCount + " / " + activeNodes.length + " online";
+    onlineEl.textContent = t("hdr_online", { on: onlineCount, tot: activeNodes.length });
     onlineEl.className = "pill " + (onlineCount === activeNodes.length && activeNodes.length > 0 ? "ok" : "warn");
 
     var draftEl = document.getElementById("hdr-draft");
     if (state.draftDirty || state.yamlDirty) {
-      draftEl.textContent = "Draft Modified";
+      draftEl.textContent = t("hdr_draft_dirty");
       draftEl.className = "pill warn";
     } else {
-      draftEl.textContent = "Synced";
+      draftEl.textContent = t("hdr_draft_synced");
       draftEl.className = "pill ok";
     }
   }
@@ -731,7 +1160,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 
     if (!state.draft || !Array.isArray(state.draft.nodes) || state.draft.nodes.length === 0) {
       var emptyTxt = svgEl("text", { x: 450, y: 270, "text-anchor": "middle", fill: "#94a3b8", "font-size": 14 });
-      emptyTxt.textContent = "No nodes in topology";
+      emptyTxt.textContent = t("no_nodes_topo");
       svg.appendChild(emptyTxt);
       return;
     }
@@ -888,15 +1317,15 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     var body = document.getElementById("inspector-body");
     var badge = document.getElementById("insp-badge");
     if (!state.selectedNodeId || !state.draft) {
-      badge.textContent = "Select a node";
+      badge.textContent = t("insp_select_node");
       badge.className = "pill";
-      body.textContent = "Click any node in the graph to inspect telemetry, certificate expiry, force rotation, or view compiled Nebula YAML.";
+      body.textContent = t("insp_idle");
       return;
     }
     var idx = state.draft.nodes.findIndex(function(n) { return n.id === state.selectedNodeId; });
     if (idx < 0) {
-      badge.textContent = "Not found";
-      body.textContent = "Node not present in draft.";
+      badge.textContent = t("insp_not_found");
+      body.textContent = t("insp_not_in_draft");
       return;
     }
     var n = state.draft.nodes[idx];
@@ -906,17 +1335,17 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     badge.className = "pill " + (fl.online ? "ok" : (n.revoked || fl.rollback_reason ? "err" : "warn"));
 
     var rows = [
-      ["ID", n.id],
-      ["Name", n.name],
-      ["VPN IP", n.vpn_ip],
-      ["DC / Platform", (n.dc || fl.dc || "-") + " / " + (n.platform || "-")],
-      ["Groups", (n.groups || []).join(", ") || "-"],
-      ["Online", fl.online ? "Yes" : "No"],
-      ["Reported Rev", (fl.rev || 0) + " / target " + state.rev],
-      ["Binary", fl.binary_version || "-"],
-      ["Cert Expires", fl.cert_not_after ? new Date(fl.cert_not_after).toISOString() : "-"],
-      ["Force Rotate", fl.force_rotate ? "Pending" : "No"],
-      ["Rollback", fl.rollback_reason || "-"]
+      [t("kv_id"), n.id],
+      [t("kv_name"), n.name],
+      [t("kv_vpn_ip"), n.vpn_ip],
+      [t("kv_dc_platform"), (n.dc || fl.dc || "-") + " / " + (n.platform || "-")],
+      [t("kv_groups"), (n.groups || []).join(", ") || "-"],
+      [t("kv_online"), fl.online ? t("kv_yes") : t("kv_no")],
+      [t("kv_reported_rev"), t("kv_rev_target", { rev: fl.rev || 0, target: state.rev })],
+      [t("kv_binary"), fl.binary_version || "-"],
+      [t("kv_cert_expires"), fl.cert_not_after ? new Date(fl.cert_not_after).toISOString() : "-"],
+      [t("kv_force_rotate"), fl.force_rotate ? t("kv_pending") : t("kv_no")],
+      [t("kv_rollback"), fl.rollback_reason || "-"]
     ];
     var kv = el("div", { className: "kv-list" });
     rows.forEach(function(pair) {
@@ -925,15 +1354,15 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     });
     var actions = el("div", { className: "row-flex", style: "margin-top:12px;" }, [
       el("button", {
-        type: "button", className: "sm", textContent: "View Compiled YAML",
+        type: "button", className: "sm", textContent: t("btn_view_yaml"),
         onclick: function() { openCompiledModal(n.id); }
       }),
       el("button", {
-        type: "button", className: "sm", textContent: "Force Rotate Cert",
+        type: "button", className: "sm", textContent: t("btn_force_rotate"),
         onclick: function() { forceRotateNode(n.id); }
       }),
       el("button", {
-        type: "button", className: "sm primary", textContent: "Edit Node",
+        type: "button", className: "sm primary", textContent: t("btn_edit_node"),
         onclick: function() { switchTab("nodes"); openNodeDrawer(idx); }
       })
     ]);
@@ -943,11 +1372,11 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
   function renderFleetTable() {
     var tbody = document.getElementById("fleet-tbody");
     tbody.replaceChildren();
-    document.getElementById("fleet-count").textContent = state.fleet.length + " nodes";
+    document.getElementById("fleet-count").textContent = t("fleet_count", { n: state.fleet.length });
     state.fleet.forEach(function(f) {
       var statusPill = el("span", {
         className: "pill " + (f.revoked ? "err" : (f.offline ? "" : (f.online ? "ok" : "warn"))),
-        textContent: f.revoked ? "revoked" : (f.offline ? "offline" : (f.online ? "online" : "stale"))
+        textContent: f.revoked ? t("st_revoked") : (f.offline ? t("st_offline") : (f.online ? t("st_online") : t("st_stale")))
       });
       var flags = [];
       if (f.force_rotate) { flags.push("force_rotate"); }
@@ -964,8 +1393,8 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
         el("td", { className: "mono", textContent: f.cert_not_after ? f.cert_not_after.slice(0, 10) : "-" }),
         el("td", {}, f.rollback_reason ? el("span", { className: "pill err", textContent: flags.join(" | ") }) : el("span", { className: "muted", textContent: flags.join(" | ") || "-" })),
         el("td", {}, el("div", { className: "row-flex" }, [
-          el("button", { type: "button", className: "sm", textContent: "YAML", onclick: function() { openCompiledModal(f.node_id); } }),
-          el("button", { type: "button", className: "sm", textContent: "Rotate", onclick: function() { forceRotateNode(f.node_id); } })
+          el("button", { type: "button", className: "sm", textContent: t("btn_yaml_short"), onclick: function() { openCompiledModal(f.node_id); } }),
+          el("button", { type: "button", className: "sm", textContent: t("btn_rotate_short"), onclick: function() { forceRotateNode(f.node_id); } })
         ]))
       ]));
     });
@@ -1001,7 +1430,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
         el("td", { textContent: n.dc || "-" }),
         el("td", { className: "mono", textContent: flags.join(", ") || "-" }),
         el("td", {}, el("button", {
-          type: "button", className: "sm", textContent: "Edit",
+          type: "button", className: "sm", textContent: t("btn_edit"),
           onclick: function() { openNodeDrawer(idx); }
         }))
       ]));
@@ -1012,11 +1441,11 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     u = u || { name: "", host: "", port: 4242, mark: "" };
     var wrap = document.getElementById("uplinks-container");
     var row = el("div", { className: "row-flex uplink-row", style: "margin-bottom:6px;" }, [
-      el("input", { type: "text", placeholder: "name", className: "ul-name", value: u.name || "", style: "width:110px;" }),
-      el("input", { type: "text", placeholder: "host (0.0.0.0)", className: "ul-host", value: u.host || "", style: "width:140px;" }),
-      el("input", { type: "number", placeholder: "port", className: "ul-port", value: u.port || "", style: "width:90px;" }),
-      el("input", { type: "text", placeholder: "mark (0x11)", className: "ul-mark", value: u.mark || "", style: "width:110px;" }),
-      el("button", { type: "button", className: "danger sm", textContent: "Remove", onclick: function() { row.remove(); } })
+      el("input", { type: "text", placeholder: t("ul_name_ph"), className: "ul-name", value: u.name || "", style: "width:110px;" }),
+      el("input", { type: "text", placeholder: t("ul_host_ph"), className: "ul-host", value: u.host || "", style: "width:140px;" }),
+      el("input", { type: "number", placeholder: t("ul_port_ph"), className: "ul-port", value: u.port || "", style: "width:90px;" }),
+      el("input", { type: "text", placeholder: t("ul_mark_ph"), className: "ul-mark", value: u.mark || "", style: "width:110px;" }),
+      el("button", { type: "button", className: "danger sm", textContent: t("btn_remove"), onclick: function() { row.remove(); } })
     ]);
     wrap.appendChild(row);
   }
@@ -1030,7 +1459,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     var drawer = document.getElementById("node-drawer");
     drawer.style.display = "block";
     var n = idx >= 0 ? state.draft.nodes[idx] : { id: "", name: "", vpn_ip: "" };
-    document.getElementById("node-drawer-title").textContent = idx >= 0 ? ("Edit Node: " + n.id) : "Add New Node";
+    document.getElementById("node-drawer-title").textContent = idx >= 0 ? t("drawer_edit", { id: n.id }) : t("drawer_add");
 
     var profs = [];
     if (n.profile) { profs.push(n.profile); }
@@ -1073,7 +1502,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     var name = document.getElementById("nf-name").value.trim();
     var vpnIP = document.getElementById("nf-vpn-ip").value.trim();
     if (!id || !name || !vpnIP) {
-      showToast("err", "Node ID, Name, and VPN IP are required.");
+      showToast("err", t("toast_node_req"));
       return;
     }
 
@@ -1175,11 +1604,16 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     }
     syncDraftToYAML();
     renderAll();
-    showToast("ok", "Saved node " + id + " to draft. Click Validate & Publish to apply.");
+    showToast("ok", t("toast_node_saved", { id: id }));
   }
 
   function renderPoliciesTab() {
     if (!state.draft) { return; }
+
+    var savedTextareas = {};
+    document.querySelectorAll("#tab-policies textarea[data-draft-key]").forEach(function(ta) {
+      savedTextareas[ta.getAttribute("data-draft-key")] = ta.value;
+    });
 
     var egWrap = document.getElementById("eg-editor");
     egWrap.replaceChildren();
@@ -1190,19 +1624,19 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
         el("div", { className: "row-flex" }, [
           el("strong", { className: "mono", textContent: name }),
           el("span", { className: "spacer" }),
-          el("button", { type: "button", className: "danger sm", textContent: "Delete", onclick: function() {
+          el("button", { type: "button", className: "danger sm", textContent: t("btn_delete"), onclick: function() {
             delete state.draft.exit_groups[name]; syncDraftToYAML(); renderPoliciesTab();
           }})
         ]),
         el("div", { className: "form-grid", style: "margin-top:6px;" }, [
           el("div", { className: "field" }, [
-            el("label", { textContent: "Label" }),
+            el("label", { textContent: t("lbl_label") }),
             el("input", { type: "text", value: g.label || "", onchange: function(e) {
               g.label = e.target.value.trim(); syncDraftToYAML();
             }})
           ]),
           el("div", { className: "field" }, [
-            el("label", { textContent: "Exits (comma-separated)" }),
+            el("label", { textContent: t("lbl_exits") }),
             el("input", { type: "text", value: (g.exits || []).join(", "), onchange: function(e) {
               g.exits = splitCSV(e.target.value); syncDraftToYAML();
             }})
@@ -1216,11 +1650,11 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     drWrap.replaceChildren();
     (state.draft.domain_routes || []).forEach(function(dr, i) {
       drWrap.appendChild(el("div", { className: "dr-row" }, [
-        el("input", { type: "text", value: dr.pattern || "", placeholder: "pattern", onchange: function(e) {
+        el("input", { type: "text", value: dr.pattern || "", placeholder: t("dr_pattern_ph"), onchange: function(e) {
           dr.pattern = e.target.value.trim(); syncDraftToYAML();
         }}),
         el("select", { onchange: function(e) { dr.action = e.target.value; syncDraftToYAML(); } }, [
-          el("option", { value: "", textContent: "(route)", selected: !dr.action }),
+          el("option", { value: "", textContent: t("dr_route_opt"), selected: !dr.action }),
           el("option", { value: "direct", textContent: "direct", selected: dr.action === "direct" })
         ]),
         el("input", { type: "text", value: dr.exit_group || "", placeholder: "exit_group", onchange: function(e) {
@@ -1240,16 +1674,21 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     var fws = state.draft.firewall_policies || {};
     Object.keys(fws).sort().forEach(function(name) {
       var fp = fws[name];
-      var jsonArea = el("textarea", { className: "mono", style: "width:100%; min-height:95px; margin-top:6px;", value: JSON.stringify(fp, null, 2) });
+      var dKey = "fw:" + name;
+      var jsonArea = el("textarea", {
+        className: "mono", "data-draft-key": dKey,
+        style: "width:100%; min-height:95px; margin-top:6px;",
+        value: savedTextareas[dKey] !== undefined ? savedTextareas[dKey] : JSON.stringify(fp, null, 2)
+      });
       fwWrap.appendChild(el("div", { className: "drawer", style: "margin-top:8px; padding:10px;" }, [
         el("div", { className: "row-flex" }, [
           el("strong", { className: "mono", textContent: name }),
           el("span", { className: "spacer" }),
-          el("button", { type: "button", className: "sm", textContent: "Apply", onclick: function() {
-            try { state.draft.firewall_policies[name] = JSON.parse(jsonArea.value); syncDraftToYAML(); showToast("ok", "Updated policy " + name); }
-            catch (err) { showToast("err", "Invalid JSON for " + name + ": " + err.message); }
+          el("button", { type: "button", className: "sm", textContent: t("btn_apply"), onclick: function() {
+            try { state.draft.firewall_policies[name] = JSON.parse(jsonArea.value); syncDraftToYAML(); showToast("ok", t("toast_pol_updated", { name: name })); }
+            catch (err) { showToast("err", t("toast_pol_json_err", { name: name, msg: err.message })); }
           }}),
-          el("button", { type: "button", className: "danger sm", textContent: "Delete", onclick: function() {
+          el("button", { type: "button", className: "danger sm", textContent: t("btn_delete"), onclick: function() {
             delete state.draft.firewall_policies[name]; syncDraftToYAML(); renderPoliciesTab();
           }})
         ]),
@@ -1261,10 +1700,10 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     pmtuWrap.replaceChildren();
     (state.draft.pair_mtu || []).forEach(function(pm, i) {
       pmtuWrap.appendChild(el("div", { className: "row-flex", style: "margin-bottom:6px;" }, [
-        el("input", { type: "text", value: (pm.nodes && pm.nodes[0]) || "", placeholder: "node A", style: "width:110px;", onchange: function(e) {
+        el("input", { type: "text", value: (pm.nodes && pm.nodes[0]) || "", placeholder: t("pmtu_node_a_ph"), style: "width:110px;", onchange: function(e) {
           pm.nodes = [e.target.value.trim(), (pm.nodes && pm.nodes[1]) || ""]; syncDraftToYAML(); renderGraph();
         }}),
-        el("input", { type: "text", value: (pm.nodes && pm.nodes[1]) || "", placeholder: "node B", style: "width:110px;", onchange: function(e) {
+        el("input", { type: "text", value: (pm.nodes && pm.nodes[1]) || "", placeholder: t("pmtu_node_b_ph"), style: "width:110px;", onchange: function(e) {
           pm.nodes = [(pm.nodes && pm.nodes[0]) || "", e.target.value.trim()]; syncDraftToYAML(); renderGraph();
         }}),
         el("input", { type: "number", value: pm.mtu || 1260, style: "width:85px;", onchange: function(e) {
@@ -1280,7 +1719,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     chWrap.replaceChildren();
     (state.draft.relay_chains || []).forEach(function(ch, i) {
       chWrap.appendChild(el("div", { className: "row-flex", style: "margin-bottom:6px;" }, [
-        el("input", { type: "text", value: ch.join(", "), placeholder: "node1, node2", style: "flex:1;", onchange: function(e) {
+        el("input", { type: "text", value: ch.join(", "), placeholder: t("chain_ph"), style: "flex:1;", onchange: function(e) {
           state.draft.relay_chains[i] = splitCSV(e.target.value); syncDraftToYAML(); renderGraph();
         }}),
         el("button", { type: "button", className: "danger sm", textContent: "x", onclick: function() {
@@ -1293,16 +1732,21 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     prWrap.replaceChildren();
     var prs = state.draft.proxy_routers || {};
     Object.keys(prs).sort().forEach(function(name) {
-      var prArea = el("textarea", { className: "mono", style: "width:100%; min-height:110px; margin-top:6px;", value: JSON.stringify(prs[name], null, 2) });
+      var dKey = "pr:" + name;
+      var prArea = el("textarea", {
+        className: "mono", "data-draft-key": dKey,
+        style: "width:100%; min-height:110px; margin-top:6px;",
+        value: savedTextareas[dKey] !== undefined ? savedTextareas[dKey] : JSON.stringify(prs[name], null, 2)
+      });
       prWrap.appendChild(el("div", { className: "drawer", style: "margin-top:8px; padding:10px;" }, [
         el("div", { className: "row-flex" }, [
           el("strong", { className: "mono", textContent: name }),
           el("span", { className: "spacer" }),
-          el("button", { type: "button", className: "sm", textContent: "Apply", onclick: function() {
-            try { state.draft.proxy_routers[name] = JSON.parse(prArea.value); syncDraftToYAML(); showToast("ok", "Updated proxy_router " + name); }
-            catch (err) { showToast("err", "Invalid JSON: " + err.message); }
+          el("button", { type: "button", className: "sm", textContent: t("btn_apply"), onclick: function() {
+            try { state.draft.proxy_routers[name] = JSON.parse(prArea.value); syncDraftToYAML(); showToast("ok", t("toast_pr_updated", { name: name })); }
+            catch (err) { showToast("err", t("toast_json_err", { msg: err.message })); }
           }}),
-          el("button", { type: "button", className: "danger sm", textContent: "Delete", onclick: function() {
+          el("button", { type: "button", className: "danger sm", textContent: t("btn_delete"), onclick: function() {
             delete state.draft.proxy_routers[name]; syncDraftToYAML(); renderPoliciesTab();
           }})
         ]),
@@ -1314,16 +1758,21 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     profWrap.replaceChildren();
     var profs = state.draft.profiles || {};
     Object.keys(profs).sort().forEach(function(name) {
-      var profArea = el("textarea", { className: "mono", style: "width:100%; min-height:105px; margin-top:6px;", value: JSON.stringify(profs[name], null, 2) });
+      var dKey = "prof:" + name;
+      var profArea = el("textarea", {
+        className: "mono", "data-draft-key": dKey,
+        style: "width:100%; min-height:105px; margin-top:6px;",
+        value: savedTextareas[dKey] !== undefined ? savedTextareas[dKey] : JSON.stringify(profs[name], null, 2)
+      });
       profWrap.appendChild(el("div", { className: "drawer", style: "margin-top:8px; padding:10px;" }, [
         el("div", { className: "row-flex" }, [
           el("strong", { className: "mono", textContent: name }),
           el("span", { className: "spacer" }),
-          el("button", { type: "button", className: "sm", textContent: "Apply", onclick: function() {
-            try { state.draft.profiles[name] = JSON.parse(profArea.value); syncDraftToYAML(); renderAll(); showToast("ok", "Updated profile " + name); }
-            catch (err) { showToast("err", "Invalid JSON: " + err.message); }
+          el("button", { type: "button", className: "sm", textContent: t("btn_apply"), onclick: function() {
+            try { state.draft.profiles[name] = JSON.parse(profArea.value); syncDraftToYAML(); renderAll(); showToast("ok", t("toast_prof_updated", { name: name })); }
+            catch (err) { showToast("err", t("toast_json_err", { msg: err.message })); }
           }}),
-          el("button", { type: "button", className: "danger sm", textContent: "Delete", onclick: function() {
+          el("button", { type: "button", className: "danger sm", textContent: t("btn_delete"), onclick: function() {
             delete state.draft.profiles[name]; syncDraftToYAML(); renderAll();
           }})
         ]),
@@ -1341,26 +1790,28 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
         el("td", { className: "mono", textContent: h.mod_time ? h.mod_time.slice(0, 19).replace("T", " ") : "-" }),
         el("td", { className: "mono", textContent: h.size + " B" }),
         el("td", {}, el("div", { className: "row-flex" }, [
-          el("button", { type: "button", className: "sm", textContent: "Load", onclick: function() { loadRevisionIntoDraft(h.rev); } }),
-          el("button", { type: "button", className: "danger sm", textContent: "Rollback", onclick: function() { rollbackRevision(h.rev); } })
+          el("button", { type: "button", className: "sm", textContent: t("btn_load"), onclick: function() { loadRevisionIntoDraft(h.rev); } }),
+          el("button", { type: "button", className: "danger sm", textContent: t("btn_rollback"), onclick: function() { rollbackRevision(h.rev); } })
         ]))
       ]));
     });
   }
 
   function renderDiffResult(res) {
+    state.lastDiffResult = res || null;
     var out = document.getElementById("diff-output");
     var badge = document.getElementById("diff-rev-badge");
     out.replaceChildren();
     if (!res) {
       badge.textContent = "-";
       badge.className = "pill";
+      out.textContent = t("diff_idle");
       return;
     }
     if (!res.valid) {
-      badge.textContent = "Invalid";
+      badge.textContent = t("diff_invalid");
       badge.className = "pill err";
-      (res.errors || ["Validation failed"]).forEach(function(msg) {
+      (res.errors || [t("diff_val_failed")]).forEach(function(msg) {
         out.appendChild(el("div", { className: "alert err", textContent: msg }));
       });
       return;
@@ -1371,8 +1822,8 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 
     var affected = res.affected_nodes || [];
     out.appendChild(el("div", { className: "row-flex", style: "margin-bottom:8px;" }, [
-      el("span", { className: "pill ok", textContent: "Valid" }),
-      el("span", { className: "pill accent", textContent: "Affected nodes: " + (affected.length ? affected.join(", ") : "none") })
+      el("span", { className: "pill ok", textContent: t("diff_valid") }),
+      el("span", { className: "pill accent", textContent: t("diff_affected", { list: affected.length ? affected.join(", ") : t("diff_none") }) })
     ]));
 
     var flags = [];
@@ -1389,7 +1840,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     if (diff.changed_pair_mtu) { flags.push("pair_mtu"); }
     if (diff.changed_relay_chains) { flags.push("relay_chains"); }
     if (flags.length) {
-      out.appendChild(el("div", { className: "muted mono", style: "margin-bottom:8px; font-size:11.5px;", textContent: "Changed: " + flags.join(" | ") }));
+      out.appendChild(el("div", { className: "muted mono", style: "margin-bottom:8px; font-size:11.5px;", textContent: t("diff_changed", { flags: flags.join(" | ") }) }));
     }
 
     var nodeDiffs = diff.node_yaml_diffs || {};
@@ -1455,7 +1906,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
       renderAll();
     }).catch(function(err) {
       if (err.status !== 401) {
-        showToast("err", "Failed to load control plane data: " + err.message);
+        showToast("err", t("toast_load_err", { msg: err.message }));
       }
     });
   }
@@ -1483,7 +1934,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
       }
       return res;
     }).catch(function(err) {
-      showToast("err", "Validation request failed: " + err.message);
+      showToast("err", t("toast_val_err", { msg: err.message }));
     });
   }
 
@@ -1494,11 +1945,11 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
       method: "PUT",
       body: JSON.stringify(payload)
     }).then(function(res) {
-      showToast("ok", "Published rev #" + res.rev + " (" + ((res.affected_nodes || []).length) + " affected nodes)");
+      showToast("ok", t("toast_published", { rev: res.rev, n: (res.affected_nodes || []).length }));
       renderDiffResult({ valid: true, diff: res.diff, affected_nodes: res.affected_nodes });
       return loadAll();
     }).catch(function(err) {
-      showToast("err", "Publish failed: " + err.message);
+      showToast("err", t("toast_pub_err", { msg: err.message }));
     });
   }
 
@@ -1510,14 +1961,14 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     }).then(function(res) {
       renderDiffResult(res);
       if (!res.valid || !res.topology) {
-        showToast("err", "YAML has validation errors; see Diff Preview.");
+        showToast("err", t("toast_yaml_errs"));
         return;
       }
       state.draft = res.topology;
       state.yamlDirty = false;
       state.draftDirty = true;
       renderAll();
-      showToast("ok", "Synced raw YAML into visual draft.");
+      showToast("ok", t("toast_yaml_synced"));
     }).catch(function(err) {
       showToast("err", err.message);
     });
@@ -1531,33 +1982,34 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
       state.draftDirty = true;
       document.getElementById("raw-yaml-editor").value = state.rawYAML;
       renderAll();
-      showToast("warn", "Loaded rev #" + rev + " into draft (not yet published).");
+      showToast("warn", t("toast_rev_loaded", { rev: rev }));
     }).catch(function(err) { showToast("err", err.message); });
   }
 
   function rollbackRevision(rev) {
-    if (!window.confirm("Roll back active topology to historical rev #" + rev + "? This publishes a new monotonic revision.")) {
+    if (!window.confirm(t("confirm_rollback", { rev: rev }))) {
       return;
     }
     apiFetch("/api/cp/rollback/" + rev, { method: "POST" }).then(function(res) {
-      showToast("ok", "Rolled back to rev #" + res.rolled_back_to + " as new rev #" + res.rev);
+      showToast("ok", t("toast_rolled_back", { old: res.rolled_back_to, new: res.rev }));
       return loadAll();
-    }).catch(function(err) { showToast("err", "Rollback failed: " + err.message); });
+    }).catch(function(err) { showToast("err", t("toast_rollback_err", { msg: err.message })); });
   }
 
   function openCompiledModal(nodeID) {
     apiFetch("/api/cp/nodes/" + encodeURIComponent(nodeID) + "/compile").then(function(res) {
-      document.getElementById("modal-title").textContent = "Compiled YAML: " + res.node_id + " (rev #" + res.rev + ")";
+      state.modalMeta = { nodeID: res.node_id, rev: res.rev };
+      document.getElementById("modal-title").textContent = t("modal_title_fmt", { id: res.node_id, rev: res.rev });
       document.getElementById("modal-pre").textContent = res.yaml || "";
       document.getElementById("modal-backdrop").classList.add("open");
-    }).catch(function(err) { showToast("err", "Compile failed: " + err.message); });
+    }).catch(function(err) { showToast("err", t("toast_compile_err", { msg: err.message })); });
   }
 
   function forceRotateNode(nodeID) {
     apiFetch("/api/cp/nodes/" + encodeURIComponent(nodeID) + "/force-rotate", { method: "POST" }).then(function() {
-      showToast("ok", "Scheduled forced cert rotation for " + nodeID);
+      showToast("ok", t("toast_rotate_ok", { id: nodeID }));
       return loadAll();
-    }).catch(function(err) { showToast("err", "Force rotate failed: " + err.message); });
+    }).catch(function(err) { showToast("err", t("toast_rotate_err", { msg: err.message })); });
   }
 
   function switchTab(name) {
@@ -1572,6 +2024,11 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 
   document.querySelectorAll(".tab-btn").forEach(function(btn) {
     btn.addEventListener("click", function() { switchTab(btn.getAttribute("data-tab")); });
+  });
+
+  document.getElementById("lang-seg").addEventListener("click", function(e) {
+    var btn = e.target.closest("button[data-lang]");
+    if (btn) { applyLang(btn.getAttribute("data-lang"), true); }
   });
 
   document.getElementById("btn-refresh").addEventListener("click", loadAll);
@@ -1590,7 +2047,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
   });
   document.getElementById("btn-clear-token").addEventListener("click", function() {
     sessionStorage.removeItem("dabula_admin_token");
-    updateTokenBanner("Admin token cleared.");
+    updateTokenBanner("token_msg_cleared");
   });
 
   document.getElementById("node-search").addEventListener("input", renderNodesTable);
@@ -1606,7 +2063,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     document.getElementById("node-drawer").style.display = "none";
     syncDraftToYAML();
     renderAll();
-    if (removed[0]) { showToast("warn", "Removed " + removed[0].id + " from draft."); }
+    if (removed[0]) { showToast("warn", t("toast_removed_node", { id: removed[0].id })); }
   });
   document.getElementById("btn-node-preview-yaml").addEventListener("click", function() {
     var id = document.getElementById("nf-id").value.trim();
@@ -1627,7 +2084,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
       state.rawYAML = txt;
       state.yamlDirty = true;
       updateHeader();
-      showToast("ok", "Loaded " + file.name + " into YAML editor.");
+      showToast("ok", t("toast_loaded_file", { name: file.name }));
     });
   });
 
@@ -1642,7 +2099,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
   });
 
   document.getElementById("btn-add-eg").addEventListener("click", function() {
-    var name = window.prompt("New Exit Group name:");
+    var name = window.prompt(t("prompt_eg"));
     if (!name || !state.draft) { return; }
     state.draft.exit_groups = state.draft.exit_groups || {};
     state.draft.exit_groups[name.trim()] = { label: name.trim(), exits: [] };
@@ -1655,7 +2112,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     syncDraftToYAML(); renderPoliciesTab();
   });
   document.getElementById("btn-add-fw").addEventListener("click", function() {
-    var name = window.prompt("New Firewall Policy name:");
+    var name = window.prompt(t("prompt_fw"));
     if (!name || !state.draft) { return; }
     state.draft.firewall_policies = state.draft.firewall_policies || {};
     state.draft.firewall_policies[name.trim()] = { inbound_action: "drop", outbound_action: "drop", inbound: [], outbound: [] };
@@ -1674,14 +2131,14 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     syncDraftToYAML(); renderPoliciesTab();
   });
   document.getElementById("btn-add-pr").addEventListener("click", function() {
-    var name = window.prompt("New Proxy Router profile name:");
+    var name = window.prompt(t("prompt_pr"));
     if (!name || !state.draft) { return; }
     state.draft.proxy_routers = state.draft.proxy_routers || {};
     state.draft.proxy_routers[name.trim()] = { max_conns: 1024, pools: {}, listeners: [] };
     syncDraftToYAML(); renderPoliciesTab();
   });
   document.getElementById("btn-add-prof").addEventListener("click", function() {
-    var name = window.prompt("New Node Profile name:");
+    var name = window.prompt(t("prompt_prof"));
     if (!name || !state.draft) { return; }
     state.draft.profiles = state.draft.profiles || {};
     state.draft.profiles[name.trim()] = { role: "server" };
@@ -1689,6 +2146,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
   });
 
   document.getElementById("btn-modal-close").addEventListener("click", function() {
+    state.modalMeta = null;
     document.getElementById("modal-backdrop").classList.remove("open");
   });
   document.getElementById("btn-modal-copy").addEventListener("click", function() {
@@ -1696,6 +2154,7 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
     if (navigator.clipboard) { navigator.clipboard.writeText(txt); }
   });
 
+  applyLang(detectLang(), false);
   loadAll();
 })();
 </script>
