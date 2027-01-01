@@ -17,8 +17,7 @@ import (
 )
 
 const (
-	defaultVpnPanelListen   = "127.0.0.1:4288"
-	defaultVpnPanelStateDir = "/var/run/nebula-vpn-panel"
+	defaultVpnPanelListen = "127.0.0.1:4288"
 )
 
 var (
@@ -50,7 +49,7 @@ func defaultVpnPanelConfig() vpnPanelConfig {
 		Enabled:     false,
 		AlwaysOn:    false,
 		Listen:      defaultVpnPanelListen,
-		StateDir:    defaultVpnPanelStateDir,
+		StateDir:    defaultVpnPanelStateDir(),
 		DNS:         dns,
 		BypassCIDRs: bypass,
 	}

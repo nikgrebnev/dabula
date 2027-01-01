@@ -2772,7 +2772,7 @@ func vpnPanelDesiredPath(stateDir string) string {
 
 func resolvedVpnPanelStateDir(stateDir string) string {
 	if strings.TrimSpace(stateDir) == "" {
-		return defaultVpnPanelStateDir
+		return defaultVpnPanelStateDir()
 	}
 	return stateDir
 }
@@ -2852,7 +2852,7 @@ func (p *vpnPanel) hasPersistedAlwaysOnKillswitch(stateDir string) bool {
 
 func saveVpnPanelDesiredState(stateDir string, ds vpnPanelDesiredState) error {
 	if strings.TrimSpace(stateDir) == "" {
-		stateDir = defaultVpnPanelStateDir
+		stateDir = defaultVpnPanelStateDir()
 	}
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return fmt.Errorf("create state_dir %q: %w", stateDir, err)
@@ -3184,7 +3184,7 @@ func restoreVpnPanelStateWithDriver(l *slog.Logger, stateDir string, driver vpnO
 		l = slog.Default()
 	}
 	if strings.TrimSpace(stateDir) == "" {
-		stateDir = defaultVpnPanelStateDir
+		stateDir = defaultVpnPanelStateDir()
 	}
 	if driver == nil {
 		driver = newVpnOSDriver(l, stateDir)

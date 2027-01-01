@@ -103,7 +103,7 @@ func newVpnOSDriver(l *slog.Logger, stateDir string) vpnOSDriver {
 		l = slog.Default()
 	}
 	if stateDir == "" {
-		stateDir = defaultVpnPanelStateDir
+		stateDir = defaultVpnPanelStateDir()
 	}
 	return &darwinVpnOSDriver{
 		l:        l,

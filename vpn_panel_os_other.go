@@ -1,4 +1,4 @@
-//go:build !darwin && !android
+//go:build !darwin && !android && !linux && !(windows && (amd64 || arm64))
 
 package nebula
 
