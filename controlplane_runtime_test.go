@@ -812,6 +812,127 @@ func TestControlPlaneRuntimeLiveServerSyncAndMeshDNS(t *testing.T) {
 	_ = rand.Reader
 }
 
+func TestCollectReferencedRouteSetAssetsNilSafety(t *testing.T) {
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("nil interface and zero-value fields", func(t *testing.T) {
+		assert.Nil(t, collectReferencedRouteSetAssets(nil))
+		assert.Nil(t, collectReferencedRouteSetAssets(&Interface{}))
+		assert.Nil(t, collectReferencedRouteSetAssets(&Interface{proxyRouter: &proxyRouter{}}))
+	})
+
+	t.Run("idle exitClient returning nil Status does not panic", func(t *testing.T) {
+		idleEC, err := newExitClient(exitClientOptions{Logger: discard})
+		require.NoError(t, err)
+		defer func() { _ = idleEC.Close() }()
+		require.Nil(t, idleEC.Status(time.Now()))
+
+		pr := &proxyRouter{}
+		pr.policy.Store(&proxyRouterPolicy{})
+
+		assert.Nil(t, collectReferencedRouteSetAssets(&Interface{
+			exitClient:  idleEC,
+			proxyRouter: pr,
+		}))
+	})
+
+	t.Run("collects sorted deduplicated assets from exitClient and proxyRouter", func(t *testing.T) {
+		ec, err := newExitClient(exitClientOptions{
+			Logger: discard,
+			Config: ExitClientConfig{
+				RouteSets: []ExitRouteSetConfig{
+					{Name: "rs-ru", Type: "cidr", Asset: "ru-cidr", Action: "direct"},
+					{Name: "rs-dup", Type: "cidr", Asset: "shared-asset", Action: "direct"},
+				},
+			},
+		})
+		require.NoError(t, err)
+		defer func() { _ = ec.Close() }()
+
+		pr := &proxyRouter{}
+		pr.policy.Store(&proxyRouterPolicy{
+			routeSets: map[string]proxyRouterRouteSetConfig{
+				"yt":  {Name: "yt", Type: "domain", Asset: "youtube-domains"},
+				"dup": {Name: "dup", Type: "cidr", Asset: "shared-asset"},
+			},
+		})
+
+		got := collectReferencedRouteSetAssets(&Interface{
+			exitClient:  ec,
+			proxyRouter: pr,
+		})
+		assert.Equal(t, []string{"ru-cidr", "shared-asset", "youtube-domains"}, got)
+	})
+}
+
+func TestBuildSyncAndRenewalAgentsIdleExitClientReconcileRouteSets(t *testing.T) {
+	dir := t.TempDir()
+	cpPub, _, err := controlplane.GenerateSigningKeyPair()
+	require.NoError(t, err)
+
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+	blobStore, err := controlplane.NewRouteSetBlobStore(filepath.Join(dir, "blobs"))
+	require.NoError(t, err)
+	defer func() { _ = blobStore.Close() }()
+
+	idleEC, err := newExitClient(exitClientOptions{Logger: discard})
+	require.NoError(t, err)
+	defer func() { _ = idleEC.Close() }()
+	require.Nil(t, idleEC.Status(time.Now()))
+
+	ifce := &Interface{
+		exitClient:  idleEC,
+		proxyRouter: &proxyRouter{},
+	}
+	ctrl := &Control{
+		routeSetBlobStore: blobStore,
+		routeSetOwnerID:   "main/c3d4",
+	}
+
+	c := config.NewC(discard)
+	require.NoError(t, c.LoadString(`
+listen:
+  host: 127.0.0.1
+  port: 0
+`))
+
+	syncCfg := SyncAgentRuntimeConfig{
+		Enabled:            true,
+		ControlPlaneURL:    "http://127.0.0.1:1",
+		NetworkID:          "main",
+		NodeID:             "c3d4",
+		ControlPlanePubKey: cpPub,
+		ConfigPath:         filepath.Join(dir, "config.yml"),
+		StateDir:           dir,
+		PollInterval:       time.Hour,
+		RollbackTimeout:    45 * time.Second,
+	}
+
+	agent, _, httpClient, err := buildSyncAndRenewalAgents(discard, c, ifce, nil, syncCfg, "test-build", ctrl)
+	require.NoError(t, err)
+	defer func() {
+		_ = agent.Close()
+		httpClient.CloseIdleConnections()
+	}()
+
+	// Reproduces the exact c3d4 crash path: SyncAgent.Start() -> ReconcileRouteSetsOnce() ->
+	// ReferencedAssets() -> collectReferencedRouteSetAssets(ifce) when exit_client is unconfigured.
+	require.NoError(t, agent.ReconcileRouteSetsOnce(context.Background()))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	require.NoError(t, agent.Start(ctx))
+
+	// Nil interface & nil ctrl must also remain safe when callbacks run.
+	agentNilCtrl, _, httpClient2, err := buildSyncAndRenewalAgents(nil, c, nil, nil, syncCfg, "test-build", nil)
+	require.NoError(t, err)
+	defer func() {
+		_ = agentNilCtrl.Close()
+		httpClient2.CloseIdleConnections()
+	}()
+	require.NoError(t, agentNilCtrl.ReconcileRouteSetsOnce(context.Background()))
+}
+
 func indentBlock(s string, spaces int) string {
 	pad := ""
 	for range spaces {

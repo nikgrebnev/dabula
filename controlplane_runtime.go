@@ -1200,7 +1200,9 @@ func buildSyncAndRenewalAgents(
 			return nil, nil, nil, err
 		}
 		onForceRotate = func(context.Context) {
-			renewalAgent.TriggerForceRotate()
+			if renewalAgent != nil {
+				renewalAgent.TriggerForceRotate()
+			}
 		}
 	}
 
@@ -1238,8 +1240,12 @@ func buildSyncAndRenewalAgents(
 	agentCfg.HotApply = buildSyncHotApplyWithTrigger(l, c, ifce, meshDNS, triggerAssets)
 	agentCfg.ConnectivityProbe = buildSyncConnectivityProbe(httpClient, syncCfg.ControlPlaneURL, syncCfg.NodeID)
 	agentCfg.OnRestartRequired = func(_ context.Context, cfgPath, reason string) error {
-		l.Warn("SyncAgent requires process restart to apply structural change", "config", cfgPath, "reason", reason)
-		go ctrl.Stop()
+		if l != nil {
+			l.Warn("SyncAgent requires process restart to apply structural change", "config", cfgPath, "reason", reason)
+		}
+		if ctrl != nil {
+			go ctrl.Stop()
+		}
 		return controlplane.ErrRestartInitiated
 	}
 	agentCfg.CertNotAfter = func() time.Time {
@@ -1247,10 +1253,14 @@ func buildSyncAndRenewalAgents(
 	}
 	agentCfg.OnForceRotate = onForceRotate
 	agentCfg.OnRollback = func(rev uint64, reason string) {
-		l.Error("SyncAgent rolled back structural config change", "rev", rev, "reason", reason)
+		if l != nil {
+			l.Error("SyncAgent rolled back structural config change", "rev", rev, "reason", reason)
+		}
 	}
 	agentCfg.OnError = func(err error) {
-		l.Warn("SyncAgent poll error", "error", err)
+		if l != nil {
+			l.Warn("SyncAgent poll error", "error", err)
+		}
 	}
 
 	syncAgent, err := controlplane.NewSyncAgent(agentCfg)
@@ -1834,10 +1844,11 @@ func collectReferencedRouteSetAssets(ifce *Interface) []string {
 	}
 	seen := make(map[string]struct{})
 	if ifce.exitClient != nil {
-		st := ifce.exitClient.Status(time.Now())
-		for _, rs := range st.RouteSets {
-			if asset := strings.TrimSpace(rs.Asset); asset != "" {
-				seen[asset] = struct{}{}
+		if st := ifce.exitClient.Status(time.Now()); st != nil {
+			for _, rs := range st.RouteSets {
+				if asset := strings.TrimSpace(rs.Asset); asset != "" {
+					seen[asset] = struct{}{}
+				}
 			}
 		}
 	}
