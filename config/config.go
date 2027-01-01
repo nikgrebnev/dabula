@@ -25,6 +25,7 @@ type C struct {
 	pathMu      sync.RWMutex
 	path        string
 	files       []string
+	settingsMu  sync.RWMutex
 	Settings    map[string]any
 	oldSettings map[string]any
 	callbacks   []func(*C, *Reload)
@@ -116,6 +117,8 @@ func (c *C) reloadCallbacks() []func(*C, *Reload) {
 
 // InitialLoad returns true if this is the first load of the config, and ReloadConfig has not been called yet.
 func (c *C) InitialLoad() bool {
+	c.settingsMu.RLock()
+	defer c.settingsMu.RUnlock()
 	return c.oldSettings == nil
 }
 
@@ -140,7 +143,12 @@ func (c *C) Render(keys ...string) string {
 // It's important to note that this is very rudimentary and susceptible to configuration ordering issues indicating
 // there is change when there actually wasn't any.
 func (c *C) HasChanged(k string) bool {
-	if c.oldSettings == nil {
+	c.settingsMu.RLock()
+	settings := c.Settings
+	oldSettings := c.oldSettings
+	c.settingsMu.RUnlock()
+
+	if oldSettings == nil {
 		return false
 	}
 
@@ -150,12 +158,12 @@ func (c *C) HasChanged(k string) bool {
 	)
 
 	if k == "" {
-		nv = c.Settings
-		ov = c.oldSettings
+		nv = settings
+		ov = oldSettings
 		k = "all settings"
 	} else {
-		nv = c.get(k, c.Settings)
-		ov = c.get(k, c.oldSettings)
+		nv = c.get(k, settings)
+		ov = c.get(k, oldSettings)
 	}
 
 	newVals, err := yaml.Marshal(nv)
@@ -208,8 +216,11 @@ func (c *C) ReloadConfig() ReloadResult {
 	c.reloadLock.Lock()
 	defer c.reloadLock.Unlock()
 
-	c.oldSettings = make(map[string]any)
-	maps.Copy(c.oldSettings, c.Settings)
+	c.settingsMu.Lock()
+	old := make(map[string]any, len(c.Settings))
+	maps.Copy(old, c.Settings)
+	c.oldSettings = old
+	c.settingsMu.Unlock()
 
 	path := c.Path()
 	if err := c.Load(path); err != nil {
@@ -225,8 +236,11 @@ func (c *C) ReloadConfigString(raw string) ReloadResult {
 	c.reloadLock.Lock()
 	defer c.reloadLock.Unlock()
 
-	c.oldSettings = make(map[string]any)
-	maps.Copy(c.oldSettings, c.Settings)
+	c.settingsMu.Lock()
+	old := make(map[string]any, len(c.Settings))
+	maps.Copy(old, c.Settings)
+	c.oldSettings = old
+	c.settingsMu.Unlock()
 
 	if err := c.LoadString(raw); err != nil {
 		c.l.Error("Error occurred while reloading config", "error", err)
@@ -380,11 +394,17 @@ func (c *C) GetDuration(k string, d time.Duration) time.Duration {
 }
 
 func (c *C) Get(k string) any {
-	return c.get(k, c.Settings)
+	c.settingsMu.RLock()
+	settings := c.Settings
+	c.settingsMu.RUnlock()
+	return c.get(k, settings)
 }
 
 func (c *C) IsSet(k string) bool {
-	return c.get(k, c.Settings) != nil
+	c.settingsMu.RLock()
+	settings := c.Settings
+	c.settingsMu.RUnlock()
+	return c.get(k, settings) != nil
 }
 
 func (c *C) get(k string, v any) any {
@@ -456,7 +476,9 @@ func (c *C) parseRaw(b []byte) error {
 		return err
 	}
 
+	c.settingsMu.Lock()
 	c.Settings = m
+	c.settingsMu.Unlock()
 	return nil
 }
 
@@ -484,7 +506,9 @@ func (c *C) parse() error {
 		}
 	}
 
+	c.settingsMu.Lock()
 	c.Settings = m
+	c.settingsMu.Unlock()
 	return nil
 }
 

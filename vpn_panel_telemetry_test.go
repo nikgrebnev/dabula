@@ -240,7 +240,10 @@ func TestVpnPanel_StatsAndTelemetry(t *testing.T) {
 	assert.Equal(t, uint64(7000), stats.Tunnel.RxBytes)
 	assert.Equal(t, uint64(4200), stats.Tunnel.TxBytes)
 	require.NotNil(t, stats.Direct)
-	assert.Equal(t, int64(1), stats.Direct.RxPackets)
+	assert.Equal(t, int64(1), stats.Direct.TxPackets)
+	assert.Greater(t, stats.Direct.TxBytes, int64(0))
+	assert.Equal(t, int64(0), stats.Direct.RxPackets)
+	assert.Equal(t, int64(0), stats.Direct.RxBytes)
 	require.Len(t, stats.RouteSets, 2)
 	assert.Equal(t, "local_direct", stats.RouteSets[0].Name)
 	assert.Equal(t, "direct", stats.RouteSets[0].Action)
@@ -470,4 +473,73 @@ vpn_panel:
 	relNoCfgRec := httptest.NewRecorder()
 	hNoCfg.ServeHTTP(relNoCfgRec, relNoCfgReq)
 	assert.Equal(t, http.StatusUnprocessableEntity, relNoCfgRec.Code)
+}
+
+func TestVpnPanel_ConcurrentReloadAndState(t *testing.T) {
+	l := logging.NewLogger(io.Discard)
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, "state")
+	cfgPath := filepath.Join(dir, "config.yml")
+
+	body := fmt.Sprintf(`
+tun:
+  dev: utun9
+listen:
+  so_mark: 42
+vpn_panel:
+  enabled: true
+  listen: 127.0.0.1:4288
+  state_dir: %s
+  dns:
+    - 1.1.1.1
+`, stateDir)
+	require.NoError(t, os.WriteFile(cfgPath, []byte(body), 0o600))
+
+	c := config.NewC(l)
+	require.NoError(t, c.Load(cfgPath))
+	c.RegisterReloadCallback(func(cfg *config.C, r *config.Reload) {
+		_ = cfg.GetString("tun.dev", "")
+		_ = cfg.GetInt("listen.so_mark", 0)
+		r.RestartRequiredIfChanged("vpn_panel.listen")
+	})
+
+	cfg := defaultVpnPanelConfig()
+	cfg.Enabled = true
+	cfg.Listen = "127.0.0.1:4288"
+	cfg.StateDir = stateDir
+	cfg.DNS = []netip.Addr{netip.MustParseAddr("1.1.1.1")}
+
+	ctrl := &Control{
+		f: &Interface{version: "0.4.3-p3", l: l},
+		l: l,
+	}
+	p, err := newVpnPanelFromConfig(context.Background(), l, c, ctrl, cfg, newMockVpnOSDriver())
+	require.NoError(t, err)
+	h := p.handler()
+
+	const iterations = 50
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			req := httptest.NewRequest(http.MethodPost, "/api/reload", nil)
+			req.Host = "127.0.0.1:4288"
+			req.Header.Set("X-Nebula-Token", p.csrfToken)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iterations; i++ {
+			req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+			req.Host = "127.0.0.1:4288"
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusOK, rec.Code)
+		}
+	}()
+	wg.Wait()
 }

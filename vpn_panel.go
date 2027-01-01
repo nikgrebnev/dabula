@@ -971,7 +971,13 @@ func (p *vpnPanel) serveStats(w http.ResponseWriter, r *http.Request) {
 	if p.ctrl != nil {
 		tunnel = p.ctrl.TrafficStats()
 		if df := p.ctrl.DirectForwarder(); df != nil {
-			direct = df.Status()
+			if st := df.Status(); st != nil {
+				copied := *st
+				// Normalize exitNat's TUN-side RX/TX to host perspective (tx = upload, rx = download) to match stats.tunnel.
+				copied.RxPackets, copied.TxPackets = st.TxPackets, st.RxPackets
+				copied.RxBytes, copied.TxBytes = st.TxBytes, st.RxBytes
+				direct = &copied
+			}
 		}
 		if p.ctrl.f != nil && !p.ctrl.f.createTime.IsZero() {
 			started = p.ctrl.f.createTime

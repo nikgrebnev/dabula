@@ -307,7 +307,7 @@ func failoverReasonDetail(h exitPeerHealth) string {
 const (
 	recentDecisionsCap       = 64
 	recentDecisionDedupSecs  = 2
-	recentDecisionCacheSize  = 128 // power of 2
+	recentDecisionCacheSize  = 1024 // power of 2
 	recentDecisionMaxTracked = 256
 )
 
@@ -668,7 +668,10 @@ func (ec *exitClient) RouteExplicitWithLen(fp *firewall.Packet, pktBytes uint64)
 					rs.stats.bytes.Add(pktBytes)
 				}
 				if nowUnix > 0 {
-					rs.stats.lastHitUnix.Store(uint64(nowUnix))
+					u := uint64(nowUnix)
+					if rs.stats.lastHitUnix.Load() != u {
+						rs.stats.lastHitUnix.Store(u)
+					}
 				}
 			}
 			switch rs.action {
