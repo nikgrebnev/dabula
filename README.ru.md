@@ -1,8 +1,19 @@
-**[English](README.md)** | **Русский** | **[Портал документации](https://nikgrebnev.github.io/dabula/?lang=ru)** | **[Интерактивный конструктор](https://nikgrebnev.github.io/dabula/constructor/?lang=ru)** | **[Для LLM (`llms.txt`)](llms.txt)**
+**[English](README.md)** | **Русский** | **[Клиенты](#десктопные-и-мобильные-клиенты)** | **[Документация (`docs/ru/`)](#карта-документации)** ([папка](docs/ru/)) | **[Портал документации](https://nikgrebnev.github.io/dabula/?lang=ru)** | **[Интерактивный конструктор](https://nikgrebnev.github.io/dabula/constructor/?lang=ru)** | **[Для LLM (`llms.txt`)](llms.txt)**
 
 # Dabula
 
 **Dabula** — проверенный в продакшене, отказоустойчивый форк [Slack Nebula](https://github.com/slackhq/nebula) (`github.com/nikgrebnev/dabula`, ветка `main` == `dabula/v1.12` с отслеживанием upstream `slackhq/nebula`). Он сохраняет zero-trust PKI-идентичность, шифрование Noise `IX` и файрвол на основе идентичности внутри единого статического бинарника `nebula` без зависимостей на C — добавляя всё необходимое для работы в условиях блокировок DPI/TSPU, multi-WAN каналов, exit-узлов в контейнерах без root, десктопного killswitch, мобильных парков устройств и постквантовой миграции.
+
+---
+
+## Десктопные и мобильные клиенты
+
+Все клиентские приложения Dabula **полностью бесплатны и открыты (MIT)**, **без платных тарифов и подписок** — оба десктопных клиента (`dabula-osx` и `dabula-desktop`) включают встроенные режимы интерфейса **Lite** (простой переключатель VPN) и **Pro** (расширенная телеметрия, split-маршрутизация, killswitch и QR-выпуск для телефонов через Sub-CA), переключаемые в один клик:
+
+- **macOS (Apple Silicon и Intel):** **[`dabula-osx`](https://github.com/nikgrebnev/dabula-osx)** ([Релизы](https://github.com/nikgrebnev/dabula-osx/releases/latest)) — нативное приложение и иконка в строке меню на SwiftUI (100% бесплатный open-source MIT, встроенные режимы Lite и Pro)
+- **Windows и Linux (`x86_64` и `arm64`):** **[`dabula-desktop`](https://github.com/nikgrebnev/dabula-desktop)** ([Релизы](https://github.com/nikgrebnev/dabula-desktop/releases/latest)) — десктопное приложение на Tauri v2 и установщики (`.exe`/`.msi`, `.deb`/`.rpm`/`.AppImage`; 100% бесплатный open-source MIT, встроенные режимы Lite и Pro)
+- **Android:** **[`dabula-android`](https://github.com/nikgrebnev/dabula-android)** ([Релизы APK](https://github.com/nikgrebnev/dabula-android/releases/latest)) — мобильный VPN-клиент (APK) с подключением по QR-коду `dabula1:`
+- **Встроенная веб-панель:** `http://127.0.0.1:4288` ([`vpn_panel`](docs/ru/exit-and-vpn-panel.md), без дополнительной установки)
 
 ---
 
@@ -14,7 +25,7 @@
 - **Мульти-аплинк failover и анти-DPI пробы 32 КБ (`listen.uplinks`, `bulk_probe_gate`):** Открывает до 4 независимых UDP-сокетов (`port: 0` для разных 5-tuple против DPI или `SO_MARK` для multi-WAN на Linux), определяет внешний NAT-адрес через `HostWhoami`, непрерывно замеряет RTT/потери и отправляет серии `TestRequest` объёмом 32 КБ (`30 x 1152B`), исключая 5-tuple, которые DPI/TSPU обрезает после ~16 КБ.
 - **2-хоп цепочки релеев и восстановление прямого канала `"PNCH"`:** Маяки собирают метрики `link_report_interval` и рассылают компактную карту связности (`map_push_interval`) для 1-хоп (`use_map`) и 2-хоп (`chain_peers` + `use_chains`) маршрутов, а `relay_direct_retry_interval` координирует бесшовный `"PNCH"` hole punching назад на прямой UDP.
 - **Встроенный gVisor Exit NAT и изоляция exit-пулов (`exit_nat`, `exit_client`, `isolated_exit_cidrs`):** Userspace L3/L4 NAT внутри непривилегированных/distroless-контейнеров (без `ip_forward` и `iptables`), двусторонний MSS clamping, честный TCP `RST`, строгий Active-Standby `exit_client` с прогревом резервных туннелей, изоляция пиров `isolated_exit_cidrs` и правила `exit_nat_only`.
-- **Десктопная панель VPN и Killswitch на macOS (`vpn_panel`, `phone_vpn`):** Защищённый на loopback веб-интерфейс и CLI `nebula ctl vpn-*` с CSRF-защитой, fail-closed PF killswitch на macOS (`ProcessType=Interactive`, `Nice=-10`), перезапуском Always-On без утечек, аварийным сбросом `-vpn-restore`, split-маршрутизацией, выпуском QR-кодов для телефонов через Sub-CA и импортом профилей `dabula1:` / `dabula://`.
+- **Кроссплатформенная панель VPN и OS Killswitch (`vpn_panel`, `phone_vpn`):** Защищённый на loopback веб-интерфейс и CLI `nebula ctl vpn-*` с CSRF-защитой и полным паритетом OS-драйверов на macOS (PF killswitch, `ProcessType=Interactive`, `Nice=-10`), Linux (`netlink` + `nftables` + `systemd-resolved`) и Windows (`winipcfg` + WFP `fwpuclnt.dll`): fail-closed killswitch, перезапуск Always-On без утечек, аварийный сброс `-vpn-restore`, split-маршрутизация, выпуск QR-кодов для телефонов через Sub-CA и импорт профилей `dabula1:` / `dabula://`.
 - **Egress-прокси и Proxy Router (`egress_proxy`, `proxy_router`):** SOCKS5 TCP CONNECT + HTTP CONNECT сервер, привязанный строго к overlay IP с двойной проверкой SSRF, в связке с локальным доменным роутером с режимами `lowest_rtt`/`ordered` и прогревом резервных пулов (`warm_standby`).
 - **Опциональный Split-DNS (`mesh_dns:`):** Локальный резолвер `*.mesh`, который никогда не меняет `/etc/resolv.conf` и динамически добавляет `/32`/`/128` маршруты с ограниченным TTL из `domain_routes` в `exit_client`.
 - **Постквантовый гибридный KEM и FEC-рукопожатия:** v2 гибридные и чисто постквантовые криптонаборы (`Ed25519-MLKEM768-MLDSA65`, `P384-MLKEM1024-MLDSA87`, `MLKEM1024-MLDSA87`), фрагментируемые в пакеты `<= 1200 B` с систематическим кодом Рида — Соломона Коши над `GF(2^8)`.

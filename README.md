@@ -1,8 +1,19 @@
-**English** | **[Русский](README.ru.md)** | **[Docs Portal](https://nikgrebnev.github.io/dabula/)** | **[Interactive Constructor](https://nikgrebnev.github.io/dabula/constructor/)** | **[For LLMs (`llms.txt`)](llms.txt)**
+**English** | **[Русский](README.ru.md)** | **[Desktop & Mobile Clients](#desktop--mobile-clients)** | **[Documentation (`docs/en/`)](#documentation-map)** ([folder](docs/en/)) | **[Docs Portal](https://nikgrebnev.github.io/dabula/)** | **[Interactive Constructor](https://nikgrebnev.github.io/dabula/constructor/)** | **[For LLMs (`llms.txt`)](llms.txt)**
 
 # Dabula
 
 **Dabula** is a production-hardened, high-resilience fork of [Slack Nebula](https://github.com/slackhq/nebula) (`github.com/nikgrebnev/dabula`, branch `main` == `dabula/v1.12` tracking upstream `slackhq/nebula`). It keeps Nebula's zero-trust PKI identity, Noise `IX` encryption, and identity-based firewall inside a single zero-C static `nebula` binary—while adding everything needed to survive DPI/TSPU cuts, multi-WAN links, zero-root container exits, desktop killswitches, mobile fleets, and post-quantum migration.
+
+---
+
+## Desktop & Mobile Clients
+
+All Dabula client apps are **100% free & open-source (MIT)** with **no paid tiers**—both desktop clients (`dabula-osx` and `dabula-desktop`) include built-in **Lite** (simple one-switch VPN) and **Pro** (power-user telemetry, split routing, killswitch, and Sub-CA phone QR) interface views switchable in one click:
+
+- **macOS (Apple Silicon & Intel):** **[`dabula-osx`](https://github.com/nikgrebnev/dabula-osx)** ([Releases](https://github.com/nikgrebnev/dabula-osx/releases/latest)) — native SwiftUI menu bar & desktop app (100% free & open-source MIT, built-in Lite & Pro views)
+- **Windows & Linux (`x86_64` & `arm64`):** **[`dabula-desktop`](https://github.com/nikgrebnev/dabula-desktop)** ([Releases](https://github.com/nikgrebnev/dabula-desktop/releases/latest)) — Tauri v2 desktop app & installers (`.exe`/`.msi`, `.deb`/`.rpm`/`.AppImage`; 100% free & open-source MIT, built-in Lite & Pro views)
+- **Android:** **[`dabula-android`](https://github.com/nikgrebnev/dabula-android)** ([Releases APK](https://github.com/nikgrebnev/dabula-android/releases/latest)) — companion mobile VPN client (APK) with `dabula1:` QR onboarding
+- **Built-in Web Panel:** `http://127.0.0.1:4288` ([`vpn_panel`](docs/en/exit-and-vpn-panel.md), zero extra install)
 
 ---
 
@@ -14,7 +25,7 @@
 - **Multi-Uplink Failover & 32 KB Anti-DPI Probing (`listen.uplinks`, `bulk_probe_gate`):** Opens up to 4 independent UDP sockets (`port: 0` anti-DPI 5-tuples or Linux `SO_MARK` multi-WAN routing), discovers external NAT mappings via `HostWhoami`, measures RTT/loss continuously, and runs staggered 32 KB `TestRequest` bursts (`30 x 1152B`) to exclude 5-tuples cut at ~16 KB by DPI/TSPU.
 - **2-Hop Relay Chains & `"PNCH"` Direct Recovery:** Lighthouses collect `link_report_interval` metrics and push compact link maps (`map_push_interval`) for 1-hop (`use_map`) and 2-hop (`chain_peers` + `use_chains`) detours, while `relay_direct_retry_interval` coordinates non-disruptive `"PNCH"` hole punching back to direct UDP.
 - **Embedded gVisor Exit NAT & Peer Isolation (`exit_nat`, `exit_client`, `isolated_exit_cidrs`):** Userspace L3/L4 NAT inside unprivileged/distroless containers (zero `ip_forward` or `iptables`), bidirectional MSS clamping, honest TCP `RST`, strict Active-Standby `exit_client` failover with standby tunnel warm-up, `isolated_exit_cidrs` lateral isolation, and `exit_nat_only` inbound rules.
-- **Desktop VPN Panel & macOS Killswitch (`vpn_panel`, `phone_vpn`):** Loopback-hardened UI + `nebula ctl vpn-*` CLI with CSRF protection, fail-closed macOS PF killswitch (`ProcessType=Interactive`, `Nice=-10`), Always-On zero-leak restart, `-vpn-restore` recovery, split routing, Sub-CA phone QR issuance, and `dabula1:` / `dabula://` profile import.
+- **Cross-Platform Desktop VPN Panel & OS Killswitch (`vpn_panel`, `phone_vpn`):** Loopback-hardened UI + `nebula ctl vpn-*` CLI with CSRF protection and full OS-driver parity across macOS (PF killswitch, `ProcessType=Interactive`, `Nice=-10`), Linux (`netlink` + `nftables` + `systemd-resolved`), and Windows (`winipcfg` + WFP `fwpuclnt.dll`), including fail-closed killswitch, Always-On zero-leak restart, `-vpn-restore` recovery, split routing, Sub-CA phone QR issuance, and `dabula1:` / `dabula://` profile import.
 - **Egress Proxy & Proxy Router (`egress_proxy`, `proxy_router`):** Overlay-bound SOCKS5 TCP CONNECT + HTTP CONNECT server with double SSRF protection paired with a local domain-suffix router supporting `lowest_rtt`/`ordered` pools and `warm_standby`.
 - **Opt-in Split-DNS (`mesh_dns:`):** Local `*.mesh` resolver that never edits `/etc/resolv.conf` and injects TTL-bounded `/32`/`/128` dynamic `domain_routes` into `exit_client`.
 - **Post-Quantum Hybrid KEM & FEC Handshakes:** v2 hybrid and pure-PQ suites (`Ed25519-MLKEM768-MLDSA65`, `P384-MLKEM1024-MLDSA87`, `MLKEM1024-MLDSA87`) fragmented into `<= 1200 B` packets protected by systematic Cauchy Reed-Solomon FEC over `GF(2^8)`.
