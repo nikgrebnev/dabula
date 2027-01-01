@@ -902,3 +902,274 @@ func TestDarwinVpnOSDriver_NeverDeletesConnectedLinkRoutes(t *testing.T) {
 		assert.Contains(t, cmds, "route -n delete -net 135.181.91.94/32 172.20.1.1")
 	})
 }
+
+func TestDarwinVpnOSDriver_UnderlayIfscopeRoute(t *testing.T) {
+	readPersistedStateMap := func(t *testing.T, statePath string) map[string]any {
+		t.Helper()
+		raw, err := os.ReadFile(statePath)
+		require.NoError(t, err)
+		var m map[string]any
+		require.NoError(t, json.Unmarshal(raw, &m))
+		return m
+	}
+
+	t.Run("userspace missing ifscope default route adds, persists, re-adds if dropped, and deletes on Restore", func(t *testing.T) {
+		hasIfscope := false
+		pfEnabled := false
+		var cmds []string
+		d := newTestDarwinDriver(t, func(name string, args ...string) (string, error) {
+			cmds = append(cmds, name+" "+strings.Join(args, " "))
+			switch {
+			case name == "route" && len(args) == 3 && args[1] == "get" && args[2] == "default":
+				return "gateway: 192.168.0.1\ninterface: en0\n", nil
+			case name == "route" && len(args) == 5 && args[1] == "get" && args[2] == "-ifscope" && args[3] == "en0" && args[4] == "default":
+				if hasIfscope {
+					return "gateway: 192.168.0.1\ninterface: en0\n", nil
+				}
+				return "route: writing to routing socket: not in table\n", errors.New("exit status 1")
+			case name == "route" && len(args) == 6 && args[1] == "add" && args[2] == "-ifscope" && args[3] == "en0" && args[4] == "default" && args[5] == "192.168.0.1":
+				hasIfscope = true
+				return "add net default: gateway 192.168.0.1\n", nil
+			case name == "route" && len(args) == 6 && args[1] == "delete" && args[2] == "-ifscope" && args[3] == "en0" && args[4] == "default" && args[5] == "192.168.0.1":
+				hasIfscope = false
+				return "delete net default: gateway 192.168.0.1\n", nil
+			case name == "networksetup" && len(args) >= 1 && args[0] == "-listnetworkserviceorder":
+				return "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n", nil
+			case name == "netstat":
+				return "192.168.0/24       link#14            UCS            en0\n", nil
+			case name == "pfctl" && len(args) == 2 && args[0] == "-s" && args[1] == "info":
+				if pfEnabled {
+					return "Status: Enabled\n", nil
+				}
+				return "Status: Disabled\n", nil
+			case name == "pfctl" && len(args) >= 2 && args[0] == "-E":
+				pfEnabled = true
+				return "pf enabled\nToken : 112233\n", nil
+			}
+			return "", nil
+		})
+
+		req := vpnOSApplyRequest{
+			TunDev:           "utun5",
+			DefaultViaTunnel: true,
+		}
+		policy := vpnOSRoutePolicy{
+			DefaultAction: "direct",
+			DirectMode:    "userspace",
+		}
+		require.NoError(t, d.ApplyWithPolicy(req, policy))
+		assert.Contains(t, cmds, "route -n get -ifscope en0 default")
+		assert.Contains(t, cmds, "route -n add -ifscope en0 default 192.168.0.1")
+
+		persisted := readPersistedStateMap(t, d.statePath())
+		assert.Equal(t, "en0", persisted["underlayIfscopeIface"])
+		assert.Equal(t, "192.168.0.1", persisted["underlayIfscopeGW"])
+
+		// Re-apply while ifscope route is present: probes get, does not re-add.
+		cmds = nil
+		require.NoError(t, d.ApplyWithPolicy(req, policy))
+		assert.Contains(t, cmds, "route -n get -ifscope en0 default")
+		assert.NotContains(t, cmds, "route -n add -ifscope en0 default 192.168.0.1")
+
+		// Re-apply after ifscope route disappeared from kernel: re-adds it.
+		cmds = nil
+		hasIfscope = false
+		require.NoError(t, d.ApplyWithPolicy(req, policy))
+		assert.Contains(t, cmds, "route -n add -ifscope en0 default 192.168.0.1")
+
+		// Restore deletes the owned ifscope route and clears persisted state.
+		cmds = nil
+		require.NoError(t, d.Restore())
+		assert.Contains(t, cmds, "route -n delete -ifscope en0 default 192.168.0.1")
+		assert.False(t, fileExists(d.statePath()))
+	})
+
+	t.Run("userspace with existing macOS ifscope default route does not add or delete on Restore", func(t *testing.T) {
+		pfEnabled := false
+		var cmds []string
+		d := newTestDarwinDriver(t, func(name string, args ...string) (string, error) {
+			cmds = append(cmds, name+" "+strings.Join(args, " "))
+			switch {
+			case name == "route" && len(args) == 3 && args[1] == "get" && args[2] == "default":
+				return "gateway: 192.168.0.1\ninterface: en0\n", nil
+			case name == "route" && len(args) == 5 && args[1] == "get" && args[2] == "-ifscope" && args[3] == "en0" && args[4] == "default":
+				return "gateway: 192.168.0.1\ninterface: en0\n", nil
+			case name == "networksetup" && len(args) >= 1 && args[0] == "-listnetworkserviceorder":
+				return "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n", nil
+			case name == "netstat":
+				return "192.168.0/24       link#14            UCS            en0\n", nil
+			case name == "pfctl" && len(args) == 2 && args[0] == "-s" && args[1] == "info":
+				if pfEnabled {
+					return "Status: Enabled\n", nil
+				}
+				return "Status: Disabled\n", nil
+			case name == "pfctl" && len(args) >= 2 && args[0] == "-E":
+				pfEnabled = true
+				return "pf enabled\nToken : 112233\n", nil
+			}
+			return "", nil
+		})
+
+		require.NoError(t, d.ApplyWithPolicy(vpnOSApplyRequest{
+			TunDev:           "utun5",
+			DefaultViaTunnel: true,
+		}, vpnOSRoutePolicy{
+			DefaultAction: "direct",
+			DirectMode:    "userspace",
+		}))
+		assert.Contains(t, cmds, "route -n get -ifscope en0 default")
+		for _, c := range cmds {
+			assert.NotContains(t, c, "add -ifscope")
+		}
+		persisted := readPersistedStateMap(t, d.statePath())
+		assert.Nil(t, persisted["underlayIfscopeIface"])
+		assert.Nil(t, persisted["underlayIfscopeGW"])
+
+		cmds = nil
+		require.NoError(t, d.Restore())
+		for _, c := range cmds {
+			assert.NotContains(t, c, "delete -ifscope")
+		}
+	})
+
+	t.Run("network switch deletes old ifscope route and adds new one", func(t *testing.T) {
+		gw := "192.168.0.1"
+		iface := "en0"
+		ifscope := map[string]bool{}
+		pfEnabled := false
+		var cmds []string
+		d := newTestDarwinDriver(t, func(name string, args ...string) (string, error) {
+			cmds = append(cmds, name+" "+strings.Join(args, " "))
+			switch {
+			case name == "route" && len(args) == 3 && args[1] == "get" && args[2] == "default":
+				return "gateway: " + gw + "\ninterface: " + iface + "\n", nil
+			case name == "route" && len(args) == 5 && args[1] == "get" && args[2] == "-ifscope" && args[4] == "default":
+				if ifscope[args[3]] {
+					return "gateway: " + gw + "\ninterface: " + args[3] + "\n", nil
+				}
+				return "route: writing to routing socket: not in table\n", errors.New("exit status 1")
+			case name == "route" && len(args) == 6 && args[1] == "add" && args[2] == "-ifscope" && args[4] == "default":
+				ifscope[args[3]] = true
+				return "", nil
+			case name == "route" && len(args) == 6 && args[1] == "delete" && args[2] == "-ifscope" && args[4] == "default":
+				delete(ifscope, args[3])
+				return "", nil
+			case name == "networksetup" && len(args) >= 1 && args[0] == "-listnetworkserviceorder":
+				return "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n\n(2) USB LAN\n(Hardware Port: USB LAN, Device: en8)\n", nil
+			case name == "netstat":
+				return "", nil
+			case name == "pfctl" && len(args) == 2 && args[0] == "-s" && args[1] == "info":
+				if pfEnabled {
+					return "Status: Enabled\n", nil
+				}
+				return "Status: Disabled\n", nil
+			case name == "pfctl" && len(args) >= 2 && args[0] == "-E":
+				pfEnabled = true
+				return "pf enabled\nToken : 112233\n", nil
+			}
+			return "", nil
+		})
+
+		req := vpnOSApplyRequest{
+			TunDev:           "utun5",
+			DefaultViaTunnel: true,
+		}
+		policy := vpnOSRoutePolicy{
+			DefaultAction: "direct",
+			DirectMode:    "userspace",
+		}
+		require.NoError(t, d.ApplyWithPolicy(req, policy))
+		assert.Contains(t, cmds, "route -n add -ifscope en0 default 192.168.0.1")
+
+		cmds = nil
+		iface = "en8"
+		gw = "10.0.0.1"
+		require.NoError(t, d.ApplyWithPolicy(req, policy))
+		assert.Contains(t, cmds, "route -n delete -ifscope en0 default 192.168.0.1")
+		assert.Contains(t, cmds, "route -n add -ifscope en8 default 10.0.0.1")
+		persisted := readPersistedStateMap(t, d.statePath())
+		assert.Equal(t, "en8", persisted["underlayIfscopeIface"])
+		assert.Equal(t, "10.0.0.1", persisted["underlayIfscopeGW"])
+	})
+
+	t.Run("direct_mode os does not touch ifscope routes and cleans up previously owned one", func(t *testing.T) {
+		pfEnabled := false
+		var cmds []string
+		d := newTestDarwinDriver(t, func(name string, args ...string) (string, error) {
+			cmds = append(cmds, name+" "+strings.Join(args, " "))
+			switch {
+			case name == "route" && len(args) == 3 && args[1] == "get" && args[2] == "default":
+				return "gateway: 192.168.0.1\ninterface: en0\n", nil
+			case name == "route" && len(args) == 5 && args[1] == "get" && args[2] == "-ifscope" && args[4] == "default":
+				return "route: writing to routing socket: not in table\n", errors.New("exit status 1")
+			case name == "networksetup" && len(args) >= 1 && args[0] == "-listnetworkserviceorder":
+				return "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n", nil
+			case name == "netstat":
+				return "", nil
+			case name == "pfctl" && len(args) == 2 && args[0] == "-s" && args[1] == "info":
+				if pfEnabled {
+					return "Status: Enabled\n", nil
+				}
+				return "Status: Disabled\n", nil
+			case name == "pfctl" && len(args) >= 2 && args[0] == "-E":
+				pfEnabled = true
+				return "pf enabled\nToken : 112233\n", nil
+			}
+			return "", nil
+		})
+
+		req := vpnOSApplyRequest{
+			TunDev:           "utun5",
+			DefaultViaTunnel: true,
+		}
+		require.NoError(t, d.ApplyWithPolicy(req, vpnOSRoutePolicy{
+			DefaultAction: "direct",
+			DirectMode:    "os",
+		}))
+		for _, c := range cmds {
+			assert.NotContains(t, c, "-ifscope", "direct_mode os must not touch ifscope routes")
+		}
+
+		// Switch to userspace -> adds ifscope, then back to os -> deletes owned ifscope.
+		cmds = nil
+		require.NoError(t, d.ApplyWithPolicy(req, vpnOSRoutePolicy{
+			DefaultAction: "direct",
+			DirectMode:    "userspace",
+		}))
+		assert.Contains(t, cmds, "route -n add -ifscope en0 default 192.168.0.1")
+
+		cmds = nil
+		require.NoError(t, d.ApplyWithPolicy(req, vpnOSRoutePolicy{
+			DefaultAction: "direct",
+			DirectMode:    "os",
+		}))
+		assert.Contains(t, cmds, "route -n delete -ifscope en0 default 192.168.0.1")
+		persisted := readPersistedStateMap(t, d.statePath())
+		assert.Nil(t, persisted["underlayIfscopeIface"])
+		assert.Nil(t, persisted["underlayIfscopeGW"])
+	})
+
+	t.Run("Recover cleans up leftover ifscope route and ignores not in table", func(t *testing.T) {
+		stateDir := t.TempDir()
+		rawState := `{"origGW":"192.168.0.1","origIface":"en0","underlayIfscopeIface":"en0","underlayIfscopeGW":"192.168.0.1"}`
+		require.NoError(t, os.WriteFile(filepath.Join(stateDir, darwinStateName), []byte(rawState), 0o600))
+
+		var cmds []string
+		d := &darwinVpnOSDriver{
+			l:        test.NewLogger(),
+			stateDir: stateDir,
+			isRoot:   func() bool { return true },
+			runCmd: func(name string, args ...string) (string, error) {
+				cmds = append(cmds, name+" "+strings.Join(args, " "))
+				if name == "route" && len(args) >= 3 && args[1] == "delete" && args[2] == "-ifscope" {
+					return "route: writing to routing socket: not in table\n", errors.New("exit status 1")
+				}
+				return "", nil
+			},
+		}
+
+		require.NoError(t, d.Recover())
+		assert.Contains(t, cmds, "route -n delete -ifscope en0 default 192.168.0.1")
+		assert.False(t, fileExists(d.statePath()))
+	})
+}

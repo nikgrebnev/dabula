@@ -37,9 +37,11 @@ type darwinPersistedState struct {
 	SavedDNSEmpty    bool              `json:"savedDNSEmpty,omitempty"`
 	DNSModified      bool              `json:"dnsModified,omitempty"`
 	AppliedDNS       []string          `json:"appliedDNS,omitempty"`
-	UnderlayRoutes   []string          `json:"underlayRoutes,omitempty"`
-	UnderlayRouteGWs map[string]string `json:"underlayRouteGWs,omitempty"`
-	TunnelRoutes     []string          `json:"tunnelRoutes,omitempty"`
+	UnderlayRoutes       []string          `json:"underlayRoutes,omitempty"`
+	UnderlayRouteGWs     map[string]string `json:"underlayRouteGWs,omitempty"`
+	UnderlayIfscopeIface string            `json:"underlayIfscopeIface,omitempty"`
+	UnderlayIfscopeGW    string            `json:"underlayIfscopeGW,omitempty"`
+	TunnelRoutes         []string          `json:"tunnelRoutes,omitempty"`
 	DefaultRoutes    bool              `json:"defaultRoutes,omitempty"`
 	TunDev           string            `json:"tunDev,omitempty"`
 	PFActive         bool              `json:"pfActive,omitempty"`
@@ -280,6 +282,8 @@ func (d *darwinVpnOSDriver) restoreFailClosedStateLocked(prevState darwinPersist
 	d.state = prevState
 	d.state.UnderlayRoutes = cur.UnderlayRoutes
 	d.state.UnderlayRouteGWs = cur.UnderlayRouteGWs
+	d.state.UnderlayIfscopeIface = cur.UnderlayIfscopeIface
+	d.state.UnderlayIfscopeGW = cur.UnderlayIfscopeGW
 	d.state.TunnelRoutes = cur.TunnelRoutes
 	d.state.DefaultRoutes = cur.DefaultRoutes
 	d.state.TunDev = cur.TunDev
@@ -290,7 +294,7 @@ func (d *darwinVpnOSDriver) restoreFailClosedStateLocked(prevState darwinPersist
 	d.state.SavedDNS = cur.SavedDNS
 	d.state.SavedDNSEmpty = cur.SavedDNSEmpty
 	d.state.AppliedDNS = cur.AppliedDNS
-	if d.state.PFActive || len(d.state.UnderlayRoutes) > 0 || len(d.state.TunnelRoutes) > 0 || d.state.DefaultRoutes || d.state.DNSModified {
+	if d.state.PFActive || len(d.state.UnderlayRoutes) > 0 || len(d.state.TunnelRoutes) > 0 || d.state.DefaultRoutes || d.state.DNSModified || d.state.UnderlayIfscopeIface != "" {
 		_ = d.persistStateLocked()
 	}
 }
@@ -316,6 +320,14 @@ func (d *darwinVpnOSDriver) applySequenceLocked(req vpnOSApplyRequest, policy vp
 	}
 	underlayTargets := mergePrefixes(req.BypassCIDRs, req.UnderlayPeers, underlayDirect, false)
 	if err := d.reconcileUnderlayRoutesLocked(underlayTargets, origGW); err != nil {
+		return err
+	}
+
+	// Ensure the physical underlay interface has an IFSCOPE default route when
+	// direct_mode=userspace (IP_BOUND_IF) is paired with tunnel default routes,
+	// because single-NIC macOS hosts often lack an IFSCOPE default entry.
+	needIfscope := policy.DirectMode == "userspace" && req.DefaultViaTunnel && d.state.OrigIface != "" && origGW.IsValid()
+	if err := d.reconcileUnderlayIfscopeRouteLocked(d.state.OrigIface, origGW.String(), needIfscope); err != nil {
 		return err
 	}
 
@@ -699,6 +711,70 @@ func (d *darwinVpnOSDriver) deleteUnderlayRouteLocked(cidr string, snapshot darw
 	_, _ = d.runCmd("route", "-n", "delete", "-net", cidr, delGW)
 }
 
+func (d *darwinVpnOSDriver) reconcileUnderlayIfscopeRouteLocked(origIface, origGW string, need bool) error {
+	if d.state.UnderlayIfscopeIface != "" && (!need || d.state.UnderlayIfscopeIface != origIface || d.state.UnderlayIfscopeGW != origGW) {
+		d.deleteUnderlayIfscopeRouteLocked()
+	}
+	if !need {
+		return nil
+	}
+	if d.state.UnderlayIfscopeIface == origIface && d.state.UnderlayIfscopeGW == origGW {
+		out, err := d.runCmd("route", "-n", "get", "-ifscope", origIface, "default")
+		if err == nil && darwinRouteGetHasIfscopeDefault(out, origIface) {
+			return nil
+		}
+		if addOut, addErr := d.runCmd("route", "-n", "add", "-ifscope", origIface, "default", origGW); addErr != nil && !strings.Contains(addOut, "File exists") {
+			return fmt.Errorf("re-add underlay ifscope default route on %s via %s: %w (%s)", origIface, origGW, addErr, strings.TrimSpace(addOut))
+		}
+		return nil
+	}
+
+	out, err := d.runCmd("route", "-n", "get", "-ifscope", origIface, "default")
+	if err == nil && darwinRouteGetHasIfscopeDefault(out, origIface) {
+		return nil
+	}
+	if addOut, addErr := d.runCmd("route", "-n", "add", "-ifscope", origIface, "default", origGW); addErr != nil {
+		if !strings.Contains(addOut, "File exists") {
+			return fmt.Errorf("add underlay ifscope default route on %s via %s: %w (%s)", origIface, origGW, addErr, strings.TrimSpace(addOut))
+		}
+		return nil
+	}
+	d.state.UnderlayIfscopeIface = origIface
+	d.state.UnderlayIfscopeGW = origGW
+	return nil
+}
+
+func (d *darwinVpnOSDriver) deleteUnderlayIfscopeRouteLocked() {
+	if d.state.UnderlayIfscopeIface == "" {
+		return
+	}
+	if d.state.UnderlayIfscopeGW != "" {
+		out, err := d.runCmd("route", "-n", "delete", "-ifscope", d.state.UnderlayIfscopeIface, "default", d.state.UnderlayIfscopeGW)
+		if err != nil && !strings.Contains(out, "not in table") && d.l != nil {
+			d.l.Warn("Failed to delete macOS IFSCOPE underlay default route",
+				"iface", d.state.UnderlayIfscopeIface,
+				"gw", d.state.UnderlayIfscopeGW,
+				"error", err,
+				"output", strings.TrimSpace(out))
+		}
+	} else {
+		out, err := d.runCmd("route", "-n", "delete", "-ifscope", d.state.UnderlayIfscopeIface, "default")
+		if err != nil && !strings.Contains(out, "not in table") && d.l != nil {
+			d.l.Warn("Failed to delete macOS IFSCOPE underlay default route",
+				"iface", d.state.UnderlayIfscopeIface,
+				"error", err,
+				"output", strings.TrimSpace(out))
+		}
+	}
+	d.state.UnderlayIfscopeIface = ""
+	d.state.UnderlayIfscopeGW = ""
+}
+
+func darwinRouteGetHasIfscopeDefault(out, expectedIface string) bool {
+	gw, iface := parseDarwinRouteGetDefault(out)
+	return iface == expectedIface && gw.IsValid() && gw.Is4()
+}
+
 func (d *darwinVpnOSDriver) reconcileTunnelRoutesLocked(req vpnOSApplyRequest) error {
 	needTun := req.DefaultViaTunnel || len(req.SplitTunnelCIDRs) > 0
 	if needTun {
@@ -839,7 +915,8 @@ func (d *darwinVpnOSDriver) Restore() error {
 func (d *darwinVpnOSDriver) restoreLocked() error {
 	if !d.active && !fileExists(d.statePath()) && !fileExists(d.pfTokenPath()) &&
 		!d.state.PFActive && !d.state.DefaultRoutes && !d.state.DNSModified &&
-		len(d.state.UnderlayRoutes) == 0 && len(d.state.TunnelRoutes) == 0 {
+		len(d.state.UnderlayRoutes) == 0 && len(d.state.TunnelRoutes) == 0 &&
+		d.state.UnderlayIfscopeIface == "" {
 		return nil
 	}
 	d.deleteDefaultTunnelRoutesLocked()
@@ -850,6 +927,7 @@ func (d *darwinVpnOSDriver) restoreLocked() error {
 	for _, cidr := range d.state.UnderlayRoutes {
 		d.deleteUnderlayRouteLocked(cidr, snapshot)
 	}
+	d.deleteUnderlayIfscopeRouteLocked()
 	d.restoreDNSLocked()
 	d.disablePFLocked()
 	_ = os.Remove(d.statePath())
