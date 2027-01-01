@@ -22,6 +22,7 @@ import (
 )
 
 type C struct {
+	pathMu      sync.RWMutex
 	path        string
 	files       []string
 	Settings    map[string]any
@@ -46,9 +47,23 @@ func NewC(l *slog.Logger) *C {
 	}
 }
 
+// Path returns the config file or directory path passed to Load, or "" if
+// loaded from memory.
+func (c *C) Path() string {
+	if c == nil {
+		return ""
+	}
+	c.pathMu.RLock()
+	p := c.path
+	c.pathMu.RUnlock()
+	return p
+}
+
 // Load will find all yaml files within path and load them in lexical order
 func (c *C) Load(path string) error {
+	c.pathMu.Lock()
 	c.path = path
+	c.pathMu.Unlock()
 	c.files = make([]string, 0)
 
 	err := c.resolve(path, true)
@@ -165,7 +180,7 @@ func (c *C) HasChanged(k string) bool {
 // CatchHUP will listen for the HUP signal in a go routine and reload all configs found in the
 // original path provided to Load. The old settings are shallow copied for change detection after the reload.
 func (c *C) CatchHUP(ctx context.Context) {
-	if c.path == "" {
+	if c.Path() == "" {
 		return
 	}
 
@@ -196,8 +211,9 @@ func (c *C) ReloadConfig() ReloadResult {
 	c.oldSettings = make(map[string]any)
 	maps.Copy(c.oldSettings, c.Settings)
 
-	if err := c.Load(c.path); err != nil {
-		c.l.Error("Error occurred while reloading config", "config_path", c.path, "error", err)
+	path := c.Path()
+	if err := c.Load(path); err != nil {
+		c.l.Error("Error occurred while reloading config", "config_path", path, "error", err)
 		return ReloadResult{Err: err, RestartRequired: c.needsRestart}
 	}
 

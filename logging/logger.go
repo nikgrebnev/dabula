@@ -10,10 +10,100 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
+
+// DefaultRingCapacity is the default number of recent log records retained in
+// memory by Handler for diagnostic retrieval via Entries.
+const DefaultRingCapacity = 512
+
+// LogEntry is one captured log record returned by Handler.Entries and Entries.
+type LogEntry struct {
+	Seq     uint64            `json:"seq"`
+	Time    string            `json:"time"`
+	Level   string            `json:"level"`
+	Message string            `json:"message"`
+	Attrs   map[string]string `json:"attrs,omitempty"`
+}
+
+type flatAttr struct {
+	key string
+	val string
+}
+
+type logRing struct {
+	mu      sync.Mutex
+	entries []LogEntry
+	levels  []slog.Level
+	head    int
+	count   int
+	seq     uint64
+}
+
+func newLogRing(capacity int) *logRing {
+	if capacity <= 0 {
+		capacity = DefaultRingCapacity
+	}
+	return &logRing{
+		entries: make([]LogEntry, capacity),
+		levels:  make([]slog.Level, capacity),
+	}
+}
+
+func (r *logRing) append(lvl slog.Level, entry LogEntry) {
+	r.mu.Lock()
+	r.seq++
+	entry.Seq = r.seq
+	r.entries[r.head] = entry
+	r.levels[r.head] = lvl
+	r.head = (r.head + 1) % len(r.entries)
+	if r.count < len(r.entries) {
+		r.count++
+	}
+	r.mu.Unlock()
+}
+
+func (r *logRing) snapshot(since uint64, limit int, hasMinLevel bool, minLevel slog.Level) ([]LogEntry, uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.count == 0 {
+		return []LogEntry{}, r.seq
+	}
+
+	capN := len(r.entries)
+	start := (r.head - r.count + capN) % capN
+	matched := make([]LogEntry, 0, r.count)
+	for i := 0; i < r.count; i++ {
+		idx := (start + i) % capN
+		e := r.entries[idx]
+		if e.Seq <= since {
+			continue
+		}
+		if hasMinLevel && r.levels[idx] < minLevel {
+			continue
+		}
+		if len(e.Attrs) > 0 {
+			e.Attrs = maps.Clone(e.Attrs)
+		}
+		matched = append(matched, e)
+	}
+
+	lastSeq := r.seq
+	if limit > 0 && len(matched) > limit {
+		if since == 0 {
+			matched = matched[len(matched)-limit:]
+		} else {
+			matched = matched[:limit]
+			lastSeq = matched[len(matched)-1].Seq
+		}
+	}
+	return matched, lastSeq
+}
 
 // Config is the subset of *config.C that ApplyConfig reads. Declaring it
 // here keeps the logging package from depending on config directly, which
@@ -53,7 +143,9 @@ func NewLogger(w io.Writer) *slog.Logger {
 // record with its Event Log severity, while still benefiting from all the
 // level / format / timestamp / WithAttrs machinery implemented here.
 func NewHandler(w io.Writer) *Handler {
-	root := &handlerRoot{}
+	root := &handlerRoot{
+		ring: newLogRing(DefaultRingCapacity),
+	}
 	root.level.Set(slog.LevelInfo)
 	opts := &slog.HandlerOptions{Level: &root.level}
 	return &Handler{
@@ -65,7 +157,8 @@ func NewHandler(w io.Writer) *Handler {
 
 // handlerRoot carries the reconfiguration state shared by every logger
 // derived from a NewHandler call. All fields are consulted on the log
-// path and updated lock-free.
+// path and updated lock-free, except ring which synchronizes appends and
+// snapshots with its internal mutex.
 type handlerRoot struct {
 	level            slog.LevelVar
 	disableTimestamp atomic.Bool
@@ -73,6 +166,7 @@ type handlerRoot struct {
 	// dispatches to. Flipping it propagates instantly to every derived logger
 	// without rebuilding or chain-replaying anything.
 	jsonMode atomic.Bool
+	ring     *logRing
 }
 
 // Handler is the slog.Handler returned by NewHandler. It holds two
@@ -82,9 +176,11 @@ type handlerRoot struct {
 // effect immediately across the whole process without having to rebuild
 // any derived loggers.
 type Handler struct {
-	root *handlerRoot
-	text slog.Handler
-	json slog.Handler
+	root        *handlerRoot
+	text        slog.Handler
+	json        slog.Handler
+	preAttrs    []flatAttr
+	groupPrefix string
 }
 
 func (h *Handler) Enabled(_ context.Context, l slog.Level) bool {
@@ -92,6 +188,32 @@ func (h *Handler) Enabled(_ context.Context, l slog.Level) bool {
 }
 
 func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
+	if h.root.ring != nil {
+		ts := r.Time
+		if ts.IsZero() {
+			ts = time.Now()
+		}
+		var attrs map[string]string
+		if len(h.preAttrs) > 0 || r.NumAttrs() > 0 {
+			attrs = make(map[string]string, len(h.preAttrs)+r.NumAttrs())
+			for _, fa := range h.preAttrs {
+				attrs[fa.key] = fa.val
+			}
+			r.Attrs(func(a slog.Attr) bool {
+				appendAttrMap(attrs, h.groupPrefix, a)
+				return true
+			})
+			if len(attrs) == 0 {
+				attrs = nil
+			}
+		}
+		h.root.ring.append(r.Level, LogEntry{
+			Time:    ts.UTC().Format(time.RFC3339Nano),
+			Level:   LevelName(r.Level),
+			Message: r.Message,
+			Attrs:   attrs,
+		})
+	}
 	if h.root.disableTimestamp.Load() {
 		r.Time = time.Time{}
 	}
@@ -105,10 +227,17 @@ func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	if len(attrs) == 0 {
 		return h
 	}
+	pre := make([]flatAttr, len(h.preAttrs), len(h.preAttrs)+len(attrs))
+	copy(pre, h.preAttrs)
+	for _, a := range attrs {
+		pre = appendFlatAttrs(pre, h.groupPrefix, a)
+	}
 	return &Handler{
-		root: h.root,
-		text: h.text.WithAttrs(attrs),
-		json: h.json.WithAttrs(attrs),
+		root:        h.root,
+		text:        h.text.WithAttrs(attrs),
+		json:        h.json.WithAttrs(attrs),
+		preAttrs:    pre,
+		groupPrefix: h.groupPrefix,
 	}
 }
 
@@ -116,11 +245,112 @@ func (h *Handler) WithGroup(name string) slog.Handler {
 	if name == "" {
 		return h
 	}
-	return &Handler{
-		root: h.root,
-		text: h.text.WithGroup(name),
-		json: h.json.WithGroup(name),
+	prefix := name
+	if h.groupPrefix != "" {
+		prefix = h.groupPrefix + "." + name
 	}
+	return &Handler{
+		root:        h.root,
+		text:        h.text.WithGroup(name),
+		json:        h.json.WithGroup(name),
+		preAttrs:    h.preAttrs,
+		groupPrefix: prefix,
+	}
+}
+
+// Entries returns buffered log records with Seq > since and severity at least
+// minLevel (when non-empty), along with the latest sequence cursor.
+func (h *Handler) Entries(since uint64, limit int, minLevel string) ([]LogEntry, uint64) {
+	if h == nil || h.root == nil || h.root.ring == nil {
+		return []LogEntry{}, 0
+	}
+	var (
+		hasMin bool
+		minLvl slog.Level
+	)
+	if s := strings.ToLower(strings.TrimSpace(minLevel)); s != "" {
+		if parsed, err := ParseLevel(s); err == nil {
+			hasMin = true
+			minLvl = parsed
+		}
+	}
+	return h.root.ring.snapshot(since, limit, hasMin, minLvl)
+}
+
+// Entries returns buffered log records from l if its handler exposes an
+// Entries(since, limit, minLevel) method (such as *Handler), or an empty slice
+// and 0 otherwise.
+func Entries(l *slog.Logger, since uint64, limit int, minLevel string) ([]LogEntry, uint64) {
+	if l == nil {
+		return []LogEntry{}, 0
+	}
+	type entriesReader interface {
+		Entries(since uint64, limit int, minLevel string) ([]LogEntry, uint64)
+	}
+	if er, ok := l.Handler().(entriesReader); ok {
+		return er.Entries(since, limit, minLevel)
+	}
+	return []LogEntry{}, 0
+}
+
+func appendFlatAttrs(dst []flatAttr, prefix string, a slog.Attr) []flatAttr {
+	v := a.Value.Resolve()
+	if v.Kind() == slog.KindGroup {
+		ga := v.Group()
+		if len(ga) == 0 {
+			return dst
+		}
+		p := prefix
+		if a.Key != "" {
+			if p != "" {
+				p += "." + a.Key
+			} else {
+				p = a.Key
+			}
+		}
+		for _, sub := range ga {
+			dst = appendFlatAttrs(dst, p, sub)
+		}
+		return dst
+	}
+	if a.Key == "" && v.Kind() == slog.KindAny && v.Any() == nil {
+		return dst
+	}
+	k := a.Key
+	if prefix != "" {
+		k = prefix + "." + k
+	}
+	return append(dst, flatAttr{key: k, val: v.String()})
+}
+
+func appendAttrMap(dst map[string]string, prefix string, a slog.Attr) {
+	v := a.Value.Resolve()
+	if v.Kind() == slog.KindGroup {
+		ga := v.Group()
+		if len(ga) == 0 {
+			return
+		}
+		p := prefix
+		if a.Key != "" {
+			if p != "" {
+				p += "." + a.Key
+			} else {
+				p = a.Key
+			}
+		}
+		for _, sub := range ga {
+			appendAttrMap(dst, p, sub)
+		}
+		return
+	}
+	if a.Key == "" && v.Kind() == slog.KindAny && v.Any() == nil {
+		return
+	}
+	k := a.Key
+	if prefix != "" {
+		k = prefix + "." + k
+	}
+	dst[k] = v.String()
 }
 
 // SetLevel updates the effective log level. Propagates to every derived
