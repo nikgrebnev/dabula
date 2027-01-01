@@ -129,8 +129,9 @@ func (d *darwinUnderlayDialer) discoverDefaultIfIndex(family string) int32 {
 
 // parseDarwinDefaultIface extracts the preferred physical default-route
 // interface name from `netstat -rn -f inet` or `netstat -rn -f inet6` output.
-// It excludes loopback, TUN interfaces, and excludeDev, preferring IFSCOPE
-// (`I`-flagged) physical default routes when present.
+// It excludes loopback, TUN interfaces, excludeDev, link-local (`link#`)
+// gateways, and non-gateway routes, preferring IFSCOPE (`I`-flagged) physical
+// default routes when present.
 func parseDarwinDefaultIface(out string, excludeDev string) string {
 	var firstPhysical string
 	for _, line := range strings.Split(out, "\n") {
@@ -141,8 +142,12 @@ func parseDarwinDefaultIface(out string, excludeDev string) string {
 		if fields[0] != "default" {
 			continue
 		}
+		gateway := fields[1]
 		flags := fields[2]
 		iface := fields[3]
+		if strings.HasPrefix(gateway, "link#") || !strings.Contains(flags, "G") {
+			continue
+		}
 		if strings.ContainsAny(flags, "RB") {
 			continue
 		}

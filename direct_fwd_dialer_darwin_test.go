@@ -125,6 +125,56 @@ default                                 fe80::%utun1                            
 			out:        "Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\n",
 			want:       "",
 		},
+		{
+			name:       "parallels bridge IFSCOPE link routes after physical default select en0",
+			excludeDev: "utun100",
+			out: `Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+0/1                utun100            UScg              utun100
+default            192.168.0.1        UGScg                 en0
+default            link#23            UCSIg           bridge100      !
+default            link#25            UCSIg           bridge101      !
+`,
+			want: "en0",
+		},
+		{
+			name:       "parallels bridge IFSCOPE link route before physical default selects en0",
+			excludeDev: "utun100",
+			out: `Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            link#23            UCSIg           bridge100      !
+default            192.168.0.1        UGScg                 en0
+`,
+			want: "en0",
+		},
+		{
+			name:       "ipv6 link route before physical IFSCOPE default selects en0",
+			excludeDev: "utun100",
+			out: `Routing tables
+
+Internet6:
+Destination                             Gateway                                 Flags               Netif Expire
+default                                 link#23                                 UCSIg           bridge100
+default                                 fe80::1%en0                             UGcgI                 en0
+`,
+			want: "en0",
+		},
+		{
+			name:       "only link or non-gateway default routes returns empty",
+			excludeDev: "utun100",
+			out: `Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            link#23            UCSIg           bridge100      !
+default            192.168.0.1        USc                   en0
+`,
+			want: "",
+		},
 	}
 
 	for _, tc := range tests {
