@@ -201,6 +201,7 @@ type statusReport struct {
 	Detours      []ControlDetour     `json:"detours,omitempty"`
 	Uplinks      []statusUplink      `json:"uplinks,omitempty"`
 	ExitNat      *statusExitNat      `json:"exitNat,omitempty"`
+	DirectFwd    *statusExitNat      `json:"directFwd,omitempty"`
 	EgressProxy  *statusEgressProxy  `json:"egressProxy,omitempty"`
 	ProxyRouter  *statusProxyRouter  `json:"proxyRouter,omitempty"`
 	ExitClient   *statusExitClient   `json:"exitClient,omitempty"`
@@ -325,6 +326,9 @@ func (s *statusServer) report() statusReport {
 		}
 		if s.ctrl.f.exitNat != nil {
 			rep.ExitNat = s.ctrl.f.exitNat.Status()
+		}
+		if s.ctrl.f.directFwd != nil {
+			rep.DirectFwd = s.ctrl.f.directFwd.Status()
 		}
 		if s.ctrl.f.egressProxy != nil {
 			rep.EgressProxy = s.ctrl.f.egressProxy.Status()

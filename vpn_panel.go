@@ -14,12 +14,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/logging"
 	"github.com/slackhq/nebula/overlay"
 )
 
@@ -221,6 +223,36 @@ type vpnPanelSplitRequest struct {
 	SplitRoutes []vpnPanelSplitRouteInput `json:"splitRoutes"`
 }
 
+type vpnPanelLogsResponse struct {
+	Entries []logging.LogEntry `json:"entries"`
+	LastSeq uint64             `json:"lastSeq"`
+}
+
+type vpnPanelStatsResponse struct {
+	UptimeSec       int64                `json:"uptimeSec"`
+	Tunnel          TunnelTrafficStats   `json:"tunnel"`
+	Direct          *statusExitNat       `json:"direct"`
+	RouteSets       []ExitRouteSetStat   `json:"routeSets"`
+	RecentDecisions []ExitRecentDecision `json:"recentDecisions"`
+}
+
+type vpnPanelReloadResponse struct {
+	OK              bool          `json:"ok"`
+	RestartRequired bool          `json:"restartRequired"`
+	RestartKeys     []string      `json:"restartKeys"`
+	Error           string        `json:"error,omitempty"`
+	State           vpnPanelState `json:"state"`
+}
+
+type vpnPanelConfigInfoResponse struct {
+	ConfigPath string `json:"configPath"`
+	StateDir   string `json:"stateDir"`
+	BinaryPath string `json:"binaryPath"`
+	Version    string `json:"version"`
+	PID        int    `json:"pid"`
+	CanReload  bool   `json:"canReload"`
+}
+
 // vpnPanel serves a strictly loopback-bound local HTTP control panel for
 // managing exit_client Active-Standby routing, split routing, and host OS
 // killswitch/DNS integration.
@@ -231,6 +263,7 @@ type vpnPanel struct {
 	ctrl      *Control
 	driver    vpnOSDriver
 	csrfToken string
+	startedAt time.Time
 
 	applyMu            sync.Mutex
 	lastAppliedExitGen uint64
@@ -290,6 +323,7 @@ func newVpnPanelFromConfig(ctx context.Context, l *slog.Logger, c *config.C, ctr
 		ctrl:              ctrl,
 		driver:            driver,
 		csrfToken:         token,
+		startedAt:         time.Now(),
 		cfg:               cfg,
 		alwaysOn:          cfg.AlwaysOn,
 		dnsServers:        slices.Clone(cfg.DNS),
@@ -784,6 +818,10 @@ func (p *vpnPanel) handler() http.Handler {
 	mux.HandleFunc("/api/phones/sync", p.servePhonesSync)
 	mux.HandleFunc("/api/desktop/import/inspect", p.serveDesktopImportInspect)
 	mux.HandleFunc("/api/desktop/import/save", p.serveDesktopImportSave)
+	mux.HandleFunc("/api/logs", p.serveLogs)
+	mux.HandleFunc("/api/stats", p.serveStats)
+	mux.HandleFunc("/api/reload", p.serveReload)
+	mux.HandleFunc("/api/config/info", p.serveConfigInfo)
 	return p.securityMiddleware(mux)
 }
 
@@ -851,6 +889,208 @@ func (p *vpnPanel) serveState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writePanelJSON(w, http.StatusOK, p.buildState(time.Now()))
+}
+
+const (
+	defaultVpnPanelLogsLimit = 200
+	maxVpnPanelLogsLimit     = logging.DefaultRingCapacity
+)
+
+func (p *vpnPanel) serveLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writePanelError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	q := r.URL.Query()
+	var since uint64
+	if rawSince := strings.TrimSpace(q.Get("since")); rawSince != "" {
+		parsed, err := strconv.ParseUint(rawSince, 10, 64)
+		if err != nil {
+			writePanelError(w, r, http.StatusBadRequest, fmt.Sprintf("invalid since %q", rawSince))
+			return
+		}
+		since = parsed
+	}
+
+	limit := defaultVpnPanelLogsLimit
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed <= 0 {
+			writePanelError(w, r, http.StatusBadRequest, fmt.Sprintf("invalid limit %q", rawLimit))
+			return
+		}
+		if parsed > maxVpnPanelLogsLimit {
+			parsed = maxVpnPanelLogsLimit
+		}
+		limit = parsed
+	}
+
+	level := strings.ToLower(strings.TrimSpace(q.Get("level")))
+	if level != "" {
+		if _, err := logging.ParseLevel(level); err != nil {
+			writePanelError(w, r, http.StatusBadRequest, fmt.Sprintf("invalid level %q", level))
+			return
+		}
+	}
+
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	entries, lastSeq := logging.Entries(p.l, since, limit, level)
+	if entries == nil {
+		entries = []logging.LogEntry{}
+	}
+	writePanelJSON(w, http.StatusOK, vpnPanelLogsResponse{
+		Entries: entries,
+		LastSeq: lastSeq,
+	})
+}
+
+func (p *vpnPanel) serveStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writePanelError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	started := p.startedAt
+	var (
+		tunnel TunnelTrafficStats
+		direct *statusExitNat
+	)
+	if p.ctrl != nil {
+		tunnel = p.ctrl.TrafficStats()
+		if df := p.ctrl.DirectForwarder(); df != nil {
+			direct = df.Status()
+		}
+		if p.ctrl.f != nil && !p.ctrl.f.createTime.IsZero() {
+			started = p.ctrl.f.createTime
+		}
+	}
+	uptimeSec := int64(time.Since(started) / time.Second)
+	if uptimeSec < 0 {
+		uptimeSec = 0
+	}
+
+	routeSets := []ExitRouteSetStat{}
+	recentDecisions := []ExitRecentDecision{}
+	if ec := p.exitClient(); ec != nil {
+		if rs := ec.RouteSetStats(); rs != nil {
+			routeSets = rs
+		}
+		if rd := ec.RecentDecisions(); rd != nil {
+			recentDecisions = rd
+		}
+	}
+
+	writePanelJSON(w, http.StatusOK, vpnPanelStatsResponse{
+		UptimeSec:       uptimeSec,
+		Tunnel:          tunnel,
+		Direct:          direct,
+		RouteSets:       routeSets,
+		RecentDecisions: recentDecisions,
+	})
+}
+
+func (p *vpnPanel) serveReload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writePanelError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	if p.c == nil || p.c.Path() == "" {
+		writePanelJSON(w, http.StatusUnprocessableEntity, vpnPanelReloadResponse{
+			OK:          false,
+			RestartKeys: []string{},
+			Error:       "config path is not configured for live reload",
+			State:       p.buildState(time.Now()),
+		})
+		return
+	}
+
+	res := p.c.ReloadConfig()
+	res.Log(p.l)
+
+	restartKeys := res.RestartKeys
+	if restartKeys == nil {
+		restartKeys = []string{}
+	}
+	st := p.buildState(time.Now())
+
+	switch {
+	case res.Err != nil:
+		writePanelJSON(w, http.StatusUnprocessableEntity, vpnPanelReloadResponse{
+			OK:              false,
+			RestartRequired: res.RestartRequired,
+			RestartKeys:     restartKeys,
+			Error:           res.Err.Error(),
+			State:           st,
+		})
+	case res.Failed:
+		writePanelJSON(w, http.StatusInternalServerError, vpnPanelReloadResponse{
+			OK:              false,
+			RestartRequired: res.RestartRequired,
+			RestartKeys:     restartKeys,
+			Error:           res.String(),
+			State:           st,
+		})
+	default:
+		writePanelJSON(w, http.StatusOK, vpnPanelReloadResponse{
+			OK:              true,
+			RestartRequired: res.RestartRequired,
+			RestartKeys:     restartKeys,
+			State:           st,
+		})
+	}
+}
+
+func (p *vpnPanel) serveConfigInfo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writePanelError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	var configPath string
+	if p.c != nil {
+		configPath = p.c.Path()
+	}
+	p.mu.Lock()
+	stateDir := resolvedVpnPanelStateDir(p.cfg.StateDir)
+	p.mu.Unlock()
+
+	exePath, _ := os.Executable()
+	version := ""
+	if p.ctrl != nil && p.ctrl.f != nil && p.ctrl.f.version != "" {
+		version = p.ctrl.f.version
+	} else {
+		version = moduleVersion()
+	}
+
+	writePanelJSON(w, http.StatusOK, vpnPanelConfigInfoResponse{
+		ConfigPath: configPath,
+		StateDir:   stateDir,
+		BinaryPath: exePath,
+		Version:    version,
+		PID:        os.Getpid(),
+		CanReload:  configPath != "",
+	})
 }
 
 func (p *vpnPanel) serveVpnUpdate(w http.ResponseWriter, r *http.Request) {

@@ -448,8 +448,11 @@ func (ec *exitClient) RouteDefault(fp *firewall.Packet) (exitRouteDecision, neti
 		return exitRouteNoMatch, netip.Addr{}
 	}
 
+	var dst netip.Addr
 	if fp != nil && fp.RemoteAddr.IsValid() {
+		dst = fp.RemoteAddr.Unmap()
 		if dec, gw, matched := ec.routeAppRule(fp, snap.blocked); matched {
+			ec.recordDecision(dst, dec, "layer7:app_uid_rules", "", gw)
 			return dec, gw
 		}
 	}
@@ -457,16 +460,31 @@ func (ec *exitClient) RouteDefault(fp *firewall.Packet) (exitRouteDecision, neti
 	switch snap.defaultAction {
 	case "exit":
 		if snap.activeExit.IsValid() {
+			if dst.IsValid() {
+				ec.recordDecision(dst, exitRoutePeer, "layer7:default", "", snap.activeExit)
+			}
 			return exitRoutePeer, snap.activeExit
+		}
+		if dst.IsValid() {
+			ec.recordDecision(dst, exitRouteDrop, "layer7:default", "", netip.Addr{})
 		}
 		return exitRouteDrop, netip.Addr{}
 	case "direct":
 		if snap.pendingSync {
+			if dst.IsValid() {
+				ec.recordDecision(dst, exitRouteDrop, "layer7:default", "", netip.Addr{})
+			}
 			return exitRouteDrop, netip.Addr{}
+		}
+		if dst.IsValid() {
+			ec.recordDecision(dst, exitRouteDirect, "layer7:default", "", netip.Addr{})
 		}
 		return exitRouteDirect, netip.Addr{}
 	default:
 		if snap.defaultActionExplicit {
+			if dst.IsValid() {
+				ec.recordDecision(dst, exitRouteDrop, "layer7:default", "", netip.Addr{})
+			}
 			return exitRouteDrop, netip.Addr{}
 		}
 		return exitRouteNoMatch, netip.Addr{}

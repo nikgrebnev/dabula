@@ -648,6 +648,8 @@ func (f *Interface) handleOutsideMessagePacket(hostinfo *HostInfo, messageCounte
 			}
 			return
 		}
+		f.tunnelRxPackets.Add(1)
+		f.tunnelRxBytes.Add(uint64(len(out)))
 		f.exitNat.HandleInboundIsolated(out, rxc.fwPacket.RemoteAddr, dst)
 		return
 	}
@@ -656,11 +658,15 @@ func (f *Interface) handleOutsideMessagePacket(hostinfo *HostInfo, messageCounte
 		dst := rxc.fwPacket.LocalAddr.Unmap()
 		if !f.myVpnAddrsTable.Contains(dst) && !f.myBroadcastAddrsTable.Contains(dst) && !dst.IsMulticast() {
 			if f.exitNat.HandleInbound(out, rxc.fwPacket.RemoteAddr, dst) {
+				f.tunnelRxPackets.Add(1)
+				f.tunnelRxBytes.Add(uint64(len(out)))
 				return
 			}
 		}
 	}
 
+	f.tunnelRxPackets.Add(1)
+	f.tunnelRxBytes.Add(uint64(len(out)))
 	f.sampleTraffic(false, hostinfo, out)
 
 	err = rxc.batcher.Commit(out, batch.SortKey{Epoch: hostinfo.ConnectionState.epoch, Counter: messageCounter}, rxc.fwPacket)

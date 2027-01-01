@@ -89,7 +89,7 @@ func (f *Interface) consumeInsidePacket(pkt tio.Packet, fwPacket *firewall.Parse
 		return
 	}
 
-	hostinfo, ready, routeDec := f.resolveInsideRoute(&fwPacket.Packet, func(hh *HandshakeHostInfo) {
+	hostinfo, ready, routeDec := f.resolveInsideRouteWithLen(&fwPacket.Packet, uint64(len(packet)), func(hh *HandshakeHostInfo) {
 		// borrowed: SegmentSuperpacket builds each segment in the kernel-supplied pkt
 		// bytes underneath. cachePacket explicitly copies its argument (handshake_manager.go cachePacket),
 		// so retaining segments past the loop is safe.
@@ -190,6 +190,8 @@ func (f *Interface) sendInsideEncrypt(hostinfo *HostInfo, ci *ConnectionState, s
 		return nil
 	}
 
+	f.tunnelTxPackets.Add(1)
+	f.tunnelTxBytes.Add(uint64(len(seg)))
 	f.sampleTraffic(true, hostinfo, seg)
 	return out
 }
@@ -411,6 +413,10 @@ func (f *Interface) getOrHandshakeConsiderRouting(fwPacket *firewall.Packet, cac
 //   - Legacy fallback: inside.RoutesFor (only when exitClient == nil or both
 //     RouteExplicit and RouteDefault returned exitRouteNoMatch)
 func (f *Interface) resolveInsideRoute(fwPacket *firewall.Packet, cacheCallback func(*HandshakeHostInfo)) (*HostInfo, bool, exitRouteDecision) {
+	return f.resolveInsideRouteWithLen(fwPacket, 0, cacheCallback)
+}
+
+func (f *Interface) resolveInsideRouteWithLen(fwPacket *firewall.Packet, pktBytes uint64, cacheCallback func(*HandshakeHostInfo)) (*HostInfo, bool, exitRouteDecision) {
 	destinationAddr := fwPacket.RemoteAddr
 
 	hostinfo, ready := f.getOrHandshakeNoRouting(destinationAddr, cacheCallback)
@@ -422,7 +428,7 @@ func (f *Interface) resolveInsideRoute(fwPacket *firewall.Packet, cacheCallback 
 
 	// Layers 2-5: explicit exit_client policies.
 	if f.exitClient != nil {
-		dec, exitIP := f.exitClient.RouteExplicit(fwPacket)
+		dec, exitIP := f.exitClient.RouteExplicitWithLen(fwPacket, pktBytes)
 		switch dec {
 		case exitRoutePeer:
 			if !exitIP.IsValid() {
@@ -558,6 +564,8 @@ func (f *Interface) sendMessageNow(t header.MessageType, st header.MessageSubTyp
 	}
 
 	if hostinfo.ConnectionState != nil && hostinfo.ConnectionState.eKey != nil {
+		f.tunnelTxPackets.Add(1)
+		f.tunnelTxBytes.Add(uint64(len(p)))
 		f.sampleTraffic(true, hostinfo, p)
 	}
 

@@ -465,6 +465,15 @@ func (c *Control) DirectForwarder() *DirectForwarder {
 	return c.f.directFwd
 }
 
+// TrafficStats returns a point-in-time snapshot of aggregate overlay tunnel
+// packet and byte counters, excluding direct-forwarded traffic.
+func (c *Control) TrafficStats() TunnelTrafficStats {
+	if c == nil || c.f == nil {
+		return TunnelTrafficStats{}
+	}
+	return c.f.TrafficStats()
+}
+
 // ControlDetour describes one detour computed from this host's local link map:
 // reach Target through Relay (and Chain when a 2-hop chain) at estimated CostUs.
 type ControlDetour struct {

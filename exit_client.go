@@ -304,6 +304,44 @@ func failoverReasonDetail(h exitPeerHealth) string {
 	}
 }
 
+const (
+	recentDecisionsCap       = 64
+	recentDecisionDedupSecs  = 2
+	recentDecisionCacheSize  = 128 // power of 2
+	recentDecisionMaxTracked = 256
+)
+
+// ExitRouteSetStat reports aggregate hit telemetry for one configured route_set.
+type ExitRouteSetStat struct {
+	Name        string `json:"name"`
+	Action      string `json:"action"`
+	Packets     uint64 `json:"packets"`
+	Bytes       uint64 `json:"bytes"`
+	LastHitUnix uint64 `json:"lastHitUnix"`
+}
+
+// ExitRecentDecision describes one deduplicated recent outbound routing decision.
+type ExitRecentDecision struct {
+	TsUnix   int64  `json:"tsUnix"`
+	DstIP    string `json:"dstIP"`
+	Decision string `json:"decision"`
+	Layer    string `json:"layer"`
+	RouteSet string `json:"routeSet"`
+	Via      string `json:"via"`
+}
+
+type routeSetCounter struct {
+	packets     atomic.Uint64
+	bytes       atomic.Uint64
+	lastHitUnix atomic.Uint64
+}
+
+type recentDecisionKey struct {
+	dst      netip.Addr
+	dec      exitRouteDecision
+	routeSet string
+}
+
 type compiledRouteSet struct {
 	name       string
 	action     string
@@ -312,6 +350,7 @@ type compiledRouteSet struct {
 	handle     *routetable.Handle
 	unsub      func()
 	candidates []netip.Addr
+	stats      *routeSetCounter
 }
 
 // exitRouteSnapshot is swapped atomically so packet-path routing stays lock-free.
@@ -369,6 +408,18 @@ type exitClient struct {
 	peerCold    map[netip.Addr]peerColdState
 	probePortMu sync.Mutex
 	routeSetMu  sync.Mutex
+
+	routeSetStatsMu  sync.Mutex
+	routeSetCounters map[string]*routeSetCounter
+
+	// decisionDedup holds a lock-free direct-mapped 2-second deduplication cache
+	// packing (tag32 << 32 | tsUnix32) into a single atomic.Uint64 per slot.
+	decisionDedup  [recentDecisionCacheSize]atomic.Uint64
+	recentMu       sync.Mutex
+	recentRing     [recentDecisionsCap]ExitRecentDecision
+	recentHead     int
+	recentCount    int
+	recentLastSeen map[recentDecisionKey]int64
 
 	mu                  sync.Mutex
 	cfg                 ExitClientConfig
@@ -551,13 +602,21 @@ func decisionToLegacy(dec exitRouteDecision, gw netip.Addr) (netip.Addr, bool) {
 // RouteExplicit evaluates routing Layers 2-5 (probePortOverrides, staticTable,
 // dynamicTable, routeSets) without falling through to Layer 6 or Layer 7.
 func (ec *exitClient) RouteExplicit(fp *firewall.Packet) (exitRouteDecision, netip.Addr) {
+	return ec.RouteExplicitWithLen(fp, 0)
+}
+
+// RouteExplicitWithLen evaluates routing Layers 2-5 and attributes pktBytes to
+// any matched route_set telemetry counter.
+func (ec *exitClient) RouteExplicitWithLen(fp *firewall.Packet, pktBytes uint64) (exitRouteDecision, netip.Addr) {
 	if ec == nil || fp == nil || !fp.RemoteAddr.IsValid() {
 		return exitRouteNoMatch, netip.Addr{}
 	}
+	dst := fp.RemoteAddr.Unmap()
 	// Layer 2: per-source-port probe overrides.
 	if m := ec.probePortOverrides.Load(); m != nil {
 		if fp.LocalPort != 0 && (fp.Protocol == iputil.IPProtocolTCP || fp.Protocol == iputil.IPProtocolUDP) {
 			if target, ok := (*m)[fp.LocalPort]; ok && target.IsValid() {
+				ec.recordDecision(dst, exitRoutePeer, "layer2:probe_port_overrides", "", target)
 				return exitRoutePeer, target
 			}
 		}
@@ -566,13 +625,14 @@ func (ec *exitClient) RouteExplicit(fp *firewall.Packet) (exitRouteDecision, net
 	if snap == nil {
 		return exitRouteNoMatch, netip.Addr{}
 	}
-	dst := fp.RemoteAddr.Unmap()
 	// Layer 3: static split_routes + pinnedViaIPs (LPM).
 	if snap.staticTable != nil {
 		if rule, ok := snap.staticTable.Lookup(dst); ok {
 			if rule.Direct {
+				ec.recordDecision(dst, exitRouteDirect, "layer3:static_split", "", netip.Addr{})
 				return exitRouteDirect, netip.Addr{}
 			}
+			ec.recordDecision(dst, exitRoutePeer, "layer3:static_split", "", rule.Via)
 			return exitRoutePeer, rule.Via
 		}
 	}
@@ -580,8 +640,10 @@ func (ec *exitClient) RouteExplicit(fp *firewall.Packet) (exitRouteDecision, net
 	if snap.dynamicTable != nil {
 		if rule, ok := snap.dynamicTable.Lookup(dst); ok {
 			if rule.Direct {
+				ec.recordDecision(dst, exitRouteDirect, "layer4:dynamic_split", "", netip.Addr{})
 				return exitRouteDirect, netip.Addr{}
 			}
+			ec.recordDecision(dst, exitRoutePeer, "layer4:dynamic_split", "", rule.Via)
 			return exitRoutePeer, rule.Via
 		}
 	}
@@ -599,23 +661,206 @@ func (ec *exitClient) RouteExplicit(fp *firewall.Packet) (exitRouteDecision, net
 			if !rs.handle.Contains(dst) {
 				continue
 			}
+			nowUnix := ec.now().Unix()
+			if rs.stats != nil {
+				rs.stats.packets.Add(1)
+				if pktBytes > 0 {
+					rs.stats.bytes.Add(pktBytes)
+				}
+				if nowUnix > 0 {
+					rs.stats.lastHitUnix.Store(uint64(nowUnix))
+				}
+			}
 			switch rs.action {
 			case "direct":
 				if seenBlockingUnloaded {
+					ec.recordDecisionAt(nowUnix, dst, exitRouteDrop, "layer5:route_set", rs.name, netip.Addr{})
 					return exitRouteDrop, netip.Addr{}
 				}
+				ec.recordDecisionAt(nowUnix, dst, exitRouteDirect, "layer5:route_set", rs.name, netip.Addr{})
 				return exitRouteDirect, netip.Addr{}
 			case "drop":
+				ec.recordDecisionAt(nowUnix, dst, exitRouteDrop, "layer5:route_set", rs.name, netip.Addr{})
 				return exitRouteDrop, netip.Addr{}
 			case "via":
 				if len(rs.candidates) == 0 {
+					ec.recordDecisionAt(nowUnix, dst, exitRouteDrop, "layer5:route_set", rs.name, netip.Addr{})
 					return exitRouteDrop, netip.Addr{}
 				}
-				return exitRoutePeer, selectFirstHealthyCandidate(rs.candidates, ec.healthSnap.Load())
+				target := selectFirstHealthyCandidate(rs.candidates, ec.healthSnap.Load())
+				ec.recordDecisionAt(nowUnix, dst, exitRoutePeer, "layer5:route_set", rs.name, target)
+				return exitRoutePeer, target
 			}
 		}
 	}
 	return exitRouteNoMatch, netip.Addr{}
+}
+
+func (ec *exitClient) counterForRouteSet(name string) *routeSetCounter {
+	ec.routeSetStatsMu.Lock()
+	defer ec.routeSetStatsMu.Unlock()
+	if ec.routeSetCounters == nil {
+		ec.routeSetCounters = make(map[string]*routeSetCounter)
+	}
+	c, ok := ec.routeSetCounters[name]
+	if !ok {
+		c = &routeSetCounter{}
+		ec.routeSetCounters[name] = c
+	}
+	return c
+}
+
+// RouteSetStats returns per-route_set packet/byte hit statistics in declared order.
+func (ec *exitClient) RouteSetStats() []ExitRouteSetStat {
+	if ec == nil {
+		return []ExitRouteSetStat{}
+	}
+	snap := ec.routeSnap.Load()
+	if snap == nil || len(snap.routeSets) == 0 {
+		return []ExitRouteSetStat{}
+	}
+	out := make([]ExitRouteSetStat, 0, len(snap.routeSets))
+	for i := range snap.routeSets {
+		rs := &snap.routeSets[i]
+		st := ExitRouteSetStat{
+			Name:   rs.name,
+			Action: rs.action,
+		}
+		if rs.stats != nil {
+			st.Packets = rs.stats.packets.Load()
+			st.Bytes = rs.stats.bytes.Load()
+			st.LastHitUnix = rs.stats.lastHitUnix.Load()
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+// RecentDecisions returns up to 64 deduplicated recent routing decisions,
+// ordered newest-first.
+func (ec *exitClient) RecentDecisions() []ExitRecentDecision {
+	if ec == nil {
+		return []ExitRecentDecision{}
+	}
+	ec.recentMu.Lock()
+	defer ec.recentMu.Unlock()
+	if ec.recentCount == 0 {
+		return []ExitRecentDecision{}
+	}
+	out := make([]ExitRecentDecision, ec.recentCount)
+	for i := 0; i < ec.recentCount; i++ {
+		idx := (ec.recentHead - 1 - i + recentDecisionsCap) % recentDecisionsCap
+		out[i] = ec.recentRing[idx]
+	}
+	return out
+}
+
+func (ec *exitClient) recordDecision(dst netip.Addr, dec exitRouteDecision, layer, routeSet string, via netip.Addr) {
+	if ec == nil || !dst.IsValid() {
+		return
+	}
+	ec.recordDecisionAt(ec.now().Unix(), dst, dec, layer, routeSet, via)
+}
+
+func (ec *exitClient) recordDecisionAt(nowUnix int64, dst netip.Addr, dec exitRouteDecision, layer, routeSet string, via netip.Addr) {
+	if ec == nil || !dst.IsValid() {
+		return
+	}
+	useFastCache := nowUnix > 0 && nowUnix <= math.MaxUint32
+	var (
+		slotIdx uint64
+		tag     uint32
+	)
+	if useFastCache {
+		h := hashDecisionKey(dst, dec, routeSet)
+		slotIdx = h & (recentDecisionCacheSize - 1)
+		tag = uint32(h>>32) | 1
+		packed := ec.decisionDedup[slotIdx].Load()
+		if uint32(packed>>32) == tag {
+			prevU32 := uint32(packed)
+			nowU32 := uint32(nowUnix)
+			if nowU32 >= prevU32 && nowU32-prevU32 < recentDecisionDedupSecs {
+				return
+			}
+		}
+	}
+
+	key := recentDecisionKey{
+		dst:      dst,
+		dec:      dec,
+		routeSet: routeSet,
+	}
+
+	ec.recentMu.Lock()
+	if ec.recentLastSeen == nil {
+		ec.recentLastSeen = make(map[recentDecisionKey]int64, 64)
+	}
+	if prev, ok := ec.recentLastSeen[key]; ok && nowUnix >= prev && nowUnix-prev < recentDecisionDedupSecs {
+		ec.recentMu.Unlock()
+		if useFastCache {
+			ec.decisionDedup[slotIdx].Store((uint64(tag) << 32) | uint64(uint32(prev)))
+		}
+		return
+	}
+	if len(ec.recentLastSeen) >= recentDecisionMaxTracked {
+		for k, ts := range ec.recentLastSeen {
+			if nowUnix < ts || nowUnix-ts >= recentDecisionDedupSecs {
+				delete(ec.recentLastSeen, k)
+			}
+		}
+		if len(ec.recentLastSeen) >= recentDecisionMaxTracked {
+			clear(ec.recentLastSeen)
+		}
+	}
+	ec.recentLastSeen[key] = nowUnix
+
+	viaStr := ""
+	if via.IsValid() {
+		viaStr = via.String()
+	}
+	ec.recentRing[ec.recentHead] = ExitRecentDecision{
+		TsUnix:   nowUnix,
+		DstIP:    dst.String(),
+		Decision: dec.String(),
+		Layer:    layer,
+		RouteSet: routeSet,
+		Via:      viaStr,
+	}
+	ec.recentHead = (ec.recentHead + 1) % recentDecisionsCap
+	if ec.recentCount < recentDecisionsCap {
+		ec.recentCount++
+	}
+	ec.recentMu.Unlock()
+
+	if useFastCache {
+		ec.decisionDedup[slotIdx].Store((uint64(tag) << 32) | uint64(uint32(nowUnix)))
+	}
+}
+
+func hashDecisionKey(dst netip.Addr, dec exitRouteDecision, routeSet string) uint64 {
+	const (
+		fnvOffset64 = 14695981039346656037
+		fnvPrime64  = 1099511628211
+	)
+	var h uint64 = fnvOffset64
+	raw := dst.As16()
+	for i := 0; i < len(raw); i++ {
+		h ^= uint64(raw[i])
+		h *= fnvPrime64
+	}
+	if dst.Is4() {
+		h ^= 4
+	} else {
+		h ^= 6
+	}
+	h *= fnvPrime64
+	h ^= uint64(dec)
+	h *= fnvPrime64
+	for i := 0; i < len(routeSet); i++ {
+		h ^= uint64(routeSet[i])
+		h *= fnvPrime64
+	}
+	return h
 }
 
 func selectFirstHealthyCandidate(candidates []netip.Addr, healthSnap *exitHealthSnapshot) netip.Addr {
@@ -3412,6 +3657,7 @@ func (ec *exitClient) buildCompiledRouteSets(
 			action:     rs.Action,
 			optional:   rs.Optional,
 			candidates: routeSetCandidates(rs, exitGroups, blocked),
+			stats:      ec.counterForRouteSet(rs.Name),
 		}
 
 		path := rs.Path

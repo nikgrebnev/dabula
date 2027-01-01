@@ -204,6 +204,15 @@ func (d *DirectForwarder) AbortPrefixes(prefixes []netip.Prefix) {
 	d.AbortMatching(tbl.Contains)
 }
 
+// Status returns a snapshot of the direct forwarder's userspace netstack state
+// and traffic counters, or nil when inactive.
+func (d *DirectForwarder) Status() *statusExitNat {
+	if d == nil || d.nat == nil {
+		return nil
+	}
+	return d.nat.Status()
+}
+
 // Close tears down active sessions, stops the netstack, and closes the underlay
 // dialer. It is safe to call multiple times.
 func (d *DirectForwarder) Close() error {

@@ -172,9 +172,39 @@ type Interface struct {
 	// metricIsolatedDropped counts packets dropped by isolated_exit_cidrs data-plane isolation.
 	metricIsolatedDropped metrics.Counter
 
+	// Lock-free aggregate overlay tunnel data packet/byte counters, distinct
+	// from userspace direct-forwarded packets handled by directFwd.
+	tunnelRxPackets atomic.Uint64
+	tunnelTxPackets atomic.Uint64
+	tunnelRxBytes   atomic.Uint64
+	tunnelTxBytes   atomic.Uint64
+
 	trafficSample atomic.Pointer[TrafficSampleFunc]
 
 	l *slog.Logger
+}
+
+// TunnelTrafficStats holds aggregate lock-free overlay tunnel packet and byte
+// counters, excluding userspace direct-forwarded traffic.
+type TunnelTrafficStats struct {
+	RxPackets uint64 `json:"rxPackets"`
+	TxPackets uint64 `json:"txPackets"`
+	RxBytes   uint64 `json:"rxBytes"`
+	TxBytes   uint64 `json:"txBytes"`
+}
+
+// TrafficStats returns a point-in-time snapshot of aggregate overlay tunnel
+// packet and byte counters.
+func (f *Interface) TrafficStats() TunnelTrafficStats {
+	if f == nil {
+		return TunnelTrafficStats{}
+	}
+	return TunnelTrafficStats{
+		RxPackets: f.tunnelRxPackets.Load(),
+		TxPackets: f.tunnelTxPackets.Load(),
+		RxBytes:   f.tunnelRxBytes.Load(),
+		TxBytes:   f.tunnelTxBytes.Load(),
+	}
 }
 
 // TrafficSampleFunc is invoked once per accepted plaintext IP packet entering or
