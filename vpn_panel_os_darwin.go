@@ -772,7 +772,27 @@ func (d *darwinVpnOSDriver) deleteUnderlayIfscopeRouteLocked() {
 
 func darwinRouteGetHasIfscopeDefault(out, expectedIface string) bool {
 	gw, iface := parseDarwinRouteGetDefault(out)
-	return iface == expectedIface && gw.IsValid() && gw.Is4()
+	if iface != expectedIface || !gw.IsValid() || !gw.Is4() {
+		return false
+	}
+	var hasIfscope, hasGateway bool
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != "flags:" {
+			continue
+		}
+		raw := strings.Trim(strings.Join(fields[1:], ""), "<>")
+		for _, tok := range strings.Split(raw, ",") {
+			switch strings.TrimSpace(tok) {
+			case "IFSCOPE":
+				hasIfscope = true
+			case "GATEWAY":
+				hasGateway = true
+			}
+		}
+		break
+	}
+	return hasIfscope && hasGateway
 }
 
 func (d *darwinVpnOSDriver) reconcileTunnelRoutesLocked(req vpnOSApplyRequest) error {

@@ -924,7 +924,7 @@ func TestDarwinVpnOSDriver_UnderlayIfscopeRoute(t *testing.T) {
 				return "gateway: 192.168.0.1\ninterface: en0\n", nil
 			case name == "route" && len(args) == 5 && args[1] == "get" && args[2] == "-ifscope" && args[3] == "en0" && args[4] == "default":
 				if hasIfscope {
-					return "gateway: 192.168.0.1\ninterface: en0\n", nil
+					return "gateway: 192.168.0.1\ninterface: en0\nflags: <UP,GATEWAY,DONE,STATIC,PRCLONING,IFSCOPE,GLOBAL>\n", nil
 				}
 				return "route: writing to routing socket: not in table\n", errors.New("exit status 1")
 			case name == "route" && len(args) == 6 && args[1] == "add" && args[2] == "-ifscope" && args[3] == "en0" && args[4] == "default" && args[5] == "192.168.0.1":
@@ -993,7 +993,7 @@ func TestDarwinVpnOSDriver_UnderlayIfscopeRoute(t *testing.T) {
 			case name == "route" && len(args) == 3 && args[1] == "get" && args[2] == "default":
 				return "gateway: 192.168.0.1\ninterface: en0\n", nil
 			case name == "route" && len(args) == 5 && args[1] == "get" && args[2] == "-ifscope" && args[3] == "en0" && args[4] == "default":
-				return "gateway: 192.168.0.1\ninterface: en0\n", nil
+				return "gateway: 192.168.0.1\ninterface: en0\nflags: <UP,GATEWAY,DONE,STATIC,PRCLONING,IFSCOPE,GLOBAL>\n", nil
 			case name == "networksetup" && len(args) >= 1 && args[0] == "-listnetworkserviceorder":
 				return "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n", nil
 			case name == "netstat":
@@ -1032,6 +1032,47 @@ func TestDarwinVpnOSDriver_UnderlayIfscopeRoute(t *testing.T) {
 		}
 	})
 
+	t.Run("userspace when route get -ifscope returns exit 0 without IFSCOPE flag adds route and records ownership", func(t *testing.T) {
+		pfEnabled := false
+		var cmds []string
+		d := newTestDarwinDriver(t, func(name string, args ...string) (string, error) {
+			cmds = append(cmds, name+" "+strings.Join(args, " "))
+			switch {
+			case name == "route" && len(args) == 3 && args[1] == "get" && args[2] == "default":
+				return "gateway: 192.168.0.1\ninterface: en0\n", nil
+			case name == "route" && len(args) == 5 && args[1] == "get" && args[2] == "-ifscope" && args[3] == "en0" && args[4] == "default":
+				return "   route to: default\ndestination: default\n       mask: default\n    gateway: 192.168.0.1\n  interface: en0\n      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>\n", nil
+			case name == "networksetup" && len(args) >= 1 && args[0] == "-listnetworkserviceorder":
+				return "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n", nil
+			case name == "netstat":
+				return "192.168.0/24       link#14            UCS            en0\n", nil
+			case name == "pfctl" && len(args) == 2 && args[0] == "-s" && args[1] == "info":
+				if pfEnabled {
+					return "Status: Enabled\n", nil
+				}
+				return "Status: Disabled\n", nil
+			case name == "pfctl" && len(args) >= 2 && args[0] == "-E":
+				pfEnabled = true
+				return "pf enabled\nToken : 112233\n", nil
+			}
+			return "", nil
+		})
+
+		require.NoError(t, d.ApplyWithPolicy(vpnOSApplyRequest{
+			TunDev:           "utun5",
+			DefaultViaTunnel: true,
+		}, vpnOSRoutePolicy{
+			DefaultAction: "direct",
+			DirectMode:    "userspace",
+		}))
+		assert.Contains(t, cmds, "route -n add -ifscope en0 default 192.168.0.1")
+		assert.Equal(t, "en0", d.state.UnderlayIfscopeIface)
+		assert.Equal(t, "192.168.0.1", d.state.UnderlayIfscopeGW)
+		persisted := readPersistedStateMap(t, d.statePath())
+		assert.Equal(t, "en0", persisted["underlayIfscopeIface"])
+		assert.Equal(t, "192.168.0.1", persisted["underlayIfscopeGW"])
+	})
+
 	t.Run("network switch deletes old ifscope route and adds new one", func(t *testing.T) {
 		gw := "192.168.0.1"
 		iface := "en0"
@@ -1045,7 +1086,7 @@ func TestDarwinVpnOSDriver_UnderlayIfscopeRoute(t *testing.T) {
 				return "gateway: " + gw + "\ninterface: " + iface + "\n", nil
 			case name == "route" && len(args) == 5 && args[1] == "get" && args[2] == "-ifscope" && args[4] == "default":
 				if ifscope[args[3]] {
-					return "gateway: " + gw + "\ninterface: " + args[3] + "\n", nil
+					return "gateway: " + gw + "\ninterface: " + args[3] + "\nflags: <UP,GATEWAY,DONE,STATIC,PRCLONING,IFSCOPE,GLOBAL>\n", nil
 				}
 				return "route: writing to routing socket: not in table\n", errors.New("exit status 1")
 			case name == "route" && len(args) == 6 && args[1] == "add" && args[2] == "-ifscope" && args[4] == "default":
