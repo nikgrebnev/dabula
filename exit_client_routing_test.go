@@ -702,3 +702,254 @@ func TestExitClient_OnRouteChangeReentrantReloadAndConfigure(t *testing.T) {
 	assert.Equal(t, int32(3), stage.Load())
 	assert.Equal(t, exitB, ec.Snapshot(time.Now()).ActiveExit)
 }
+
+func TestExitClient_BlockedExitsRouteSetsGroupsAndSplitRoutesException(t *testing.T) {
+	exitA := netip.MustParseAddr("10.100.0.10")
+	exitB := netip.MustParseAddr("10.100.0.11")
+	exitC := netip.MustParseAddr("10.100.0.12")
+	groupPath := writeTempCIDRFile(t, "blocked-group.cidr", "198.51.100.0/24\n")
+	viaPath := writeTempCIDRFile(t, "blocked-via.cidr", "203.0.113.0/24\n")
+
+	reg := routetable.NewRegistry(nil)
+	defer reg.Close()
+
+	var warmMu sync.Mutex
+	warmed := make(map[netip.Addr]int)
+
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultAction:         "direct",
+			DefaultActionExplicit: true,
+			Exits:                 []netip.Addr{exitA, exitB},
+			BlockedExits:          []netip.Addr{exitA},
+			StandbyWarmupInterval: 10 * time.Second,
+			ExitGroups: map[string][]netip.Addr{
+				"eu": {exitA, exitB},
+			},
+			SplitRoutes: []ExitSplitRoute{
+				// Explicit split_routes MUST still route via exitA even though exitA is blocked!
+				{CIDR: netip.MustParsePrefix("192.0.2.0/24"), Via: exitA},
+			},
+			RouteSets: []ExitRouteSetConfig{
+				{Name: "rs-group", Type: "cidr", Path: groupPath, Action: "via", ExitGroup: "eu"},
+				{Name: "rs-via", Type: "cidr", Path: viaPath, Action: "via", Via: []netip.Addr{exitA, exitC}},
+			},
+		},
+		Logger:             test.NewLogger(),
+		RouteTableRegistry: reg,
+		WarmPeer: func(ip netip.Addr) {
+			warmMu.Lock()
+			warmed[ip]++
+			warmMu.Unlock()
+		},
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, ec.Close()) }()
+
+	// RouteExplicit & RouteExplain skip blocked exitA in group and via route_sets, picking exitB and exitC.
+	dec, gw := ec.RouteExplicit(makeAppFlowPacket(iputil.IPProtocolTCP, 10001, 443, "198.51.100.10"))
+	assert.Equal(t, exitRoutePeer, dec)
+	assert.Equal(t, exitB, gw)
+	res := ec.RouteExplain(netip.MustParseAddr("198.51.100.10"), nil, nil, nil)
+	assert.Equal(t, "peer", res.Decision)
+	assert.Equal(t, exitB, res.Target)
+
+	dec, gw = ec.RouteExplicit(makeAppFlowPacket(iputil.IPProtocolTCP, 10002, 443, "203.0.113.10"))
+	assert.Equal(t, exitRoutePeer, dec)
+	assert.Equal(t, exitC, gw)
+
+	// Explicit split_routes via blocked exitA MUST remain intact.
+	dec, gw = ec.RouteExplicit(makeAppFlowPacket(iputil.IPProtocolTCP, 10003, 443, "192.0.2.10"))
+	assert.Equal(t, exitRoutePeer, dec)
+	assert.Equal(t, exitA, gw)
+
+	// Locally blocking exitB too leaves rs-group with zero candidates -> fail closed to exitRouteDrop.
+	_, err = ec.BlockExit(exitB)
+	require.NoError(t, err)
+	dec, gw = ec.RouteExplicit(makeAppFlowPacket(iputil.IPProtocolTCP, 10004, 443, "198.51.100.10"))
+	assert.Equal(t, exitRouteDrop, dec)
+	assert.False(t, gw.IsValid())
+	res = ec.RouteExplain(netip.MustParseAddr("198.51.100.10"), nil, nil, nil)
+	assert.Equal(t, "drop", res.Decision)
+
+	// Warmup targets exclude blocked exits from route_sets & exit_groups (exitB is blocked, exitC is unblocked).
+	ec.warmStandbyExits()
+	warmMu.Lock()
+	assert.Zero(t, warmed[exitB])
+	assert.GreaterOrEqual(t, warmed[exitC], 1)
+	warmMu.Unlock()
+
+	// Unblocking exitB restores exitB in rs-group immediately.
+	_, err = ec.UnblockExit(exitB)
+	require.NoError(t, err)
+	dec, gw = ec.RouteExplicit(makeAppFlowPacket(iputil.IPProtocolTCP, 10005, 443, "198.51.100.10"))
+	assert.Equal(t, exitRoutePeer, dec)
+	assert.Equal(t, exitB, gw)
+}
+
+func TestExitClient_BlockedExitsDynamicAppAndAllExitVPNIPs(t *testing.T) {
+	exitA := netip.MustParseAddr("10.100.0.10")
+	exitB := netip.MustParseAddr("10.100.0.11")
+	exitC := netip.MustParseAddr("10.100.0.12")
+	now := time.Unix(1_700_090_000, 0)
+
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultAction:         "direct",
+			DefaultActionExplicit: true,
+			Exits:                 []netip.Addr{exitA, exitB, exitC},
+			BlockedExits:          []netip.Addr{exitA},
+			SplitRoutes: []ExitSplitRoute{
+				// Explicit split_routes via blocked exitA MUST remain intact and in AllExitVPNIPs/hasExitPeer.
+				{CIDR: netip.MustParsePrefix("192.0.2.0/24"), Via: exitA},
+			},
+		},
+		Logger: test.NewLogger(),
+		Now:    func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, ec.Close()) }()
+
+	ec.SetConnectionUIDResolver(func(_ uint8, _ netip.Addr, _ uint16, _ netip.Addr, _ uint16) int32 {
+		return 1001
+	})
+	require.NoError(t, ec.SetAppExitRules([]AppExitRule{
+		{UID: 1001, Exits: []netip.Addr{exitB, exitC}},
+	}))
+
+	// Upserting a dynamic route via already-blocked exitA is rejected; exitB succeeds.
+	assert.Equal(t, 0, ec.UpsertDynamicSplitRoutes([]DynamicSplitRouteEntry{
+		{
+			Prefix: netip.MustParsePrefix("203.0.113.10/32"),
+			Route:  ExitSplitRoute{Via: exitA},
+			TTL:    time.Minute,
+			Domain: "blocked.example",
+		},
+	}))
+	assert.Equal(t, 1, ec.UpsertDynamicSplitRoutes([]DynamicSplitRouteEntry{
+		{
+			Prefix: netip.MustParsePrefix("203.0.113.20/32"),
+			Route:  ExitSplitRoute{Via: exitB},
+			TTL:    time.Minute,
+			Domain: "dyn.example",
+		},
+	}))
+
+	// Before blocking exitB: dynamic route, app rule (populates flow cache), hasExitPeer, AllExitVPNIPs all use exitB.
+	dec, gw := ec.RouteExplicit(makeAppFlowPacket(iputil.IPProtocolTCP, 11001, 443, "203.0.113.20"))
+	assert.Equal(t, exitRoutePeer, dec)
+	assert.Equal(t, exitB, gw)
+	assert.Equal(t, exitB, ec.RouteExplain(netip.MustParseAddr("203.0.113.20"), nil, nil, nil).Target)
+
+	appPkt := makeAppFlowPacket(iputil.IPProtocolTCP, 11002, 443, "198.51.100.50")
+	dec, gw = ec.RouteDefault(appPkt)
+	assert.Equal(t, exitRoutePeer, dec)
+	assert.Equal(t, exitB, gw)
+	assert.True(t, ec.hasExitPeer(exitB))
+	assert.ElementsMatch(t, []netip.Addr{exitA, exitB, exitC}, ec.AllExitVPNIPs())
+
+	// knownExitIPsLocked excludes blocked exitA unless present in static split_routes.
+	ec.mu.Lock()
+	known := ec.knownExitIPsLocked()
+	ec.mu.Unlock()
+	assert.Contains(t, known, exitB)
+	assert.Contains(t, known, exitC)
+
+	// Block exitB -> dynamic route skips exitB, cached app flow immediately switches to exitC,
+	// hasExitPeer(exitB) is false, AllExitVPNIPs excludes exitB, knownExitIPsLocked excludes exitB.
+	_, err = ec.BlockExit(exitB)
+	require.NoError(t, err)
+
+	dec, gw = ec.RouteExplicit(makeAppFlowPacket(iputil.IPProtocolTCP, 11003, 443, "203.0.113.20"))
+	assert.Equal(t, exitRouteNoMatch, dec)
+	assert.False(t, gw.IsValid())
+	explain := ec.RouteExplain(netip.MustParseAddr("203.0.113.20"), nil, nil, nil)
+	assert.Equal(t, "direct", explain.Decision)
+	assert.NotEqual(t, "layer4:dynamic_split", explain.Layer)
+
+	dec, gw = ec.RouteDefault(appPkt)
+	assert.Equal(t, exitRoutePeer, dec)
+	assert.Equal(t, exitC, gw)
+
+	assert.False(t, ec.hasExitPeer(exitB))
+	assert.ElementsMatch(t, []netip.Addr{exitA, exitC}, ec.AllExitVPNIPs())
+	ec.mu.Lock()
+	known = ec.knownExitIPsLocked()
+	ec.mu.Unlock()
+	assert.NotContains(t, known, exitB)
+
+	// Block exitC as well -> app rule has zero unblocked exits and fails closed with exitRouteDrop.
+	_, err = ec.BlockExit(exitC)
+	require.NoError(t, err)
+	dec, gw = ec.RouteDefault(appPkt)
+	assert.Equal(t, exitRouteDrop, dec)
+	assert.False(t, gw.IsValid())
+	assert.False(t, ec.hasExitPeer(exitC))
+	assert.Equal(t, []netip.Addr{exitA}, ec.AllExitVPNIPs())
+
+	// Explicit static split_routes via blocked exitA stays intact.
+	dec, gw = ec.RouteExplicit(makeAppFlowPacket(iputil.IPProtocolTCP, 11004, 443, "192.0.2.10"))
+	assert.Equal(t, exitRoutePeer, dec)
+	assert.Equal(t, exitA, gw)
+	assert.True(t, ec.hasExitPeer(exitA))
+
+	// Unblocking exitB restores both the dynamic route and the app rule.
+	_, err = ec.UnblockExit(exitB)
+	require.NoError(t, err)
+	dec, gw = ec.RouteExplicit(makeAppFlowPacket(iputil.IPProtocolTCP, 11005, 443, "203.0.113.20"))
+	assert.Equal(t, exitRoutePeer, dec)
+	assert.Equal(t, exitB, gw)
+	dec, gw = ec.RouteDefault(appPkt)
+	assert.Equal(t, exitRoutePeer, dec)
+	assert.Equal(t, exitB, gw)
+	assert.True(t, ec.hasExitPeer(exitB))
+}
+
+func TestExitClient_ConcurrentSelectActiveExitDuringConfigureCompile(t *testing.T) {
+	exitA := netip.MustParseAddr("10.100.0.10")
+	exitDisc := netip.MustParseAddr("10.100.0.20")
+	listPath := writeTempCIDRFile(t, "concurrent-compile.cidr", "198.51.100.0/24\n")
+
+	reg := routetable.NewRegistry(nil)
+	defer reg.Close()
+
+	enteredResolver := make(chan struct{})
+	releaseResolver := make(chan struct{})
+
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultAction: "exit",
+			Exits:         []netip.Addr{exitA},
+		},
+		Logger:             test.NewLogger(),
+		RouteTableRegistry: reg,
+		RouteSetResolver: func(assetID string) (string, bool) {
+			if assetID == "slow-asset" {
+				close(enteredResolver)
+				<-releaseResolver
+				return listPath, true
+			}
+			return "", false
+		},
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, ec.Close()) }()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- ec.Configure(ExitClientUpdate{
+			RouteSets: &[]ExitRouteSetConfig{
+				{Name: "rs-slow", Type: "cidr", Asset: "slow-asset", Action: "direct"},
+			},
+		})
+	}()
+
+	<-enteredResolver
+	require.NoError(t, ec.SelectActiveExit(exitDisc))
+	close(releaseResolver)
+
+	require.NoError(t, <-done)
+	snap := ec.Snapshot(time.Now())
+	assert.Equal(t, exitDisc, snap.ActiveExit)
+	assert.Equal(t, exitDisc.String(), snap.ManualExit)
+}

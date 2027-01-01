@@ -75,6 +75,24 @@ func attachVpnCommands(reg *commands.Registry, f *Interface) {
 		},
 	})
 
+	reg.Register(&commands.Command{
+		Name:             commands.VpnExitBlock,
+		ShortDescription: "Blocks an exit node locally",
+		Help:             "Usage: vpn-exit-block <vpn_ip>. Adds an exit node to the local blocklist and fails over immediately if active.",
+		Run: func(fs any, a []string) (commands.Result, error) {
+			return runVpnExitBlock(f, true, a)
+		},
+	})
+
+	reg.Register(&commands.Command{
+		Name:             commands.VpnExitUnblock,
+		ShortDescription: "Unblocks a locally blocked exit node",
+		Help:             "Usage: vpn-exit-unblock <vpn_ip>. Removes an exit node from the local blocklist (config/policy blocks cannot be unblocked locally).",
+		Run: func(fs any, a []string) (commands.Result, error) {
+			return runVpnExitBlock(f, false, a)
+		},
+	})
+
 	reg.Register(commands.Flagged(&commands.Command{
 		Name:             commands.VpnSplitAdd,
 		ShortDescription: "Adds or updates a split-routing CIDR rule",
@@ -213,7 +231,11 @@ func runVpnOn(f *Interface, s *vpnOnFlags, a []string) (commands.Result, error) 
 	if cur.DefaultAction != "" && cur.ActiveExit.IsValid() {
 		return commands.Did("VPN enabled (active exit: %s, default action: %s)", cur.ActiveExit.String(), cur.DefaultAction), nil
 	}
-	return commands.Did("VPN enabled (active exit: %s)", noneOr(cur.ActiveExit.String())), nil
+	activeStr := ""
+	if cur.ActiveExit.IsValid() {
+		activeStr = cur.ActiveExit.String()
+	}
+	return commands.Did("VPN enabled (active exit: %s)", noneOr(activeStr)), nil
 }
 
 func buildVpnOnRequest(s *vpnOnFlags) (vpnPanelUpdateRequest, bool) {
@@ -336,6 +358,58 @@ func runVpnExit(f *Interface, a []string) (commands.Result, error) {
 	return commands.Did("Active exit switched to %s", ip.Unmap()), nil
 }
 
+func runVpnExitBlock(f *Interface, blocked bool, a []string) (commands.Result, error) {
+	if len(a) == 0 {
+		return commands.Failed("No exit VPN IP was provided"), nil
+	}
+	if len(a) > 1 {
+		return commands.Failed("expected a single exit VPN IP"), nil
+	}
+	ip, err := netip.ParseAddr(strings.TrimSpace(a[0]))
+	if err != nil {
+		return commands.Failed("invalid exit IP %q: %s", a[0], err), nil
+	}
+	ip = ip.Unmap()
+	if f == nil {
+		return commands.Failed("interface is unavailable"), nil
+	}
+	if f.vpnPanel != nil {
+		var st vpnPanelState
+		if blocked {
+			st, err = f.vpnPanel.BlockExit(ip)
+		} else {
+			st, err = f.vpnPanel.UnblockExit(ip)
+		}
+		if err != nil {
+			return commands.Failed("%s", err), nil
+		}
+		if blocked {
+			return commands.Did("Exit %s blocked (active exit: %s)", ip, noneOr(st.ExitClient.ActiveExit)), nil
+		}
+		return commands.Did("Exit %s unblocked", ip), nil
+	}
+	if f.exitClient == nil {
+		return commands.Failed("exit_client is unavailable"), nil
+	}
+	var snap ExitClientSnapshot
+	if blocked {
+		snap, err = f.exitClient.BlockExit(ip)
+	} else {
+		snap, err = f.exitClient.UnblockExit(ip)
+	}
+	if err != nil {
+		return commands.Failed("%s", err), nil
+	}
+	if blocked {
+		activeStr := ""
+		if snap.ActiveExit.IsValid() {
+			activeStr = snap.ActiveExit.String()
+		}
+		return commands.Did("Exit %s blocked (active exit: %s)", ip, noneOr(activeStr)), nil
+	}
+	return commands.Did("Exit %s unblocked", ip), nil
+}
+
 func runVpnSplitAdd(f *Interface, s *vpnSplitAddFlags, a []string) (commands.Result, error) {
 	if len(a) > 0 {
 		return commands.Failed("vpn-split-add takes flags only; use -cidr <cidr>"), nil
@@ -454,11 +528,17 @@ func textVpnStatus(st vpnPanelState, w io.Writer) error {
 	if act != "drop" {
 		vpnState = "ON (" + act + ")"
 	}
+	activeExitText := noneOr(st.ExitClient.ActiveExit)
+	if st.ExitClient.ManualExit != "" && st.ExitClient.ManualExit == st.ExitClient.ActiveExit {
+		activeExitText += " (manual)"
+	}
 	lines := []string{
 		fmt.Sprintf("VPN: %s", vpnState),
-		fmt.Sprintf("Active Exit: %s", noneOr(st.ExitClient.ActiveExit)),
+		fmt.Sprintf("Active Exit: %s", activeExitText),
+		fmt.Sprintf("Manual Exit: %s", noneOr(st.ExitClient.ManualExit)),
 		fmt.Sprintf("Exits: %s (auto-failover=%s, auto-failback=%s)",
 			joinOrNone(st.ExitClient.Exits), onOff(st.ExitClient.AutoFailover), onOff(st.ExitClient.AutoFailback)),
+		fmt.Sprintf("Blocked Exits: %s", joinOrNone(st.ExitClient.BlockedExits)),
 	}
 	if st.ExitClient.PendingSync {
 		lines = append(lines, "Status: pending_sync")
@@ -490,7 +570,7 @@ func textVpnStatus(st vpnPanelState, w io.Writer) error {
 		lines = append(lines, fmt.Sprintf("Local Exit NAT: enabled=%v mtu=%d tcp=%d udp=%d rx=%d tx=%d denied=%d",
 			en.Enabled, en.MTU, en.TCPActive, en.UDPActive, en.RxPackets, en.TxPackets, en.DroppedDenied))
 	}
-	lines = append(lines, formatAvailableExitsLines(st.ExitClient.AvailableExits)...)
+	lines = append(lines, formatAvailableExitsLines(st.ExitClient.AvailableExits, st.ExitClient.ManualExit)...)
 	_, err := io.WriteString(w, strings.Join(lines, "\n")+"\n")
 	return err
 }
@@ -526,7 +606,7 @@ func formatVpnSplitLines(routes []ExitSplitRoute) []string {
 	return out
 }
 
-func formatAvailableExitsLines(exits []ExitNodeView) []string {
+func formatAvailableExitsLines(exits []ExitNodeView, manualExit string) []string {
 	if len(exits) == 0 {
 		return []string{"Available Exits: (none)"}
 	}
@@ -549,8 +629,21 @@ func formatAvailableExitsLines(exits []ExitNodeView) []string {
 		if name == "" {
 			name = "-"
 		}
-		out = append(out, fmt.Sprintf("  %s %s (%s) %s %s rtt=%.1fms loss=%.1f%%",
-			mark, e.VPNIP, name, health, path, e.RTTMs, e.LossPct))
+		var tags []string
+		if manualExit != "" && e.VPNIP.String() == manualExit {
+			tags = append(tags, "[manual]")
+		}
+		if e.BlockedByConfig {
+			tags = append(tags, "[blocked:config]")
+		} else if e.Blocked {
+			tags = append(tags, "[blocked]")
+		}
+		line := fmt.Sprintf("  %s %s (%s) %s %s rtt=%.1fms loss=%.1f%%",
+			mark, e.VPNIP, name, health, path, e.RTTMs, e.LossPct)
+		if len(tags) > 0 {
+			line += " " + strings.Join(tags, " ")
+		}
+		out = append(out, line)
 	}
 	return out
 }

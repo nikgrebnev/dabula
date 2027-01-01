@@ -156,6 +156,22 @@ vpn-exit
     	outputs as json
   -pretty
     	pretty prints json, assumes -json
+vpn-exit-block
+  short: Blocks an exit node locally
+  help: Usage: vpn-exit-block <vpn_ip>. Adds an exit node to the local blocklist and fails over immediately if active.
+  flags:
+  -json
+    	outputs as json
+  -pretty
+    	pretty prints json, assumes -json
+vpn-exit-unblock
+  short: Unblocks a locally blocked exit node
+  help: Usage: vpn-exit-unblock <vpn_ip>. Removes an exit node from the local blocklist (config/policy blocks cannot be unblocked locally).
+  flags:
+  -json
+    	outputs as json
+  -pretty
+    	pretty prints json, assumes -json
 vpn-external-ip
   short: Checks current external egress IP address
   help: 
@@ -186,6 +202,8 @@ vpn-on
     	Enable automatic exit failover
   -bypass string
     	Comma-separated bypass CIDRs
+  -default-action string
+    	Default exit routing action (exit or direct)
   -dns
     	Manage host DNS servers while VPN is active
   -dns-servers string

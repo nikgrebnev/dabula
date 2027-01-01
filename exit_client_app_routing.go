@@ -384,6 +384,7 @@ func (ec *exitClient) refreshAppHealthSnapshot(extraExits []netip.Addr) {
 	ec.mu.Lock()
 	coldGrace := ec.coldGraceLocked()
 	rebindGraceUntil := ec.rebindGraceUntil
+	blocked := ec.effectiveBlockedSetLocked()
 	ec.mu.Unlock()
 	inRebindGrace := !rebindGraceUntil.IsZero() && now.Before(rebindGraceUntil)
 
@@ -398,6 +399,9 @@ func (ec *exitClient) refreshAppHealthSnapshot(extraExits []netip.Addr) {
 			continue
 		}
 		ip := raw.Unmap()
+		if _, isBlk := blocked[ip]; isBlk {
+			continue
+		}
 		peers[ip] = ec.probeAndTrackColdLocked(ip, now, coldGrace, inRebindGrace)
 	}
 	ec.healthSnap.Store(&exitHealthSnapshot{peers: peers})
@@ -445,7 +449,7 @@ func (ec *exitClient) RouteDefault(fp *firewall.Packet) (exitRouteDecision, neti
 	}
 
 	if fp != nil && fp.RemoteAddr.IsValid() {
-		if dec, gw, matched := ec.routeAppRule(fp); matched {
+		if dec, gw, matched := ec.routeAppRule(fp, snap.blocked); matched {
 			return dec, gw
 		}
 	}
@@ -469,7 +473,7 @@ func (ec *exitClient) RouteDefault(fp *firewall.Packet) (exitRouteDecision, neti
 	}
 }
 
-func (ec *exitClient) routeAppRule(fp *firewall.Packet) (exitRouteDecision, netip.Addr, bool) {
+func (ec *exitClient) routeAppRule(fp *firewall.Packet, blocked map[netip.Addr]struct{}) (exitRouteDecision, netip.Addr, bool) {
 	// Zero-overhead fast path when per-app routing is unused.
 	appSnap := ec.appRulesSnap.Load()
 	if appSnap == nil || len(appSnap.byUID) == 0 {
@@ -497,7 +501,7 @@ func (ec *exitClient) routeAppRule(fp *firewall.Packet) (exitRouteDecision, neti
 	healthSnap := ec.healthSnap.Load()
 	if ec.flowCache != nil {
 		if entry, hit := ec.flowCache.lookup(key, appSnap.gen, now); hit {
-			return ec.resolveCachedFlow(key, entry, appSnap, healthSnap, now)
+			return ec.resolveCachedFlow(key, entry, appSnap, healthSnap, blocked, now)
 		}
 	}
 
@@ -522,7 +526,7 @@ func (ec *exitClient) routeAppRule(fp *firewall.Packet) (exitRouteDecision, neti
 		return exitRouteNoMatch, netip.Addr{}, false
 	}
 
-	chosen := selectBestExitFrom(allowed, healthSnap)
+	chosen := selectBestExitFrom(allowed, blocked, healthSnap)
 	if ec.flowCache != nil {
 		ec.flowCache.put(key, appFlowEntry{
 			uid:         uid,
@@ -557,6 +561,7 @@ func (ec *exitClient) resolveCachedFlow(
 	entry appFlowEntry,
 	appSnap *appRulesSnapshot,
 	healthSnap *exitHealthSnapshot,
+	blocked map[netip.Addr]struct{},
 	now time.Time,
 ) (exitRouteDecision, netip.Addr, bool) {
 	needRefresh := now.Sub(entry.lastRefresh) >= appFlowCacheSlidingRefresh
@@ -577,7 +582,8 @@ func (ec *exitClient) resolveCachedFlow(
 	if !ok || len(allowed) == 0 {
 		return exitRouteNoMatch, netip.Addr{}, false
 	}
-	stillAllowed := entry.exit.IsValid() && slices.Contains(allowed, entry.exit)
+	_, entryBlocked := blocked[entry.exit.Unmap()]
+	stillAllowed := entry.exit.IsValid() && !entryBlocked && slices.Contains(allowed, entry.exit)
 	stillHealthy := stillAllowed && isExitHealthyInSnap(healthSnap, entry.exit)
 	if stillHealthy && !needRefresh {
 		return exitRoutePeer, entry.exit, true
@@ -585,7 +591,7 @@ func (ec *exitClient) resolveCachedFlow(
 
 	chosen := entry.exit
 	if !stillHealthy {
-		chosen = selectBestExitFrom(allowed, healthSnap)
+		chosen = selectBestExitFrom(allowed, blocked, healthSnap)
 	}
 
 	ec.flowCache.mu.Lock()
@@ -617,18 +623,27 @@ func isExitHealthyInSnap(healthSnap *exitHealthSnapshot, ip netip.Addr) bool {
 	return h.isHealthy()
 }
 
-// selectBestExitFrom picks the lowest-RTT healthy exit from allowed using the
-// cached health snapshot. If all exits in allowed are unhealthy, it fails closed
-// to allowed[0] rather than leaking traffic to an unallowed exit.
-func selectBestExitFrom(allowed []netip.Addr, healthSnap *exitHealthSnapshot) netip.Addr {
+// selectBestExitFrom picks the lowest-RTT healthy unblocked exit from allowed
+// using the cached health snapshot. If all unblocked exits in allowed are
+// unhealthy, it fails closed to the first unblocked exit rather than leaking
+// traffic to an unallowed exit; if all exits in allowed are blocked, it returns
+// an invalid Addr so the caller fails closed with exitRouteDrop.
+func selectBestExitFrom(allowed []netip.Addr, blocked map[netip.Addr]struct{}, healthSnap *exitHealthSnapshot) netip.Addr {
 	if len(allowed) == 0 {
 		return netip.Addr{}
 	}
-	if healthSnap == nil || len(healthSnap.peers) == 0 {
-		return allowed[0]
+	candidates := allowed
+	if len(blocked) > 0 {
+		candidates = filterUnblockedExits(allowed, blocked)
+		if len(candidates) == 0 {
+			return netip.Addr{}
+		}
 	}
-	if best, ok := bestHealthyCandidate(allowed, netip.Addr{}, healthSnap.peers); ok {
+	if healthSnap == nil || len(healthSnap.peers) == 0 {
+		return candidates[0]
+	}
+	if best, ok := bestHealthyCandidate(candidates, netip.Addr{}, healthSnap.peers); ok {
 		return best
 	}
-	return allowed[0]
+	return candidates[0]
 }

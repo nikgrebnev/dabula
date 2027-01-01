@@ -98,6 +98,8 @@ func TestLocalSocketSurface(t *testing.T) {
 		commands.CloseTunnel,
 		commands.CreateTunnel,
 		commands.VpnExit,
+		commands.VpnExitBlock,
+		commands.VpnExitUnblock,
 		commands.VpnExternalIP,
 		commands.VpnOff,
 		commands.VpnOn,

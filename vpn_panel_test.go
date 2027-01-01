@@ -1332,3 +1332,233 @@ func TestVpnPanel_LoadTestEndpoint(t *testing.T) {
 	assert.Contains(t, rec.Header().Get("Content-Type"), "application/json")
 	assert.JSONEq(t, `{"network_id":"net1","bytes":{"bytes":1024}}`, rec.Body.String())
 }
+
+func TestVpnPanel_ManualAndBlockedExitPersistenceAndAPI(t *testing.T) {
+	ignore := goleak.IgnoreCurrent()
+	defer goleak.VerifyNone(t, ignore)
+
+	stateDir := t.TempDir()
+	exit1 := netip.MustParseAddr("10.42.0.10")
+	exit2 := netip.MustParseAddr("10.42.0.11")
+	exit3 := netip.MustParseAddr("10.42.0.12")
+
+	newPanel := func(alwaysOnCfg bool, cfgBlocked []netip.Addr) (*vpnPanel, *exitClient, *mockVpnOSDriver) {
+		l := test.NewLogger()
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{
+				Exits:        []netip.Addr{exit1, exit2, exit3},
+				BlockedExits: cfgBlocked,
+			},
+			Logger: l,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = ec.Close() })
+
+		ctrl := &Control{
+			f: &Interface{
+				hostMap:       NewHostMapFromConfig(l, config.NewC(l)),
+				exitClient:    ec,
+				myVpnAddrs:    []netip.Addr{netip.MustParseAddr("10.42.0.99")},
+				myVpnNetworks: []netip.Prefix{netip.MustParsePrefix("10.42.0.0/24")},
+				l:             l,
+			},
+			l: l,
+		}
+		cfg := defaultVpnPanelConfig()
+		cfg.Enabled = true
+		cfg.AlwaysOn = alwaysOnCfg
+		cfg.Listen = "127.0.0.1:0"
+		cfg.StateDir = stateDir
+		drv := newMockVpnOSDriver()
+		p, err := newVpnPanelFromConfig(context.Background(), l, nil, ctrl, cfg, drv)
+		require.NoError(t, err)
+		p.netChangeDebounce = 0
+		return p, ec, drv
+	}
+
+	postJSON := func(p *vpnPanel, path string, payload any) *httptest.ResponseRecorder {
+		p.mu.Lock()
+		host := p.boundAddr
+		p.mu.Unlock()
+		if host == "" {
+			host = "127.0.0.1:4288"
+		}
+		b, err := json.Marshal(payload)
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "http://"+host+path, bytes.NewReader(b))
+		req.Host = host
+		req.Header.Set("X-Nebula-Token", p.csrfToken)
+		req.Header.Set("Origin", "http://"+host)
+		rec := httptest.NewRecorder()
+		p.handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("always_on true persists manualExit, blockedExits, failover activeExit, and auto clear", func(t *testing.T) {
+		p1, ec1, drv1 := newPanel(true, []netip.Addr{exit3})
+		p1.Start()
+		defer func() { _ = p1.Close() }()
+		assert.Equal(t, 1, drv1.recoverCalls)
+
+		rec := postJSON(p1, "/api/vpn", map[string]any{
+			"alwaysOn":       true,
+			"defaultEnabled": true,
+			"killswitch":     true,
+		})
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		// Pin exit2 via /api/exit/select -> sets manualExit and persists desired.json.
+		rec = postJSON(p1, "/api/exit/select", map[string]any{"exit": exit2.String()})
+		require.Equal(t, http.StatusOK, rec.Code)
+		var st vpnPanelState
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &st))
+		assert.Equal(t, exit2.String(), st.ExitClient.ActiveExit)
+		assert.Equal(t, exit2.String(), st.ExitClient.ManualExit)
+		assert.Equal(t, []string{exit3.String()}, st.ExitClient.ConfigBlockedExits)
+
+		// Block exit2 via /api/exit/block -> immediate failover to exit1, clears manualExit, persists blockedExits.
+		rec = postJSON(p1, "/api/exit/block", map[string]any{"exit": exit2.String(), "blocked": true})
+		require.Equal(t, http.StatusOK, rec.Code)
+		var stBlocked vpnPanelState
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &stBlocked))
+		assert.Equal(t, exit1.String(), stBlocked.ExitClient.ActiveExit)
+		assert.Empty(t, stBlocked.ExitClient.ManualExit)
+		assert.Equal(t, []string{exit2.String()}, stBlocked.ExitClient.LocalBlockedExits)
+
+		// Selecting blocked exit returns 400.
+		rec = postJSON(p1, "/api/exit/select", map[string]any{"exit": exit2.String()})
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+
+		// Unblocking config-blocked exit returns 400.
+		rec = postJSON(p1, "/api/exit/block", map[string]any{"exit": exit3.String(), "blocked": false})
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+
+		// Restart with Always-On -> restores localBlockedExits=[exit2] and activeExit=exit1.
+		require.NoError(t, p1.Close())
+		p2, ec2, drv2 := newPanel(true, []netip.Addr{exit3})
+		p2.Start()
+		defer func() { _ = p2.Close() }()
+		assert.Equal(t, 0, drv2.recoverCalls)
+		snap2 := ec2.Snapshot(time.Now())
+		assert.Equal(t, exit1, snap2.ActiveExit)
+		assert.Equal(t, []string{exit2.String()}, snap2.LocalBlockedExits)
+
+		// Unblock exit2, select exit2, then clear via empty string -> "manualExit":"".
+		rec = postJSON(p2, "/api/exit/block", map[string]any{"exit": exit2.String(), "blocked": false})
+		require.Equal(t, http.StatusOK, rec.Code)
+		rec = postJSON(p2, "/api/exit/select", map[string]any{"exit": exit2.String()})
+		require.Equal(t, http.StatusOK, rec.Code)
+		rec = postJSON(p2, "/api/exit/select", map[string]any{"exit": ""})
+		require.Equal(t, http.StatusOK, rec.Code)
+		var stAuto vpnPanelState
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &stAuto))
+		assert.Empty(t, stAuto.ExitClient.ManualExit)
+		rawDesired, err := os.ReadFile(vpnPanelDesiredPath(stateDir))
+		require.NoError(t, err)
+		assert.Contains(t, string(rawDesired), `"manualExit": ""`)
+
+		// Simulate runtime activeExit change while desired.json exists -> onChangeLoop updates activeExit.
+		require.NoError(t, ec2.SelectActiveExit(exit2))
+		require.Eventually(t, func() bool {
+			ds, ok, err := loadVpnPanelDesiredState(stateDir)
+			return err == nil && ok && ds.ActiveExit == exit2.String()
+		}, 2*time.Second, 20*time.Millisecond)
+		_ = ec1
+	})
+
+	t.Run("always_on false restores blockedExits, manualExit, activeExit while still running Recover", func(t *testing.T) {
+		subDir := t.TempDir()
+		stateDir = subDir
+		p1, _, drv1 := newPanel(false, nil)
+		p1.Start()
+		defer func() { _ = p1.Close() }()
+		assert.Equal(t, 1, drv1.recoverCalls)
+
+		rec := postJSON(p1, "/api/exit/select", map[string]any{"exit": exit2.String()})
+		require.Equal(t, http.StatusOK, rec.Code)
+		rec = postJSON(p1, "/api/exit/block", map[string]any{"exit": exit1.String(), "blocked": true})
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.NoError(t, p1.Close())
+
+		p2, ec2, drv2 := newPanel(false, nil)
+		p2.Start()
+		defer func() { _ = p2.Close() }()
+		assert.Equal(t, 1, drv2.recoverCalls, "always_on false must still run driver.Recover()")
+		assert.Empty(t, drv2.applyCalls, "always_on false must not enable OS routes/killswitch")
+		snap2 := ec2.Snapshot(time.Now())
+		assert.Equal(t, exit2, snap2.ActiveExit)
+		assert.Equal(t, exit2.String(), snap2.ManualExit)
+		assert.Equal(t, []string{exit1.String()}, snap2.LocalBlockedExits)
+	})
+
+	t.Run("legacy v0.4.1 desired.json without manualExit promotes non-first activeExit", func(t *testing.T) {
+		legacyDir := t.TempDir()
+		stateDir = legacyDir
+		legacyJSON := `{"alwaysOn":true,"defaultEnabled":true,"defaultAction":"exit","exits":["10.42.0.10","10.42.0.11"],"activeExit":"10.42.0.11"}`
+		require.NoError(t, os.WriteFile(vpnPanelDesiredPath(legacyDir), []byte(legacyJSON), 0o600))
+
+		p, ec, _ := newPanel(true, nil)
+		p.Start()
+		defer func() { _ = p.Close() }()
+		snap := ec.Snapshot(time.Now())
+		assert.Equal(t, exit2, snap.ActiveExit)
+		assert.Equal(t, exit2.String(), snap.ManualExit)
+	})
+
+	t.Run("syncDesiredActiveExitOnChangeLocked persists manualExit so legacy nil does not promote failover and cleared stays cleared", func(t *testing.T) {
+		syncDir := t.TempDir()
+		stateDir = syncDir
+		legacyJSON := `{"alwaysOn":true,"defaultEnabled":true,"defaultAction":"exit","exits":["10.42.0.10","10.42.0.11"],"activeExit":"10.42.0.10"}`
+		require.NoError(t, os.WriteFile(vpnPanelDesiredPath(syncDir), []byte(legacyJSON), 0o600))
+
+		p, ec, _ := newPanel(true, nil)
+		p.Start()
+		snap := ec.Snapshot(time.Now())
+		assert.Equal(t, exit1, snap.ActiveExit)
+		assert.Empty(t, snap.ManualExit)
+
+		// Auto-failover/switch to exit2 in auto mode (manualExit=="") must write manualExit:"" to desired.json.
+		zeroAddr := netip.Addr{}
+		require.NoError(t, ec.Configure(ExitClientUpdate{ActiveExit: &exit2, ManualExit: &zeroAddr}))
+		require.Eventually(t, func() bool {
+			ds, ok, err := loadVpnPanelDesiredState(syncDir)
+			return err == nil && ok && ds.ActiveExit == exit2.String() && ds.ManualExit != nil && *ds.ManualExit == ""
+		}, 2*time.Second, 20*time.Millisecond)
+		require.NoError(t, p.Close())
+
+		// Restarting must NOT promote exit2 to manualExit and records LastSwitchReason="restore".
+		p2, ec2, _ := newPanel(true, nil)
+		p2.Start()
+		defer func() { _ = p2.Close() }()
+		snap2 := ec2.Snapshot(time.Now())
+		assert.Equal(t, exit2, snap2.ActiveExit)
+		assert.Empty(t, snap2.ManualExit)
+		assert.Equal(t, "restore", snap2.LastSwitchReason)
+	})
+
+	t.Run("auto-mode restore skips activeExit removed from effective exits", func(t *testing.T) {
+		for _, alwaysOnCfg := range []bool{false, true} {
+			subDir := t.TempDir()
+			stateDir = subDir
+			removedExit := netip.MustParseAddr("10.42.0.55")
+			exits := []string{exit1.String(), exit2.String()}
+			emptyManual := ""
+			ds := vpnPanelDesiredState{
+				AlwaysOn:       alwaysOnCfg,
+				DefaultEnabled: true,
+				DefaultAction:  "exit",
+				Exits:          exits,
+				ActiveExit:     removedExit.String(),
+				ManualExit:     &emptyManual,
+			}
+			require.NoError(t, saveVpnPanelDesiredState(subDir, ds))
+
+			p, ec, _ := newPanel(alwaysOnCfg, nil)
+			p.Start()
+			snap := ec.Snapshot(time.Now())
+			assert.Equal(t, exit1, snap.ActiveExit)
+			assert.Empty(t, snap.ManualExit)
+			require.NoError(t, p.Close())
+		}
+	})
+}

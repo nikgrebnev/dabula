@@ -1510,6 +1510,127 @@ func TestNewStoreDirAndFilePaths(t *testing.T) {
 	})
 }
 
+func TestExitClientBlockedExits(t *testing.T) {
+	t.Run("schema validation accepts node names and IPs and rejects invalid refs on profile and node", func(t *testing.T) {
+		topo := makeRealisticTopology()
+		deskProf := topo.Profiles["desktop"]
+		deskProf.ExitClient = &ExitClientSpec{
+			BlockedExits: []string{"gw-eu-1", "10.100.0.2"},
+		}
+		topo.Profiles["desktop"] = deskProf
+		topo.Nodes[3].ExitClient = &ExitClientSpec{
+			Exits:        []string{"gw-eu-1", "gw-eu-2"},
+			BlockedExits: []string{"10.100.0.1"},
+		}
+		if err := topo.Validate(); err != nil {
+			t.Fatalf("expected valid blocked_exits, got %v", err)
+		}
+
+		badNodeTopo := makeRealisticTopology()
+		badNodeTopo.Nodes[3].ExitClient = &ExitClientSpec{
+			Exits:        []string{"gw-eu-1"},
+			BlockedExits: []string{"nonexistent-exit"},
+		}
+		if err := badNodeTopo.Validate(); err == nil || !strings.Contains(err.Error(), "blocked_exits[0]") {
+			t.Fatalf("expected node blocked_exits error, got %v", err)
+		}
+
+		badProfTopo := makeRealisticTopology()
+		bp := badProfTopo.Profiles["desktop"]
+		bp.ExitClient = &ExitClientSpec{
+			BlockedExits: []string{"not-an-ip-or-node"},
+		}
+		badProfTopo.Profiles["desktop"] = bp
+		if err := badProfTopo.Validate(); err == nil || !strings.Contains(err.Error(), "profiles.desktop.exit_client.blocked_exits[0]") {
+			t.Fatalf("expected profile blocked_exits error, got %v", err)
+		}
+	})
+
+	t.Run("mergeExitClientSpec unions and dedupes profile and node blocked_exits", func(t *testing.T) {
+		base := &ExitClientSpec{
+			Exits:        []string{"gw-eu-1", "gw-eu-2"},
+			BlockedExits: []string{"gw-eu-1", "10.100.0.2"},
+		}
+		over := &ExitClientSpec{
+			BlockedExits: []string{" 10.100.0.2 ", "10.100.0.3"},
+		}
+		merged := mergeExitClientSpec(base, over)
+		want := []string{"gw-eu-1", "10.100.0.2", "10.100.0.3"}
+		if len(merged.BlockedExits) != len(want) {
+			t.Fatalf("merged BlockedExits = %v, want %v", merged.BlockedExits, want)
+		}
+		for i := range want {
+			if merged.BlockedExits[i] != want[i] {
+				t.Fatalf("merged.BlockedExits[%d] = %q, want %q (full=%v)", i, merged.BlockedExits[i], want[i], merged.BlockedExits)
+			}
+		}
+
+		// Override without blocked_exits preserves profile blocked_exits.
+		mergedEmptyOver := mergeExitClientSpec(base, &ExitClientSpec{AutoFailback: boolPtr(true)})
+		if len(mergedEmptyOver.BlockedExits) != 2 || mergedEmptyOver.BlockedExits[0] != "gw-eu-1" || mergedEmptyOver.BlockedExits[1] != "10.100.0.2" {
+			t.Fatalf("expected profile blocked_exits preserved, got %v", mergedEmptyOver.BlockedExits)
+		}
+	})
+
+	t.Run("CompileNode emits exit_client.blocked_exits in YAML and Hot.BlockedExits in bundle", func(t *testing.T) {
+		topo := makeRealisticTopology()
+		deskProf := topo.Profiles["desktop"]
+		deskProf.ExitClient = &ExitClientSpec{
+			BlockedExits: []string{"gw-eu-1"},
+		}
+		topo.Profiles["desktop"] = deskProf
+		topo.Nodes[3].ExitClient = &ExitClientSpec{
+			Exits:        []string{"gw-eu-1", "gw-eu-2"},
+			BlockedExits: []string{"gw-eu-1", "10.100.0.1", "desk-1"},
+		}
+		cn, err := CompileNode(topo, "desk-1", CompileOptions{})
+		if err != nil {
+			t.Fatalf("CompileNode(desk-1): %v", err)
+		}
+		parsed := mustParseYAMLMap(t, cn.NebulaYAML)
+		ecMap, ok := parsed["exit_client"].(map[string]any)
+		if !ok {
+			t.Fatalf("missing exit_client section in YAML: %v", parsed["exit_client"])
+		}
+		gotYAMLBlocked := toStrings(t, ecMap["blocked_exits"])
+		if len(gotYAMLBlocked) != 1 || gotYAMLBlocked[0] != "10.100.0.1" {
+			t.Fatalf("exit_client.blocked_exits YAML = %v, want [10.100.0.1]", gotYAMLBlocked)
+		}
+		if len(cn.Bundle.Hot.BlockedExits) != 1 || cn.Bundle.Hot.BlockedExits[0] != "10.100.0.1" {
+			t.Fatalf("Bundle.Hot.BlockedExits = %v, want [10.100.0.1]", cn.Bundle.Hot.BlockedExits)
+		}
+	})
+
+	t.Run("extractStructuralYAML and bundleRequiresRestart treat blocked_exits as hot", func(t *testing.T) {
+		topo := makeRealisticTopology()
+		cnBase, err := CompileNode(topo, "desk-1", CompileOptions{})
+		if err != nil {
+			t.Fatalf("CompileNode base: %v", err)
+		}
+		topo.Rev++
+		topo.Nodes[3].ExitClient.BlockedExits = []string{"gw-eu-1"}
+		cnHot, err := CompileNode(topo, "desk-1", CompileOptions{})
+		if err != nil {
+			t.Fatalf("CompileNode hot: %v", err)
+		}
+
+		stBase, err := extractStructuralYAML(cnBase.NebulaYAML)
+		if err != nil {
+			t.Fatalf("extractStructuralYAML(base): %v", err)
+		}
+		stHot, err := extractStructuralYAML(cnHot.NebulaYAML)
+		if err != nil {
+			t.Fatalf("extractStructuralYAML(hot): %v", err)
+		}
+		if !yamlEqual(stBase, stHot) {
+			t.Fatalf("expected structural YAML equality when only blocked_exits changes")
+		}
+		if bundleRequiresRestart(cnBase.NebulaYAML, cnHot.Bundle, "/tmp/nebula.yml", true) {
+			t.Fatalf("expected bundleRequiresRestart=false for blocked_exits change")
+		}
+	})
+}
+
 func mustParseYAMLMap(t *testing.T, raw string) map[string]any {
 	t.Helper()
 	var out map[string]any

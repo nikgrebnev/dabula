@@ -704,3 +704,225 @@ func TestInside_FourStateRoutingPrecedence(t *testing.T) {
 		assert.Empty(t, tunQ.writes)
 	})
 }
+
+func TestBestFailbackCandidate_RTTHysteresis(t *testing.T) {
+	exitA := netip.MustParseAddr("10.42.0.10")
+	exitB := netip.MustParseAddr("10.42.0.11")
+	exits := []netip.Addr{exitA, exitB}
+
+	t.Run("does not flap on equal RTT (6.6ms vs 6.6ms)", func(t *testing.T) {
+		health := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: true, RTTMs: 6.6},
+			exitB: {HasTunnel: true, Reachable: true, RTTMs: 6.6},
+		}
+		_, ok := bestFailbackCandidate(exits, exitB, health[exitB], health)
+		assert.False(t, ok)
+	})
+
+	t.Run("does not flap on small jitter (13.8ms vs 15.5ms)", func(t *testing.T) {
+		health := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: true, RTTMs: 13.8},
+			exitB: {HasTunnel: true, Reachable: true, RTTMs: 15.5},
+		}
+		_, ok := bestFailbackCandidate(exits, exitB, health[exitB], health)
+		assert.False(t, ok)
+	})
+
+	t.Run("does not flap when improvement is below max(5ms, 15%)", func(t *testing.T) {
+		// 2.0ms vs 4.0ms is 50% faster, but only 2ms absolute (<5ms floor).
+		healthLow := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: true, RTTMs: 2.0},
+			exitB: {HasTunnel: true, Reachable: true, RTTMs: 4.0},
+		}
+		_, ok := bestFailbackCandidate(exits, exitB, healthLow[exitB], healthLow)
+		assert.False(t, ok)
+
+		// 90.0ms vs 100.0ms is 10ms faster (>=5ms), but only 10% (<15% margin = 15ms).
+		healthHigh := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: true, RTTMs: 90.0},
+			exitB: {HasTunnel: true, Reachable: true, RTTMs: 100.0},
+		}
+		_, ok = bestFailbackCandidate(exits, exitB, healthHigh[exitB], healthHigh)
+		assert.False(t, ok)
+	})
+
+	t.Run("fails back to higher priority when improvement meets max(5ms, 15%)", func(t *testing.T) {
+		healthAbs := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: true, RTTMs: 20.0},
+			exitB: {HasTunnel: true, Reachable: true, RTTMs: 25.5},
+		}
+		cand, ok := bestFailbackCandidate(exits, exitB, healthAbs[exitB], healthAbs)
+		require.True(t, ok)
+		assert.Equal(t, exitA, cand)
+
+		healthPct := map[netip.Addr]exitPeerHealth{
+			exitA: {HasTunnel: true, Reachable: true, RTTMs: 85.0},
+			exitB: {HasTunnel: true, Reachable: true, RTTMs: 100.0},
+		}
+		cand, ok = bestFailbackCandidate(exits, exitB, healthPct[exitB], healthPct)
+		require.True(t, ok)
+		assert.Equal(t, exitA, cand)
+	})
+
+	t.Run("activeIdx < 0 recovers to healthy in-pool candidate without RTT margin", func(t *testing.T) {
+		outOfPool := netip.MustParseAddr("10.42.0.99")
+		health := map[netip.Addr]exitPeerHealth{
+			outOfPool: {HasTunnel: true, Reachable: true, RTTMs: 10.0},
+			exitA:     {HasTunnel: true, Reachable: true, RTTMs: 40.0},
+			exitB:     {HasTunnel: true, Reachable: true, RTTMs: 25.0},
+		}
+		cand, ok := bestFailbackCandidate(exits, outOfPool, health[outOfPool], health)
+		require.True(t, ok)
+		assert.Equal(t, exitB, cand)
+
+		// Also recovers to unmeasured healthy candidate when active is measured.
+		healthUnmeasured := map[netip.Addr]exitPeerHealth{
+			outOfPool: {HasTunnel: true, Reachable: true, RTTMs: 10.0},
+			exitA:     {HasTunnel: true, Reachable: true, RTTMs: 0},
+		}
+		cand, ok = bestFailbackCandidate(exits, outOfPool, healthUnmeasured[outOfPool], healthUnmeasured)
+		require.True(t, ok)
+		assert.Equal(t, exitA, cand)
+	})
+}
+
+func TestExitClient_BlockedExitsEnforcementAndLifecycle(t *testing.T) {
+	exitA := netip.MustParseAddr("10.42.0.10")
+	exitB := netip.MustParseAddr("10.42.0.11")
+	exitC := netip.MustParseAddr("10.42.0.12")
+	exitDisc := netip.MustParseAddr("10.42.0.20")
+	t0 := time.Unix(1_700_080_000, 0)
+
+	var mu sync.Mutex
+	health := map[netip.Addr]exitPeerHealth{
+		exitA:    {HasTunnel: true, Reachable: true, RTTMs: 10},
+		exitB:    {HasTunnel: true, Reachable: true, RTTMs: 20},
+		exitC:    {HasTunnel: true, Reachable: true, RTTMs: 15},
+		exitDisc: {HasTunnel: true, Reachable: true, RTTMs: 12},
+	}
+	var warmed []netip.Addr
+
+	// Startup skips config-blocked exitA and selects exitB.
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultAction:         "exit",
+			DefaultActionExplicit: true,
+			Exits:                 []netip.Addr{exitA, exitB, exitC},
+			BlockedExits:          []netip.Addr{exitA},
+			AutoFailover:          true,
+			AutoFailback:          true,
+			FailoverInterval:      2 * time.Second,
+			FailoverThreshold:     1,
+			StandbyWarmupInterval: 10 * time.Second,
+			StandbyWarmupCount:    2,
+		},
+		Logger: test.NewLogger(),
+		Now:    func() time.Time { return t0 },
+		Probe: func(ip netip.Addr, _ time.Time) exitPeerHealth {
+			mu.Lock()
+			defer mu.Unlock()
+			return health[ip]
+		},
+		MapNodes: func(time.Time) []exitNatMapNode {
+			return []exitNatMapNode{{VPNAddr: exitDisc, Name: "disc"}}
+		},
+		WarmPeer: func(ip netip.Addr) {
+			mu.Lock()
+			warmed = append(warmed, ip)
+			mu.Unlock()
+		},
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, ec.Close()) }()
+
+	snap := ec.Snapshot(t0)
+	assert.Equal(t, exitB, snap.ActiveExit)
+	assert.Equal(t, []string{exitA.String()}, snap.ConfigBlockedExits)
+	assert.Equal(t, []string{exitA.String()}, snap.BlockedExits)
+
+	// SelectActiveExit rejects config-blocked exit without mutating state.
+	err = ec.SelectActiveExit(exitA)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "blocked")
+	assert.Equal(t, exitB, ec.Snapshot(t0).ActiveExit)
+
+	// UnblockExit refuses config-blocked exit.
+	_, err = ec.UnblockExit(exitA)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "config")
+
+	// Standby warmup skips blocked exitA and warms unblocked standby exitC.
+	ec.warmStandbyExits()
+	mu.Lock()
+	assert.NotContains(t, warmed, exitA)
+	assert.Contains(t, warmed, exitC)
+	warmed = nil
+	mu.Unlock()
+
+	// Select exitB manually, then BlockExit(exitB): must immediately fail over to exitC with reason "blocked" and clear manualExit.
+	require.NoError(t, ec.SelectActiveExit(exitB))
+	assert.Equal(t, exitB.String(), ec.Snapshot(t0).ManualExit)
+
+	snap, err = ec.BlockExit(exitB)
+	require.NoError(t, err)
+	assert.Equal(t, exitC, snap.ActiveExit)
+	assert.Empty(t, snap.ManualExit)
+	assert.Equal(t, "blocked", snap.LastSwitchReason)
+	assert.Equal(t, []string{exitB.String()}, snap.LocalBlockedExits)
+	assert.Equal(t, []string{exitA.String(), exitB.String()}, snap.BlockedExits)
+
+	// SelectActiveExit rejects locally blocked exitB too.
+	err = ec.SelectActiveExit(exitB)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "blocked")
+
+	// Block discovered exit that is not in Exits; verify availableExits & Status include all blocked exits with flags.
+	_, err = ec.BlockExit(exitDisc)
+	require.NoError(t, err)
+
+	st := ec.Status(t0)
+	require.NotNil(t, st)
+	assert.Equal(t, []string{exitA.String(), exitB.String(), exitDisc.String()}, st.BlockedExits)
+	assert.Equal(t, []string{exitA.String()}, st.ConfigBlockedExits)
+	assert.Equal(t, []string{exitB.String(), exitDisc.String()}, st.LocalBlockedExits)
+
+	byIP := make(map[netip.Addr]ExitNodeView, len(st.AvailableExits))
+	for _, v := range st.AvailableExits {
+		byIP[v.VPNIP] = v
+	}
+	require.Contains(t, byIP, exitA)
+	assert.True(t, byIP[exitA].Blocked)
+	assert.True(t, byIP[exitA].BlockedByConfig)
+	require.Contains(t, byIP, exitB)
+	assert.True(t, byIP[exitB].Blocked)
+	assert.False(t, byIP[exitB].BlockedByConfig)
+	require.Contains(t, byIP, exitDisc)
+	assert.True(t, byIP[exitDisc].Blocked)
+	assert.False(t, byIP[exitDisc].BlockedByConfig)
+
+	// Auto-failover and auto-failback never pick blocked exits even if they have lower RTT.
+	ec.SetExitPool([]netip.Addr{exitA, exitB, exitC})
+	ec.evaluateFailover(t0.Add(2 * time.Second))
+	assert.Equal(t, exitC, ec.Snapshot(t0).ActiveExit)
+
+	// Blocking the last remaining exit (exitC) leaves ActiveExit invalid (zero) and routes drop.
+	snap, err = ec.BlockExit(exitC)
+	require.NoError(t, err)
+	assert.False(t, snap.ActiveExit.IsValid())
+	assert.Equal(t, "blocked", snap.LastSwitchReason)
+	dec, _ := ec.RouteDefault(makeAppFlowPacket(iputil.IPProtocolTCP, 50000, 443, "1.1.1.1"))
+	assert.Equal(t, exitRouteDrop, dec)
+
+	// Unblocking exitB restores availability via failover/SetLocalBlockedExits.
+	snap, err = ec.UnblockExit(exitB)
+	require.NoError(t, err)
+	assert.NotContains(t, snap.BlockedExits, exitB.String())
+	ec.evaluateFailover(t0.Add(4 * time.Second))
+	assert.Equal(t, exitB, ec.Snapshot(t0).ActiveExit)
+
+	// SetLocalBlockedExits(nil) clears local blocks while preserving config blocks.
+	snap, err = ec.SetLocalBlockedExits(nil)
+	require.NoError(t, err)
+	assert.Empty(t, snap.LocalBlockedExits)
+	assert.Equal(t, []string{exitA.String()}, snap.BlockedExits)
+}

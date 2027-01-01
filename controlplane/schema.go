@@ -372,6 +372,7 @@ type ExitClientSpec struct {
 	DirectMode            string           `yaml:"direct_mode,omitempty" json:"direct_mode,omitempty"`
 	ExitGroup             string           `yaml:"exit_group,omitempty" json:"exit_group,omitempty"`
 	Exits                 []string         `yaml:"exits,omitempty" json:"exits,omitempty"`
+	BlockedExits          []string         `yaml:"blocked_exits,omitempty" json:"blocked_exits,omitempty"`
 	PinManualExit         *bool            `yaml:"pin_manual_exit,omitempty" json:"pin_manual_exit,omitempty"`
 	AutoFailover          *bool            `yaml:"auto_failover,omitempty" json:"auto_failover,omitempty"`
 	AutoFailback          *bool            `yaml:"auto_failback,omitempty" json:"auto_failback,omitempty"`
@@ -1204,6 +1205,9 @@ func (t *Topology) validateProfile(name string, p *NodeProfile) error {
 			return fmt.Errorf("%s.proxy_router references unknown profile %q", prefix, p.ProxyRouter)
 		}
 	}
+	if err := t.validateExitClientSpec(prefix+".exit_client", p.ExitClient); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -1648,10 +1652,13 @@ func (t *Topology) validateProxyRouter(prefix string, pr *ProxyRouterProfile) er
 }
 
 func (t *Topology) validateExitClientForNode(nodeID string, ec *ExitClientSpec) error {
+	return t.validateExitClientSpec(fmt.Sprintf("node %q exit_client", nodeID), ec)
+}
+
+func (t *Topology) validateExitClientSpec(prefix string, ec *ExitClientSpec) error {
 	if ec == nil {
 		return nil
 	}
-	prefix := fmt.Sprintf("node %q exit_client", nodeID)
 	if ec.DefaultEnabled != nil && ec.DefaultAction != "" {
 		return fmt.Errorf("%s: default_enabled and default_action are mutually exclusive", prefix)
 	}
@@ -1675,6 +1682,11 @@ func (t *Topology) validateExitClientForNode(nodeID string, ec *ExitClientSpec) 
 	for i, ref := range ec.Exits {
 		if _, ok := t.ResolveNodeIP(ref); !ok {
 			return fmt.Errorf("%s.exits[%d] %q does not resolve to a valid node ID or IP", prefix, i, ref)
+		}
+	}
+	for i, ref := range ec.BlockedExits {
+		if _, ok := t.ResolveNodeIP(ref); !ok {
+			return fmt.Errorf("%s.blocked_exits[%d] %q does not resolve to a valid node ID or IP", prefix, i, ref)
 		}
 	}
 	if ec.FailoverInterval != "" {

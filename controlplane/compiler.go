@@ -399,10 +399,12 @@ func compileNodeValidated(topo *Topology, nodeID string, opts CompileOptions) (*
 
 	// 22. exit_client
 	var resolvedExits []string
+	var resolvedBlockedExits []string
 	var exitGroup string
-	if ec, exits, grp := buildExitClientSection(topo, rn, selfIPStr); len(ec) > 0 {
+	if ec, exits, blockedExits, grp := buildExitClientSection(topo, rn, selfIPStr); len(ec) > 0 {
 		cfg["exit_client"] = ec
 		resolvedExits = exits
+		resolvedBlockedExits = blockedExits
 		exitGroup = grp
 	}
 
@@ -431,7 +433,7 @@ func compileNodeValidated(topo *Topology, nodeID string, opts CompileOptions) (*
 	}
 
 	// Build SignedConfigBundle.
-	bundle := buildNodeBundle(topo, rn, selfIPStr, staticHostMap, resolvedRelays, resolvedExits, exitGroup, inRules, outRules, blocklist, selfMTU, tunRoutes, rawYAML, opts)
+	bundle := buildNodeBundle(topo, rn, selfIPStr, staticHostMap, resolvedRelays, resolvedExits, resolvedBlockedExits, exitGroup, inRules, outRules, blocklist, selfMTU, tunRoutes, rawYAML, opts)
 	if len(opts.SigningKey) > 0 {
 		if err := bundle.Sign(opts.SigningKey); err != nil {
 			return nil, fmt.Errorf("sign bundle for node %q: %w", node.ID, err)
@@ -2145,10 +2147,10 @@ func buildVPNPanelSection(vp *VPNPanelSpec) map[string]any {
 	return out
 }
 
-func buildExitClientSection(topo *Topology, rn *resolvedNode, selfIP string) (map[string]any, []string, string) {
+func buildExitClientSection(topo *Topology, rn *resolvedNode, selfIP string) (map[string]any, []string, []string, string) {
 	ec := rn.ExitClient
 	if ec == nil {
-		return nil, nil, ""
+		return nil, nil, nil, ""
 	}
 	out := make(map[string]any)
 	if ec.DefaultEnabled != nil {
@@ -2169,6 +2171,10 @@ func buildExitClientSection(topo *Topology, rn *resolvedNode, selfIP string) (ma
 	resolvedExits := resolveExitRefs(topo, rawExits, selfIP)
 	if len(resolvedExits) > 0 {
 		out["exits"] = resolvedExits
+	}
+	resolvedBlockedExits := resolveExitRefs(topo, ec.BlockedExits, selfIP)
+	if len(resolvedBlockedExits) > 0 {
+		out["blocked_exits"] = resolvedBlockedExits
 	}
 	if len(topo.ExitGroups) > 0 {
 		exitGroups := make(map[string]any, len(topo.ExitGroups))
@@ -2228,7 +2234,7 @@ func buildExitClientSection(topo *Topology, rn *resolvedNode, selfIP string) (ma
 	if len(ec.RouteSets) > 0 {
 		out["route_sets"] = buildRouteSetsYAML(topo, ec.RouteSets, selfIP, true)
 	}
-	return out, resolvedExits, ec.ExitGroup
+	return out, resolvedExits, resolvedBlockedExits, ec.ExitGroup
 }
 
 func buildMeshDNSSection(topo *Topology, md *MeshDNSSpec, selfIP string) map[string]any {
@@ -2322,6 +2328,7 @@ func buildNodeBundle(
 	staticHostMap map[string][]string,
 	relays []string,
 	exits []string,
+	blockedExits []string,
 	defaultExitGroup string,
 	inRules []FirewallRule,
 	outRules []FirewallRule,
@@ -2418,6 +2425,7 @@ func buildNodeBundle(
 			Lighthouses:          lhEndpoints,
 			Relays:               slices.Clone(relays),
 			Exits:                slices.Clone(exits),
+			BlockedExits:         slices.Clone(blockedExits),
 			ExitGroups:           resolvedGroups,
 			DefaultExitGroup:     defaultExitGroup,
 			DefaultAction:        defaultAction,
@@ -3124,6 +3132,7 @@ func mergeExitClientSpec(base, over *ExitClientSpec) *ExitClientSpec {
 		*out = *base
 		out.DefaultEnabled = cloneBoolPtr(base.DefaultEnabled)
 		out.Exits = slices.Clone(base.Exits)
+		out.BlockedExits = mergeUniqueTrimmedStrings(nil, base.BlockedExits)
 		out.PinManualExit = cloneBoolPtr(base.PinManualExit)
 		out.AutoFailover = cloneBoolPtr(base.AutoFailover)
 		out.AutoFailback = cloneBoolPtr(base.AutoFailback)
@@ -3152,6 +3161,9 @@ func mergeExitClientSpec(base, over *ExitClientSpec) *ExitClientSpec {
 				out.ExitGroup = ""
 			}
 		}
+		if len(over.BlockedExits) > 0 {
+			out.BlockedExits = mergeUniqueTrimmedStrings(out.BlockedExits, over.BlockedExits)
+		}
 		if over.PinManualExit != nil {
 			out.PinManualExit = cloneBoolPtr(over.PinManualExit)
 		}
@@ -3179,6 +3191,31 @@ func mergeExitClientSpec(base, over *ExitClientSpec) *ExitClientSpec {
 		if len(over.RouteSets) > 0 {
 			out.RouteSets = cloneRouteSetRefs(over.RouteSets)
 		}
+	}
+	return out
+}
+
+func mergeUniqueTrimmedStrings(base, extra []string) []string {
+	if len(base) == 0 && len(extra) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(base)+len(extra))
+	seen := make(map[string]struct{}, len(base)+len(extra))
+	for _, list := range [][]string{base, extra} {
+		for _, item := range list {
+			s := strings.TrimSpace(item)
+			if s == "" {
+				continue
+			}
+			if _, dup := seen[s]; dup {
+				continue
+			}
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }

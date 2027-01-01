@@ -1910,7 +1910,7 @@ func extractStructuralYAML(rawYAML string) (map[string]any, error) {
 	delete(doc, "static_host_map")
 	stripSubkeys(doc, "lighthouse", "hosts")
 	stripSubkeys(doc, "relay", "relays")
-	stripSubkeys(doc, "exit_client", "exits", "exit_groups", "default_exit_group", "default_action", "domain_routes", "route_sets")
+	stripSubkeys(doc, "exit_client", "exits", "blocked_exits", "exit_groups", "default_exit_group", "default_action", "domain_routes", "route_sets")
 	stripSubkeys(doc, "proxy_router", "route_sets")
 	stripSubkeys(doc, "firewall", "inbound", "outbound")
 	stripSubkeys(doc, "mesh_dns", "hosts", "exit_groups", "domain_routes")

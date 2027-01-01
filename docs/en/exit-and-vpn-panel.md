@@ -95,6 +95,8 @@ exit_client:
   exits:
     - 10.100.0.1
     - 10.100.0.2
+  # blocked_exits:              # Reloadable; excluded from Active-Standby selection & route_sets
+  #   - 10.100.0.2
   exit_groups:
     eu-exits:
       - 10.100.0.1
@@ -136,9 +138,11 @@ exit_client:
 ### Failover, Hysteresis, Warm-Up, 7-Layer Precedence & Route Sets
 
 - **Failover selection:** On `failover_threshold` consecutive unhealthy ticks (when `auto_failover: true`), switches to the healthy candidate with the lowest measured RTT (falling back to `exits` order on ties or when no candidate has a measured RTT).
-- **Auto-failback & hysteresis:** When `auto_failback: true`, automatic mode switches back after `failover_threshold` healthy ticks if a higher-priority exit has no worse RTT or any healthy measured exit beats the active exit beyond hysteresis:
+- **Auto-failback & hysteresis:** When `auto_failback: true`, automatic mode switches back after `failover_threshold` healthy ticks if a higher-priority exit in `exits` beats the active exit's RTT with hysteresis ($\text{candRTT} + 5\,\text{ms} \le \text{activeRTT}$ or $\text{candRTT} \le 0.85 \cdot \text{activeRTT}$, or active has no measured RTT yet) or any healthy measured exit beats the active exit beyond hysteresis:
   $$\text{candRTT} + \max(10\,\text{ms},\; \text{activeRTT} / 5) < \text{activeRTT}$$
   Explicit manual selections (`SelectActiveExit` / `pin_manual_exit`) stay active while healthy and recover back after outages.
+- **Blocked exits (`blocked_exits` & local `vpn_panel` Block/Unblock):** Exits listed in `exit_client.blocked_exits` (via YAML or Control Plane `HotConfigPatch` hot-sync) or blocked locally via `vpn_panel` / `nebula ctl vpn-exit-block` are excluded from active selection, failover, standby warm-up, and `route_sets` (`via:` / `exit_group`), forcing immediate failover if active. Policy-blocked exits (`blocked_exits`) cannot be unblocked locally (`vpn-exit-unblock`). Explicit Layer 3 `split_routes` (`via: <exit-ip>`) are exempt and continue routing as configured.
+- **Restart stickiness (`manualExit` / `activeExit`):** When `vpn_panel` persists desired state (`desired.json`), `manualExit` (from explicit `SelectActiveExit`) and `activeExit` are restored across restarts unless the exit is blocked or removed from `exits`.
 - **Standby warm-up & fast wake-up:** Periodically probes up to `standby_warmup_count` (default `2`, max `3`) standby exits every `standby_warmup_interval` (default `20s`) using lightweight 0-byte `TestRequest` packets to eliminate handshake RTT on failover. In addition, `connection_manager` wakes the monitor immediately via `NotifyPeerDegraded` whenever the active exit enters `pendingDeletion` or records a `bulk=cut`/`fail` result.
 - **7-layer packet routing precedence:** Outbound packets in `inside.go` / `exit_client` are evaluated strictly in order:
   1. **Self / mesh VPN networks** (local host or direct Nebula peer).
@@ -210,6 +214,7 @@ All `POST` endpoints require `X-Nebula-Token` and matching loopback `Host` / `Or
 | `/api/state` | `GET` | Live `vpnPanelState` snapshot (exit client including `default_action`, `route_sets`, `pending_sync`, `direct_suppressed`, `blocking_route_sets`, OS status, protection flags, split routes, uplinks, lighthouses, direct/relayed peers, bypass routes, phone summary). |
 | `/api/vpn` | `POST` | Atomically updates `defaultEnabled`/`defaultAction`, `exits`, `activeExit`, `autoFailover`, `autoFailback`, `alwaysOn`, `killswitch`, `blockIPv6`, `manageDNS`, `dnsServers`, `bypassCIDRs` with rollback on OS failure. |
 | `/api/exit/select` | `POST` | Switches active exit (`{"exit": "<vpn_ip>"}`) in userspace without touching host routes, PF, or DNS. |
+| `/api/exit/block` | `POST` | Blocks or unblocks a local exit (`{"exit": "<vpn_ip>", "blocked": true\|false}`); config-policy `blocked_exits` cannot be unblocked locally. |
 | `/api/exit/explain` | `GET`, `HEAD` | Evaluates 7-layer routing for `?ip=<addr>` without DNS lookups, returning `layer`, `decision`, `target`, `rule`, `pending_sync`, and `skipped_layers`. |
 | `/api/split` | `POST` | Replaces `splitRoutes` (`{"splitRoutes": [{"cidr", "via", "direct", "comment"}]}`), reconciling `exit_client`, OS routes, and `desired.json`. |
 | `/api/external-ip` | `POST` | Probes external egress IP & latency (4s timeout) -> `{"ip", "endpoint", "elapsedMs", "error"}`. |
@@ -261,6 +266,8 @@ All VPN actions work over `/var/run/nebula/ctl.sock` (with `-json` / `-pretty` s
 nebula ctl vpn-status -pretty
 nebula ctl vpn-on -exits 10.100.0.1,10.100.0.2 -exit 10.100.0.1 -default-action exit -killswitch -always-on -dns -dns-servers 1.1.1.1,8.8.8.8
 nebula ctl vpn-exit 10.100.0.2
+nebula ctl vpn-exit-block 10.100.0.2
+nebula ctl vpn-exit-unblock 10.100.0.2
 nebula ctl vpn-split-add -cidr 192.168.15.0/24 -via 10.100.0.30 -comment "Office LAN"
 nebula ctl vpn-split-del 192.168.15.0/24
 nebula ctl vpn-off -clear-split

@@ -582,3 +582,111 @@ proxy_router:
 	assert.Empty(t, ec.Snapshot(time.Now()).RouteSets)
 	assert.Empty(t, pr.policy.Load().routeSets)
 }
+
+func TestExitClient_BlockedExitsAndManualExitConfig(t *testing.T) {
+	exitA := netip.MustParseAddr("10.42.0.10")
+	exitB := netip.MustParseAddr("10.42.0.11")
+	exitC := netip.MustParseAddr("10.42.0.12")
+	now := time.Unix(1700008000, 0)
+
+	t.Run("yaml parses and deduplicates blocked_exits and rejects invalid", func(t *testing.T) {
+		c := config.NewC(test.NewLogger())
+		require.NoError(t, c.LoadString(`
+exit_client:
+  default_action: exit
+  exits:
+    - 10.42.0.10
+    - 10.42.0.11
+  blocked_exits:
+    - 10.42.0.10
+    - 10.42.0.12
+    - 10.42.0.10
+`))
+		cfg, err := parseExitClientConfig(c)
+		require.NoError(t, err)
+		assert.Equal(t, []netip.Addr{exitA, exitC}, cfg.BlockedExits)
+
+		bad := config.NewC(test.NewLogger())
+		require.NoError(t, bad.LoadString("exit_client:\n  blocked_exits: [not-an-ip]\n"))
+		_, err = parseExitClientConfig(bad)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exit_client.blocked_exits")
+	})
+
+	t.Run("ManualExit restore, clear, reload preservation, and reload blocking", func(t *testing.T) {
+		c := config.NewC(test.NewLogger())
+		require.NoError(t, c.LoadString(`
+exit_client:
+  default_action: exit
+  exits:
+    - 10.42.0.10
+    - 10.42.0.11
+`))
+		initial, err := parseExitClientConfig(c)
+		require.NoError(t, err)
+
+		ec, err := newExitClient(exitClientOptions{
+			Config: initial,
+			Logger: test.NewLogger(),
+			Now:    func() time.Time { return now },
+		})
+		require.NoError(t, err)
+		c.RegisterReloadCallback(ec.ReloadConfig)
+		defer func() { require.NoError(t, ec.Close()) }()
+
+		// Restore ManualExit to exitC (not yet in Exits) via Configure: adds to Exits, sets ActiveExit & ManualExit.
+		require.NoError(t, ec.Configure(ExitClientUpdate{ManualExit: &exitC}))
+		snap := ec.Snapshot(now)
+		assert.Equal(t, exitC, snap.ActiveExit)
+		assert.Equal(t, exitC.String(), snap.ManualExit)
+		assert.Contains(t, snap.Exits, exitC)
+		assert.Equal(t, "manual", snap.LastSwitchReason)
+
+		// ReloadConfig preserves ManualExit when still in Exits and unblocked.
+		res := c.ReloadConfigString(`
+exit_client:
+  default_action: exit
+  exits:
+    - 10.42.0.10
+    - 10.42.0.11
+    - 10.42.0.12
+`)
+		require.NoError(t, res.Err)
+		assert.False(t, res.Failed)
+		snap = ec.Snapshot(now)
+		assert.Equal(t, exitC, snap.ActiveExit)
+		assert.Equal(t, exitC.String(), snap.ManualExit)
+
+		// ReloadConfig with blocked_exits including exitC clears ManualExit and fails over cleanly with reason "blocked".
+		res = c.ReloadConfigString(`
+exit_client:
+  default_action: exit
+  exits:
+    - 10.42.0.10
+    - 10.42.0.11
+    - 10.42.0.12
+  blocked_exits:
+    - 10.42.0.12
+`)
+		require.NoError(t, res.Err)
+		assert.False(t, res.Failed)
+		snap = ec.Snapshot(now)
+		assert.Equal(t, exitA, snap.ActiveExit)
+		assert.Empty(t, snap.ManualExit)
+		assert.Equal(t, "blocked", snap.LastSwitchReason)
+		assert.Equal(t, []string{exitC.String()}, snap.ConfigBlockedExits)
+
+		// Restoring a blocked ManualExit does not error and leaves ManualExit cleared.
+		require.NoError(t, ec.Configure(ExitClientUpdate{ManualExit: &exitC}))
+		snap = ec.Snapshot(now)
+		assert.Equal(t, exitA, snap.ActiveExit)
+		assert.Empty(t, snap.ManualExit)
+
+		// SetManualExit sets exitB then clears it with zero addr.
+		require.NoError(t, ec.SetManualExit(exitB))
+		assert.Equal(t, exitB.String(), ec.Snapshot(now).ManualExit)
+		require.NoError(t, ec.SetManualExit(netip.Addr{}))
+		assert.Empty(t, ec.Snapshot(now).ManualExit)
+		assert.Equal(t, exitB, ec.Snapshot(now).ActiveExit)
+	})
+}

@@ -1750,6 +1750,18 @@ func buildSyncHotApplyWithTrigger(l *slog.Logger, c *config.C, ifce *Interface, 
 				}
 				exits = append(exits, ip.Unmap())
 			}
+			blockedExits := make([]netip.Addr, 0, len(bundle.Hot.BlockedExits))
+			for _, raw := range bundle.Hot.BlockedExits {
+				s := strings.TrimSpace(raw)
+				if s == "" {
+					continue
+				}
+				ip, err := netip.ParseAddr(s)
+				if err != nil || !ip.IsValid() {
+					return fmt.Errorf("invalid hot exit_client blocked_exits IP %q", raw)
+				}
+				blockedExits = append(blockedExits, ip.Unmap())
+			}
 			clientExitGroups := make(map[string][]netip.Addr, len(parsedExitGroups))
 			for grpName, addrs := range parsedExitGroups {
 				filtered := make([]netip.Addr, 0, len(addrs))
@@ -1767,8 +1779,9 @@ func buildSyncHotApplyWithTrigger(l *slog.Logger, c *config.C, ifce *Interface, 
 			stateMu.Unlock()
 
 			update := ExitClientUpdate{
-				Exits:      &exits,
-				ExitGroups: &clientExitGroups,
+				Exits:        &exits,
+				BlockedExits: &blockedExits,
+				ExitGroups:   &clientExitGroups,
 			}
 			var nextSyncedDefaultAction bool
 			if act := strings.TrimSpace(bundle.Hot.DefaultAction); act != "" {

@@ -156,6 +156,7 @@ type HotConfigPatch struct {
 	Lighthouses          []LighthouseEndpoint `json:"lighthouses,omitempty"`
 	Relays               []string             `json:"relays,omitempty"`
 	Exits                []string             `json:"exits,omitempty"`
+	BlockedExits         []string             `json:"blocked_exits,omitempty"`
 	ExitGroups           map[string]ExitGroup `json:"exit_groups,omitempty"`
 	DefaultExitGroup     string               `json:"default_exit_group,omitempty"`
 	DefaultAction        string               `json:"default_action,omitempty"`

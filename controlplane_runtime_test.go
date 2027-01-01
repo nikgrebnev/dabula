@@ -933,6 +933,87 @@ listen:
 	require.NoError(t, agentNilCtrl.ReconcileRouteSetsOnce(context.Background()))
 }
 
+func TestSyncHotApplyBlockedExitsLiveFailoverAndClear(t *testing.T) {
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+	exit1 := netip.MustParseAddr("10.100.0.1")
+	exit2 := netip.MustParseAddr("10.100.0.2")
+	exit3 := netip.MustParseAddr("10.100.0.3")
+	selfIP := netip.MustParseAddr("10.100.0.50")
+
+	ec, err := newExitClient(exitClientOptions{
+		Logger: discard,
+		IsSelf: func(ip netip.Addr) bool { return ip == selfIP },
+		Config: ExitClientConfig{
+			DefaultEnabled:    true,
+			DefaultAction:     "exit",
+			Exits:             []netip.Addr{exit1, exit2, exit3},
+			AutoFailover:      true,
+			FailoverInterval:  time.Hour,
+			FailoverThreshold: 3,
+		},
+	})
+	require.NoError(t, err)
+	defer func() { _ = ec.Close() }()
+
+	// Local block on exit3 must remain independent of Control Plane BlockedExits.
+	_, err = ec.BlockExit(exit3)
+	require.NoError(t, err)
+
+	now := time.Now()
+	snap := ec.Snapshot(now)
+	require.Equal(t, exit1, snap.ActiveExit)
+	require.Equal(t, []string{exit3.String()}, snap.LocalBlockedExits)
+	require.Empty(t, snap.ConfigBlockedExits)
+
+	hotApply := buildSyncHotApply(discard, nil, &Interface{exitClient: ec}, nil)
+
+	// Invalid IP in BlockedExits must fail cleanly.
+	err = hotApply(context.Background(), &controlplane.SignedConfigBundle{
+		Hot: controlplane.HotConfigPatch{
+			Exits:        []string{exit1.String(), exit2.String(), exit3.String()},
+			BlockedExits: []string{"not-an-ip"},
+		},
+	})
+	require.Error(t, err)
+
+	// Hot-apply blocking active exit1 forces immediate failover to exit2 while keeping exit3 locally blocked.
+	err = hotApply(context.Background(), &controlplane.SignedConfigBundle{
+		Hot: controlplane.HotConfigPatch{
+			Exits:        []string{exit1.String(), exit2.String(), exit3.String()},
+			BlockedExits: []string{exit1.String()},
+		},
+	})
+	require.NoError(t, err)
+
+	snap = ec.Snapshot(now)
+	assert.Equal(t, exit2, snap.ActiveExit)
+	assert.Equal(t, []string{exit1.String()}, snap.ConfigBlockedExits)
+	assert.Equal(t, []string{exit3.String()}, snap.LocalBlockedExits)
+	assert.ElementsMatch(t, []string{exit1.String(), exit3.String()}, snap.BlockedExits)
+
+	// Local unblock cannot override Control Plane policy block.
+	_, err = ec.UnblockExit(exit1)
+	require.Error(t, err)
+
+	// Clearing BlockedExits in Control Plane unblocks exit1 without clearing LocalBlockedExits.
+	err = hotApply(context.Background(), &controlplane.SignedConfigBundle{
+		Hot: controlplane.HotConfigPatch{
+			Exits:        []string{exit1.String(), exit2.String(), exit3.String()},
+			BlockedExits: nil,
+		},
+	})
+	require.NoError(t, err)
+
+	snap = ec.Snapshot(now)
+	assert.Empty(t, snap.ConfigBlockedExits)
+	assert.Equal(t, []string{exit3.String()}, snap.LocalBlockedExits)
+	assert.Equal(t, []string{exit3.String()}, snap.BlockedExits)
+
+	err = ec.SelectActiveExit(exit1)
+	require.NoError(t, err)
+	assert.Equal(t, exit1, ec.Snapshot(now).ActiveExit)
+}
+
 func indentBlock(s string, spaces int) string {
 	pad := ""
 	for range spaces {

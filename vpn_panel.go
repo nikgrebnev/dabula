@@ -52,19 +52,23 @@ type vpnPanelRouteSetSummary struct {
 }
 
 type vpnPanelExitClient struct {
-	DefaultEnabled    bool                      `json:"defaultEnabled"`
-	DefaultAction     string                    `json:"default_action"`
-	ActiveExit        string                    `json:"activeExit,omitempty"`
-	Exits             []string                  `json:"exits"`
-	AutoFailover      bool                      `json:"autoFailover"`
-	AutoFailback      bool                      `json:"autoFailback"`
-	LastSwitchReason  string                    `json:"lastSwitchReason,omitempty"`
-	LastSwitchAt      string                    `json:"lastSwitchAt,omitempty"`
-	AvailableExits    []ExitNodeView            `json:"availableExits"`
-	RouteSets         []vpnPanelRouteSetSummary `json:"route_sets"`
-	PendingSync       bool                      `json:"pending_sync"`
-	DirectSuppressed  bool                      `json:"direct_suppressed"`
-	BlockingRouteSets []string                  `json:"blocking_route_sets"`
+	DefaultEnabled     bool                      `json:"defaultEnabled"`
+	DefaultAction      string                    `json:"default_action"`
+	ActiveExit         string                    `json:"activeExit,omitempty"`
+	ManualExit         string                    `json:"manualExit,omitempty"`
+	Exits              []string                  `json:"exits"`
+	BlockedExits       []string                  `json:"blockedExits,omitempty"`
+	ConfigBlockedExits []string                  `json:"configBlockedExits,omitempty"`
+	LocalBlockedExits  []string                  `json:"localBlockedExits,omitempty"`
+	AutoFailover       bool                      `json:"autoFailover"`
+	AutoFailback       bool                      `json:"autoFailback"`
+	LastSwitchReason   string                    `json:"lastSwitchReason,omitempty"`
+	LastSwitchAt       string                    `json:"lastSwitchAt,omitempty"`
+	AvailableExits     []ExitNodeView            `json:"availableExits"`
+	RouteSets          []vpnPanelRouteSetSummary `json:"route_sets"`
+	PendingSync        bool                      `json:"pending_sync"`
+	DirectSuppressed   bool                      `json:"direct_suppressed"`
+	BlockingRouteSets  []string                  `json:"blocking_route_sets"`
 }
 
 type vpnPanelPeerView struct {
@@ -163,6 +167,7 @@ type vpnPanelUpdateRequest struct {
 	DefaultAction       *string   `json:"defaultAction,omitempty"`
 	DefaultActionSnake  *string   `json:"default_action,omitempty"`
 	Exits               *[]string `json:"exits,omitempty"`
+	BlockedExits        *[]string `json:"blockedExits,omitempty"`
 	ActiveExit          *string   `json:"activeExit,omitempty"`
 	AutoFailover        *bool     `json:"autoFailover,omitempty"`
 	AutoFailback        *bool     `json:"autoFailback,omitempty"`
@@ -181,7 +186,9 @@ type vpnPanelDesiredState struct {
 	DefaultEnabled bool             `json:"defaultEnabled"`
 	DefaultAction  string           `json:"defaultAction,omitempty"`
 	Exits          []string         `json:"exits"`
+	BlockedExits   []string         `json:"blockedExits,omitempty"`
 	ActiveExit     string           `json:"activeExit,omitempty"`
+	ManualExit     *string          `json:"manualExit,omitempty"`
 	AutoFailover   bool             `json:"autoFailover"`
 	AutoFailback   bool             `json:"autoFailback"`
 	Killswitch     bool             `json:"killswitch"`
@@ -195,6 +202,12 @@ type vpnPanelDesiredState struct {
 type vpnPanelSelectExitRequest struct {
 	Exit       string `json:"exit"`
 	ActiveExit string `json:"activeExit"`
+}
+
+type vpnPanelBlockExitRequest struct {
+	Exit    string `json:"exit"`
+	IP      string `json:"ip"`
+	Blocked bool   `json:"blocked"`
 }
 
 type vpnPanelSplitRouteInput struct {
@@ -515,16 +528,21 @@ func (p *vpnPanel) refreshOSOnExitChange() {
 	defer p.applyMu.Unlock()
 
 	p.mu.Lock()
-	if p.closed || (!p.osActive && !p.pendingNetReapply) {
+	if p.closed {
 		p.mu.Unlock()
 		return
 	}
+	osActive := p.osActive || p.pendingNetReapply
+	alwaysOn := p.alwaysOn
+	stateDir := p.cfg.StateDir
 	ks, v6, mdns := p.killswitch, p.blockIPv6, p.manageDNS
 	dns, bypass := slices.Clone(p.dnsServers), slices.Clone(p.bypassCIDRs)
 	p.mu.Unlock()
 
 	snap := ec.Snapshot(time.Now())
-	if snap.Gen <= p.lastAppliedExitGen {
+	p.syncDesiredActiveExitOnChangeLocked(ec, snap, stateDir, alwaysOn)
+
+	if !osActive || snap.Gen <= p.lastAppliedExitGen {
 		return
 	}
 	applyReq := p.buildOSApplyRequest(snap, ks, v6, mdns, dns, bypass)
@@ -537,6 +555,34 @@ func (p *vpnPanel) refreshOSOnExitChange() {
 		return
 	}
 	p.lastAppliedExitGen = snap.Gen
+}
+
+func (p *vpnPanel) syncDesiredActiveExitOnChangeLocked(ec *exitClient, snap ExitClientSnapshot, stateDir string, alwaysOn bool) {
+	ds, found, err := loadVpnPanelDesiredState(stateDir)
+	if err != nil {
+		return
+	}
+	var activeStr string
+	if snap.ActiveExit.IsValid() {
+		activeStr = snap.ActiveExit.String()
+	}
+	manualStr := snap.ManualExit
+	if found {
+		if ds.ActiveExit == activeStr && ds.ManualExit != nil && *ds.ManualExit == manualStr {
+			return
+		}
+		ds.ActiveExit = activeStr
+		ds.ManualExit = &manualStr
+		if err := saveVpnPanelDesiredState(stateDir, ds); err != nil {
+			p.l.Warn("Failed to update activeExit in vpn_panel desired.json", "error", err)
+		}
+		return
+	}
+	if alwaysOn {
+		if err := p.persistDesiredStateLocked(ec); err != nil {
+			p.l.Warn("Failed to persist vpn_panel desired.json after activeExit change", "error", err)
+		}
+	}
 }
 
 // OnNetworkChange signals the panel that host network interfaces or routes
@@ -725,6 +771,7 @@ func (p *vpnPanel) handler() http.Handler {
 	mux.HandleFunc("/api/state", p.serveState)
 	mux.HandleFunc("/api/vpn", p.serveVpnUpdate)
 	mux.HandleFunc("/api/exit/select", p.serveSelectExit)
+	mux.HandleFunc("/api/exit/block", p.serveBlockExit)
 	mux.HandleFunc("/api/exit/explain", p.serveExitExplain)
 	mux.HandleFunc("/api/split", p.serveSplitUpdate)
 	mux.HandleFunc("/api/external-ip", p.serveExternalIP)
@@ -1043,17 +1090,54 @@ func (p *vpnPanel) serveSelectExit(w http.ResponseWriter, r *http.Request) {
 	if raw == "" {
 		raw = strings.TrimSpace(req.ActiveExit)
 	}
+	if raw == "" {
+		st, code, err := p.clearManualExitWithStatus()
+		if err != nil {
+			writePanelError(w, r, code, err.Error())
+			return
+		}
+		writePanelJSON(w, http.StatusOK, st)
+		return
+	}
 	ip, err := netip.ParseAddr(raw)
 	if err != nil {
 		writePanelError(w, r, http.StatusBadRequest, fmt.Sprintf("invalid exit IP %q", raw))
 		return
 	}
-	st, code, err := p.selectExitWithStatus(ip)
+	st, code, err := p.selectExitWithStatus(ip.Unmap())
 	if err != nil {
 		writePanelError(w, r, code, err.Error())
 		return
 	}
 	writePanelJSON(w, http.StatusOK, st)
+}
+
+func (p *vpnPanel) clearManualExitWithStatus() (vpnPanelState, int, error) {
+	ec := p.exitClient()
+	if ec == nil {
+		return vpnPanelState{}, http.StatusServiceUnavailable, errors.New("exit_client is unavailable")
+	}
+
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+
+	auto := netip.Addr{}
+	gen, err := ec.configureWithGen(ExitClientUpdate{
+		ManualExit: &auto,
+		ActiveExit: &auto,
+	})
+	if err != nil {
+		return vpnPanelState{}, http.StatusBadRequest, err
+	}
+	if p.lastAppliedExitGen > 0 {
+		p.lastAppliedExitGen = gen
+	}
+	if err := p.persistDesiredStateLocked(ec); err != nil {
+		p.l.Warn("Failed to persist vpn_panel desired state after exit clear", "error", err)
+	}
+	st := p.buildState(time.Now())
+	p.logStateMutation("select_exit_auto", st)
+	return st, http.StatusOK, nil
 }
 
 func (p *vpnPanel) SelectExit(ip netip.Addr) (vpnPanelState, error) {
@@ -1081,6 +1165,100 @@ func (p *vpnPanel) selectExitWithStatus(ip netip.Addr) (vpnPanelState, int, erro
 		p.l.Warn("Failed to persist vpn_panel desired state after exit select", "error", err)
 	}
 	p.logStateMutation("select_exit", st)
+	return st, http.StatusOK, nil
+}
+
+func (p *vpnPanel) serveBlockExit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writePanelError(w, r, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	var req vpnPanelBlockExitRequest
+	if err := decodePanelJSON(w, r, &req); err != nil {
+		writePanelError(w, r, http.StatusBadRequest, err.Error())
+		return
+	}
+	raw := strings.TrimSpace(req.Exit)
+	if raw == "" {
+		raw = strings.TrimSpace(req.IP)
+	}
+	ip, err := netip.ParseAddr(raw)
+	if err != nil {
+		writePanelError(w, r, http.StatusBadRequest, fmt.Sprintf("invalid exit IP %q", raw))
+		return
+	}
+	st, code, err := p.blockExitWithStatus(ip.Unmap(), req.Blocked)
+	if err != nil {
+		writePanelError(w, r, code, err.Error())
+		return
+	}
+	writePanelJSON(w, http.StatusOK, st)
+}
+
+func (p *vpnPanel) BlockExit(ip netip.Addr) (vpnPanelState, error) {
+	st, _, err := p.blockExitWithStatus(ip, true)
+	return st, err
+}
+
+func (p *vpnPanel) UnblockExit(ip netip.Addr) (vpnPanelState, error) {
+	st, _, err := p.blockExitWithStatus(ip, false)
+	return st, err
+}
+
+func (p *vpnPanel) blockExitWithStatus(ip netip.Addr, blocked bool) (vpnPanelState, int, error) {
+	ec := p.exitClient()
+	if ec == nil {
+		return vpnPanelState{}, http.StatusServiceUnavailable, errors.New("exit_client is unavailable")
+	}
+
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+
+	prevSnap := ec.Snapshot(time.Now())
+	var (
+		newSnap ExitClientSnapshot
+		err     error
+	)
+	if blocked {
+		newSnap, err = ec.BlockExit(ip)
+	} else {
+		newSnap, err = ec.UnblockExit(ip)
+	}
+	if err != nil {
+		return vpnPanelState{}, http.StatusBadRequest, err
+	}
+
+	p.mu.Lock()
+	osActive := !p.closed && (p.osActive || p.pendingNetReapply)
+	ks, v6, mdns := p.killswitch, p.blockIPv6, p.manageDNS
+	dns, bypass := slices.Clone(p.dnsServers), slices.Clone(p.bypassCIDRs)
+	p.mu.Unlock()
+
+	if osActive && newSnap.ActiveExit != prevSnap.ActiveExit {
+		applyReq := p.buildOSApplyRequest(newSnap, ks, v6, mdns, dns, bypass)
+		policy := p.buildOSRoutePolicy(ec, newSnap, v6, mdns, dns)
+		if osErr := p.applyOSWithPolicy(applyReq, policy); osErr != nil {
+			p.mu.Lock()
+			p.pendingNetReapply = true
+			p.mu.Unlock()
+			p.l.Warn("Failed to refresh vpn_panel OS routes/PF after exit block change", "error", osErr)
+		} else {
+			p.lastAppliedExitGen = newSnap.Gen
+		}
+	} else if p.lastAppliedExitGen > 0 {
+		p.lastAppliedExitGen = newSnap.Gen
+	}
+
+	if err := p.persistDesiredStateLocked(ec); err != nil {
+		p.l.Warn("Failed to persist vpn_panel desired state after exit block change", "error", err)
+	}
+	st := p.buildState(time.Now())
+	action := "unblock_exit"
+	if blocked {
+		action = "block_exit"
+	}
+	p.logStateMutation(action, st)
 	return st, http.StatusOK, nil
 }
 
@@ -2107,6 +2285,17 @@ func buildExitClientUpdate(req vpnPanelUpdateRequest) (ExitClientUpdate, error) 
 		}
 		u.Exits = &exits
 	}
+	if req.BlockedExits != nil {
+		blocked := make([]netip.Addr, 0, len(*req.BlockedExits))
+		for i, raw := range *req.BlockedExits {
+			ip, err := netip.ParseAddr(strings.TrimSpace(raw))
+			if err != nil {
+				return ExitClientUpdate{}, fmt.Errorf("blockedExits[%d] %q: %w", i, raw, err)
+			}
+			blocked = append(blocked, ip.Unmap())
+		}
+		u.LocalBlockedExits = &blocked
+	}
 	if req.ActiveExit != nil {
 		raw := strings.TrimSpace(*req.ActiveExit)
 		var ip netip.Addr
@@ -2157,7 +2346,19 @@ func rollbackUpdateFromSnapshot(s ExitClientSnapshot) ExitClientUpdate {
 	}
 	explicit := s.DefaultActionExplicit
 	exits := slices.Clone(s.Exits)
+	localBlocked := make([]netip.Addr, 0, len(s.LocalBlockedExits))
+	for _, raw := range s.LocalBlockedExits {
+		if ip, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil && ip.IsValid() {
+			localBlocked = append(localBlocked, ip.Unmap())
+		}
+	}
 	active := s.ActiveExit
+	var manual netip.Addr
+	if s.ManualExit != "" {
+		if ip, err := netip.ParseAddr(strings.TrimSpace(s.ManualExit)); err == nil && ip.IsValid() {
+			manual = ip.Unmap()
+		}
+	}
 	af := s.AutoFailover
 	ab := s.AutoFailback
 	fi := s.FailoverInterval
@@ -2170,7 +2371,9 @@ func rollbackUpdateFromSnapshot(s ExitClientSnapshot) ExitClientUpdate {
 		DefaultAction:         &act,
 		defaultActionExplicit: &explicit,
 		Exits:                 &exits,
+		LocalBlockedExits:     &localBlocked,
 		ActiveExit:            &active,
+		ManualExit:            &manual,
 		AutoFailover:          &af,
 		AutoFailback:          &ab,
 		FailoverInterval:      &fi,
@@ -2210,17 +2413,21 @@ func panelExitClientWithLoaded(snap ExitClientSnapshot, loadedMap map[string]boo
 		})
 	}
 	ec := vpnPanelExitClient{
-		DefaultEnabled:    snap.DefaultEnabled,
-		DefaultAction:     defAction,
-		Exits:             exits,
-		AutoFailover:      snap.AutoFailover,
-		AutoFailback:      snap.AutoFailback,
-		LastSwitchReason:  snap.LastSwitchReason,
-		AvailableExits:    avail,
-		RouteSets:         routeSets,
-		PendingSync:       snap.PendingSync,
-		DirectSuppressed:  snap.DirectSuppressed,
-		BlockingRouteSets: nonNilStrings(snap.BlockingRouteSets),
+		DefaultEnabled:     snap.DefaultEnabled,
+		DefaultAction:      defAction,
+		ManualExit:         snap.ManualExit,
+		Exits:              exits,
+		BlockedExits:       slices.Clone(snap.BlockedExits),
+		ConfigBlockedExits: slices.Clone(snap.ConfigBlockedExits),
+		LocalBlockedExits:  slices.Clone(snap.LocalBlockedExits),
+		AutoFailover:       snap.AutoFailover,
+		AutoFailback:       snap.AutoFailback,
+		LastSwitchReason:   snap.LastSwitchReason,
+		AvailableExits:     avail,
+		RouteSets:          routeSets,
+		PendingSync:        snap.PendingSync,
+		DirectSuppressed:   snap.DirectSuppressed,
+		BlockingRouteSets:  nonNilStrings(snap.BlockingRouteSets),
 	}
 	if snap.ActiveExit.IsValid() {
 		ec.ActiveExit = snap.ActiveExit.String()
@@ -2460,9 +2667,12 @@ func (p *vpnPanel) persistDesiredStateLocked(ec *exitClient) error {
 		ds.DefaultEnabled = snap.DefaultEnabled
 		ds.DefaultAction = snap.DefaultAction
 		ds.Exits = addrsToStrings(snap.Exits)
+		ds.BlockedExits = slices.Clone(snap.LocalBlockedExits)
 		if snap.ActiveExit.IsValid() {
 			ds.ActiveExit = snap.ActiveExit.String()
 		}
+		manualStr := snap.ManualExit
+		ds.ManualExit = &manualStr
 		ds.AutoFailover = snap.AutoFailover
 		ds.AutoFailback = snap.AutoFailback
 		ds.SplitRoutes = nonNilSplitRoutes(snap.SplitRoutes)
@@ -2494,6 +2704,13 @@ func (p *vpnPanel) restoreDesiredOrRecover() {
 	if found && isActiveAlwaysOnDesired(ds) {
 		p.applyDesiredStateLocked(ds)
 		return
+	}
+	if found {
+		if ec := p.exitClient(); ec != nil {
+			if err := restoreExitPreferencesFromDesired(ec, ds); err != nil {
+				p.l.Warn("Failed to restore exit_client preferences from desired.json", "error", err)
+			}
+		}
 	}
 	if !p.startupRecovered && p.driver != nil {
 		if err := p.driver.Recover(); err != nil {
@@ -2574,6 +2791,99 @@ func (p *vpnPanel) applyDesiredStateLocked(ds vpnPanelDesiredState) {
 	)
 }
 
+func parseDesiredBlockedExits(rawList []string) ([]netip.Addr, error) {
+	out := make([]netip.Addr, 0, len(rawList))
+	for i, raw := range rawList {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		ip, err := netip.ParseAddr(s)
+		if err != nil {
+			return nil, fmt.Errorf("desired.blockedExits[%d] %q: %w", i, raw, err)
+		}
+		out = append(out, ip.Unmap())
+	}
+	return out, nil
+}
+
+func resolveDesiredManualExit(ds vpnPanelDesiredState) (netip.Addr, error) {
+	if ds.ManualExit != nil {
+		raw := strings.TrimSpace(*ds.ManualExit)
+		if raw == "" {
+			return netip.Addr{}, nil
+		}
+		ip, err := netip.ParseAddr(raw)
+		if err != nil {
+			return netip.Addr{}, fmt.Errorf("desired.manualExit %q: %w", raw, err)
+		}
+		return ip.Unmap(), nil
+	}
+	// Legacy v0.4.1 desired.json without manualExit field: treat a non-first
+	// activeExit as manualExit so upgrading preserves a manually chosen exit.
+	rawActive := strings.TrimSpace(ds.ActiveExit)
+	if rawActive != "" && (len(ds.Exits) == 0 || rawActive != strings.TrimSpace(ds.Exits[0])) {
+		if ip, err := netip.ParseAddr(rawActive); err == nil && ip.IsValid() {
+			return ip.Unmap(), nil
+		}
+	}
+	return netip.Addr{}, nil
+}
+
+func resolveDesiredActiveExit(ec *exitClient, rawActive string, localBlocked []netip.Addr, manualAddr netip.Addr, effectiveExits []netip.Addr) (*netip.Addr, error) {
+	s := strings.TrimSpace(rawActive)
+	if s == "" {
+		return nil, nil
+	}
+	ip, err := netip.ParseAddr(s)
+	if err != nil {
+		return nil, fmt.Errorf("activeExit %q: %w", s, err)
+	}
+	addr := ip.Unmap()
+	if slices.Contains(localBlocked, addr) {
+		return nil, nil
+	}
+	if ec != nil {
+		snap := ec.Snapshot(time.Now())
+		for _, rawCfg := range snap.ConfigBlockedExits {
+			if cfgIP, cfgErr := netip.ParseAddr(strings.TrimSpace(rawCfg)); cfgErr == nil && cfgIP.Unmap() == addr {
+				return nil, nil
+			}
+		}
+	}
+	// In auto mode (manualExit == ""), only restore activeExit if it is still
+	// present in the effective exits list; otherwise let startup pick the first
+	// unblocked configured exit.
+	if !manualAddr.IsValid() && !slices.Contains(effectiveExits, addr) {
+		return nil, nil
+	}
+	return &addr, nil
+}
+
+func restoreExitPreferencesFromDesired(ec *exitClient, ds vpnPanelDesiredState) error {
+	localBlocked, err := parseDesiredBlockedExits(ds.BlockedExits)
+	if err != nil {
+		return err
+	}
+	manualAddr, err := resolveDesiredManualExit(ds)
+	if err != nil {
+		return err
+	}
+	var snapExits []netip.Addr
+	if ec != nil {
+		snapExits = ec.Snapshot(time.Now()).Exits
+	}
+	activePtr, err := resolveDesiredActiveExit(ec, ds.ActiveExit, localBlocked, manualAddr, snapExits)
+	if err != nil {
+		return err
+	}
+	return ec.Configure(ExitClientUpdate{
+		LocalBlockedExits: &localBlocked,
+		ManualExit:        &manualAddr,
+		ActiveExit:        activePtr,
+	})
+}
+
 func configureExitClientFromDesired(ec *exitClient, ds vpnPanelDesiredState) error {
 	req := vpnPanelUpdateRequest{
 		Exits:        &ds.Exits,
@@ -2587,14 +2897,29 @@ func configureExitClientFromDesired(ec *exitClient, ds vpnPanelDesiredState) err
 		def := ds.DefaultEnabled
 		req.DefaultEnabled = &def
 	}
-	if ds.ActiveExit != "" {
-		active := ds.ActiveExit
-		req.ActiveExit = &active
-	}
 	upd, err := buildExitClientUpdate(req)
 	if err != nil {
 		return err
 	}
+	localBlocked, err := parseDesiredBlockedExits(ds.BlockedExits)
+	if err != nil {
+		return err
+	}
+	upd.LocalBlockedExits = &localBlocked
+	manualAddr, err := resolveDesiredManualExit(ds)
+	if err != nil {
+		return err
+	}
+	upd.ManualExit = &manualAddr
+	var effectiveExits []netip.Addr
+	if upd.Exits != nil {
+		effectiveExits = *upd.Exits
+	}
+	activePtr, err := resolveDesiredActiveExit(ec, ds.ActiveExit, localBlocked, manualAddr, effectiveExits)
+	if err != nil {
+		return err
+	}
+	upd.ActiveExit = activePtr
 	routes := slices.Clone(ds.SplitRoutes)
 	upd.SplitRoutes = &routes
 	// RouteSets intentionally stays nil so desired restore never wipes YAML/synced route_sets.

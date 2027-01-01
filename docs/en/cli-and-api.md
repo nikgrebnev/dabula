@@ -65,6 +65,8 @@ Falls back directly to userspace `exit_client` when `vpn_panel.enabled: false` (
 | `vpn-on` | `-exit`, `-exits`, `-default-action` (`exit`\|`direct`), `-killswitch`, `-always-on`, `-ipv6-block`, `-dns`, `-dns-servers`, `-bypass`, `-auto-failover`, `-auto-failback`. Only passed flags overwrite existing settings. |
 | `vpn-off` | `[-clear-split]`. Disables default VPN, killswitch, always-on, IPv6 block, and managed DNS; keeps split routes unless `-clear-split` is passed. |
 | `vpn-exit` | `<vpn_ip>`. Switches active exit in userspace without disturbing OS routes/PF/DNS. |
+| `vpn-exit-block` | `<vpn_ip>`. Locally blocks an exit from Active-Standby selection and `route_sets` (`split_routes` unaffected), failing over immediately if active. |
+| `vpn-exit-unblock` | `<vpn_ip>`. Removes a local exit block (rejected if blocked by config/Control Plane `blocked_exits`). |
 | `vpn-split-add` | `-cidr <cidr> [-via <vpn_ip> \| -direct] [-comment <text>]`. Upserts a split-route rule. |
 | `vpn-split-del` | `<cidr>`. Removes a split-route rule. |
 | `vpn-external-ip` | Probes external egress IP and latency (4s timeout). |
@@ -168,6 +170,7 @@ Enforces loopback-only binding, loopback `Host` validation, and `X-Nebula-Token`
 | `/api/state` | `GET` | Full live `vpnPanelState` snapshot (including `exitClient.{default_action,route_sets,pending_sync,direct_suppressed,blocking_route_sets}`). |
 | `/api/vpn` | `POST` | Atomic update of `defaultEnabled`/`defaultAction`, `exits`, `activeExit`, `autoFailover`, `autoFailback`, `alwaysOn`, `killswitch`, `blockIPv6`, `manageDNS`, `dnsServers`, `bypassCIDRs`. |
 | `/api/exit/select` | `POST` | Instant userspace exit switch (`{"exit": "<vpn_ip>"}`). |
+| `/api/exit/block` | `POST` | Locally blocks or unblocks an exit (`{"exit": "<vpn_ip>", "blocked": true\|false}`). |
 | `/api/exit/explain` | `GET`, `HEAD` | Explains routing for `?ip=<addr>` without DNS (`layer`, `decision`, `target`, `rule`, `pending_sync`, `skipped_layers`). |
 | `/api/split` | `POST` | Replaces `splitRoutes` (`[{"cidr", "via", "direct", "comment"}]`). |
 | `/api/external-ip` | `POST` | Probes external egress IP and latency (`4s` timeout). |

@@ -355,3 +355,64 @@ func TestVpnCtl_WithoutVpnPanelFallback(t *testing.T) {
 	require.True(t, res.OK, res.Reason)
 	assert.Empty(t, ec.Snapshot(time.Now()).SplitRoutes)
 }
+
+func TestVpnCtl_ExitBlockAndUnblock(t *testing.T) {
+	ignore := goleak.IgnoreCurrent()
+	defer goleak.VerifyNone(t, ignore)
+
+	drv := newMockVpnOSDriver()
+	reg, _, p, ec := newTestVpnCtlRegistry(t, drv)
+	defer func() { _ = p.Close() }()
+
+	cfgBlocked := netip.MustParseAddr("10.42.0.12")
+	require.NoError(t, ec.Configure(ExitClientUpdate{
+		Exits:        &[]netip.Addr{netip.MustParseAddr("10.42.0.10"), netip.MustParseAddr("10.42.0.11"), cfgBlocked},
+		BlockedExits: &[]netip.Addr{cfgBlocked},
+	}))
+
+	// Block active exit 10.42.0.10 -> fails over to 10.42.0.11 and persists desired.json.
+	cmd, res := invokeCtl(t, reg, commands.VpnExitBlock, nil, "10.42.0.10")
+	require.True(t, res.OK, res.Reason)
+	assert.Contains(t, renderResult(t, cmd, res, commands.FormatText), "10.42.0.10 blocked")
+	assert.Equal(t, netip.MustParseAddr("10.42.0.11"), ec.Snapshot(time.Now()).ActiveExit)
+
+	// Status shows Manual Exit, Blocked Exits, and [blocked] / [blocked:config] tags.
+	stCmd, stRes := invokeCtl(t, reg, commands.VpnStatus, nil)
+	require.True(t, stRes.OK)
+	statusText := renderResult(t, stCmd, stRes, commands.FormatText)
+	assert.Contains(t, statusText, "Blocked Exits: 10.42.0.12, 10.42.0.10")
+	assert.Contains(t, statusText, "[blocked]")
+	assert.Contains(t, statusText, "[blocked:config]")
+
+	// Unblock local exit succeeds.
+	cmd, res = invokeCtl(t, reg, commands.VpnExitUnblock, nil, "10.42.0.10")
+	require.True(t, res.OK, res.Reason)
+	assert.Contains(t, renderResult(t, cmd, res, commands.FormatText), "10.42.0.10 unblocked")
+	assert.Empty(t, ec.Snapshot(time.Now()).LocalBlockedExits)
+
+	// Unblocking config-blocked exit fails cleanly.
+	_, res = invokeCtl(t, reg, commands.VpnExitUnblock, nil, "10.42.0.12")
+	assert.False(t, res.OK)
+	assert.Contains(t, res.Reason, "config/control-plane policy")
+
+	// Fallback without vpnPanel works directly on exitClient.
+	ifce := &Interface{exitClient: ec}
+	regNoPanel := commands.New()
+	attachCommands(test.NewLogger(), config.NewC(test.NewLogger()), regNoPanel, ifce)
+	_, res = invokeCtl(t, regNoPanel, commands.VpnExitBlock, nil, "10.42.0.10")
+	require.True(t, res.OK, res.Reason)
+	assert.Equal(t, []string{"10.42.0.10"}, ec.Snapshot(time.Now()).LocalBlockedExits)
+
+	// Blocking the last remaining unblocked exit without vpnPanel prints (none), not "invalid IP".
+	cmd, res = invokeCtl(t, regNoPanel, commands.VpnExitBlock, nil, "10.42.0.11")
+	require.True(t, res.OK, res.Reason)
+	blockAllText := renderResult(t, cmd, res, commands.FormatText)
+	assert.Contains(t, blockAllText, "active exit: (none)")
+	assert.NotContains(t, blockAllText, "invalid IP")
+
+	_, res = invokeCtl(t, regNoPanel, commands.VpnExitUnblock, nil, "10.42.0.11")
+	require.True(t, res.OK, res.Reason)
+	_, res = invokeCtl(t, regNoPanel, commands.VpnExitUnblock, nil, "10.42.0.10")
+	require.True(t, res.OK, res.Reason)
+	assert.Empty(t, ec.Snapshot(time.Now()).LocalBlockedExits)
+}

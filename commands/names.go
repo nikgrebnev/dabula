@@ -27,6 +27,8 @@ const (
 	Reload                Name = "reload"
 	Version               Name = "version"
 	VpnExit               Name = "vpn-exit"
+	VpnExitBlock          Name = "vpn-exit-block"
+	VpnExitUnblock        Name = "vpn-exit-unblock"
 	VpnExternalIP         Name = "vpn-external-ip"
 	VpnOff                Name = "vpn-off"
 	VpnOn                 Name = "vpn-on"
