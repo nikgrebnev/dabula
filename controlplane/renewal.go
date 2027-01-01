@@ -26,9 +26,9 @@ import (
 )
 
 const (
-	renewSignDomain    = "dabula-renew-v1\n"
-	renewDHKeyDomain   = "dabula-renew-dh-v1\n"
-	renewDHKDFLabel    = "dabula-renew-x25519-v1"
+	renewSignDomain  = "dabula-renew-v1\n"
+	renewDHKeyDomain = "dabula-renew-dh-v1\n"
+	renewDHKDFLabel  = "dabula-renew-x25519-v1"
 
 	DefaultRenewMaxClockSkew  = 5 * time.Minute
 	DefaultRenewNonceTTL      = 11 * time.Minute
@@ -39,7 +39,7 @@ const (
 	DefaultRenewBackoffMin    = 5 * time.Second
 	DefaultRenewBackoffMax    = 30 * time.Minute
 
-	maxRenewPublicKeyBytes = 8 << 10   // 8 KiB
+	maxRenewPublicKeyBytes = 8 << 10 // 8 KiB
 	maxRenewNonceLen       = 128
 	maxRenewResponseBytes  = 256 << 10 // 256 KiB
 	maxRenewErrorSnippet   = 4 << 10   // 4 KiB

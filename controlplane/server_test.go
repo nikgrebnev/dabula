@@ -239,9 +239,9 @@ func TestServerAdminListenPolicyAndSigningKeyPersistence(t *testing.T) {
 	// Auto-generates SigningKeyPath with 0600 permissions and reloads same key on restart.
 	keyPath := filepath.Join(dir, "cp-signing.key")
 	srv1, err := NewServer(ServerConfig{
-		Listen:         "0.0.0.0:4299",
-		Store:          store,
-		SigningKeyPath: keyPath,
+		Listen:                "0.0.0.0:4299",
+		Store:                 store,
+		SigningKeyPath:        keyPath,
 		AllowNonLoopbackAdmin: true,
 	})
 	if err != nil {

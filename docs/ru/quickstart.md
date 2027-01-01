@@ -8,13 +8,15 @@
 
 ## 1. Установка Dabula
 
-### Готовые бинарники (Linux, macOS, Windows, FreeBSD)
+### Готовые бинарники (Linux, macOS, Windows)
 
-Скачайте архив под вашу ОС и архитектуру со страницы [GitHub Releases](https://github.com/nikgrebnev/dabula/releases/latest) (каждый архив содержит `nebula` и `nebula-cert`) и поместите оба бинарника в каталог из `PATH` (например, `/usr/local/bin/`):
+Скачайте статический бинарник для вашей ОС и архитектуры и файл `SHA256SUMS` со страницы [GitHub Releases](https://github.com/nikgrebnev/dabula/releases/latest) (`dabula-linux-amd64`, `dabula-linux-arm64`, `dabula-darwin-amd64`, `dabula-darwin-arm64`, `dabula-windows-amd64.exe`), проверьте контрольную сумму и установите бинарник в `PATH` (например, `/usr/local/bin/nebula`):
 
 ```sh
-tar -xzf nebula-linux-amd64.tar.gz
-sudo install -m 0755 nebula nebula-cert /usr/local/bin/
+curl -fsSLO https://github.com/nikgrebnev/dabula/releases/latest/download/dabula-linux-amd64
+curl -fsSLO https://github.com/nikgrebnev/dabula/releases/latest/download/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+sudo install -m 0755 dabula-linux-amd64 /usr/local/bin/nebula
 nebula -version
 ```
 
@@ -32,13 +34,13 @@ sudo install -m 0755 nebula nebula-cert /usr/local/bin/
 
 ### Docker
 
-Соберите образ напрямую из репозитория (`make docker`) или примонтируйте `/etc/nebula` в контейнер с правами `NET_ADMIN` и устройством `/dev/net/tun`:
+Используйте мультиархитектурный образ из GHCR (`ghcr.io/nikgrebnev/dabula:latest`, включает `/nebula` и `/nebula-cert`) или соберите его локально (`make docker`) и примонтируйте `/etc/nebula` с правами `NET_ADMIN` и устройством `/dev/net/tun`:
 
 ```sh
 docker run --rm --cap-add=NET_ADMIN --device=/dev/net/tun \
   -v /etc/nebula:/etc/nebula:ro \
   -p 4242:4242/udp \
-  nebulaoss/nebula -config /etc/nebula/config.yml
+  ghcr.io/nikgrebnev/dabula:latest -config /etc/nebula/config.yml
 ```
 
 > **Примечание:** На контейнерных платформах, где нельзя изменять `ip_forward` или `iptables`, встроенные [`exit_nat`](scenarios.md#5-персональный-и-командный-exit-vpn-шлюз) и [`egress_proxy`](scenarios.md#8-egress-прокси-на-уровне-приложений-без-изменения-маршрутов-хоста) в Dabula продолжают работать «из коробки» без NAT-правил на хосте.

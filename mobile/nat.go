@@ -3,20 +3,20 @@ package mobile
 import "encoding/binary"
 
 const (
-	ipv4MinHeaderLen   = 20
-	tcpMinHeaderLen    = 20
-	udpHeaderLen       = 8
-	icmpHeaderLen      = 8
-	ipProtoICMPv4      = 1
-	ipProtoTCP         = 6
-	ipProtoUDP         = 17
-	icmpTypeEchoReply  = 0
-	icmpTypeDestUnr    = 3
-	icmpTypeSrcQuench  = 4
-	icmpTypeRedirect   = 5
-	icmpTypeEchoReq    = 8
-	icmpTypeTimeEx     = 11
-	icmpTypeParamProb  = 12
+	ipv4MinHeaderLen  = 20
+	tcpMinHeaderLen   = 20
+	udpHeaderLen      = 8
+	icmpHeaderLen     = 8
+	ipProtoICMPv4     = 1
+	ipProtoTCP        = 6
+	ipProtoUDP        = 17
+	icmpTypeEchoReply = 0
+	icmpTypeDestUnr   = 3
+	icmpTypeSrcQuench = 4
+	icmpTypeRedirect  = 5
+	icmpTypeEchoReq   = 8
+	icmpTypeTimeEx    = 11
+	icmpTypeParamProb = 12
 )
 
 // rewriteSrcIPv4 performs an in-place, zero-allocation SNAT rewrite of the

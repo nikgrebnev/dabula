@@ -2,6 +2,7 @@ name: smoke-extra
 on:
   push:
     branches:
+      - main
       - master
   pull_request:
     types: [opened, synchronize, labeled, reopened]
@@ -15,7 +16,7 @@ on:
 jobs:
 
   smoke-extra-libvirt:
-    if: github.ref == 'refs/heads/master' || contains(github.event.pull_request.labels.*.name, 'smoke-test-extra')
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || contains(github.event.pull_request.labels.*.name, 'smoke-test-extra')
     name: ${{ matrix.target }}
     runs-on: ubuntu-latest
     strategy:
@@ -55,7 +56,7 @@ jobs:
 
   # linux-386 needs VirtualBox, which conflicts with KVM/libvirt -- isolated job.
   smoke-extra-virtualbox:
-    if: github.ref == 'refs/heads/master' || contains(github.event.pull_request.labels.*.name, 'smoke-test-extra')
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || contains(github.event.pull_request.labels.*.name, 'smoke-test-extra')
     name: linux-386
     runs-on: ubuntu-latest
     env:
@@ -85,7 +86,7 @@ jobs:
     timeout-minutes: 30
 
   smoke-windows:
-    if: github.ref == 'refs/heads/master' || contains(github.event.pull_request.labels.*.name, 'smoke-test-extra')
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || contains(github.event.pull_request.labels.*.name, 'smoke-test-extra')
     name: Run windows smoke test
     runs-on: windows-latest
     steps:

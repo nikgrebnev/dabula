@@ -22,7 +22,12 @@
 | LLM-гайд по кластеру (RU) | `https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/llm/cluster-deployment.ru.md` | `https://nikgrebnev.github.io/dabula/#/llm/cluster-deployment.ru` | Русскоязычное зеркало этого руководства. |
 
 ### Бинарники, сборка из исходников, Docker и Android
-- **Готовые релизы (Linux, macOS, Windows, FreeBSD):** `https://github.com/nikgrebnev/dabula/releases/latest` (в каждом архиве `nebula` и `nebula-cert`).
+- **Готовые релизы (Linux, macOS, Windows):** `https://github.com/nikgrebnev/dabula/releases/latest` (содержит статические бинарники `dabula-linux-amd64`, `dabula-linux-arm64`, `dabula-darwin-amd64`, `dabula-darwin-arm64`, `dabula-windows-amd64.exe` и `SHA256SUMS`):
+  ```sh
+  curl -fsSLO https://github.com/nikgrebnev/dabula/releases/latest/download/dabula-linux-amd64
+  curl -fsSLO https://github.com/nikgrebnev/dabula/releases/latest/download/SHA256SUMS
+  sha256sum -c --ignore-missing SHA256SUMS
+  ```
 - **Детерминированная сборка из исходников (`CGO_ENABLED=0`):**
   ```sh
   git clone https://github.com/nikgrebnev/dabula.git
@@ -31,13 +36,12 @@
   CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.Build=${VERSION}" -o nebula ./cmd/nebula
   CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.Build=${VERSION}" -o nebula-cert ./cmd/nebula-cert
   ```
-- **Сборка и запуск Docker-образа:**
+- **Docker-образ (`ghcr.io/nikgrebnev/dabula:latest`):**
   ```sh
-  make docker
   docker run --rm --cap-add=NET_ADMIN --device=/dev/net/tun \
     -v /etc/nebula:/etc/nebula:ro \
     -p 4242:4242/udp \
-    nebulaoss/nebula -config /etc/nebula/config.yml
+    ghcr.io/nikgrebnev/dabula:latest -config /etc/nebula/config.yml
   ```
 - **Android-клиент (`dabula-android`):** `https://github.com/nikgrebnev/dabula-android/releases/latest` (до 8 одновременных сетей, маршрутизация по UID приложений, мобильный `mesh_dns`, импорт QR `dabula1:`/`dabula://`).
 

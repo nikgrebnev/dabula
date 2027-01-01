@@ -330,7 +330,7 @@ func NewInterface(ctx context.Context, c *InterfaceConfig) (*Interface, error) {
 		metricTxDropped:       metrics.GetOrRegisterCounter("udp.tx.dropped", nil),
 		metricNoPathDropped:   metrics.GetOrRegisterCounter("hostinfo.no_path.dropped", nil),
 		metricIsolatedDropped: metrics.GetOrRegisterCounter("isolated_exit.dropped", nil),
-		messageMetrics:      c.MessageMetrics,
+		messageMetrics:        c.MessageMetrics,
 		cachedPacketMetrics: &cachedPacketMetrics{
 			sent:    metrics.GetOrRegisterCounter("hostinfo.cached_packets.sent", nil),
 			dropped: metrics.GetOrRegisterCounter("hostinfo.cached_packets.dropped", nil),

@@ -1825,8 +1825,10 @@ mesh_dns:
 			wantRestart: true,
 		},
 		{
-			name:        "structural_timers",
-			mutate:      func(s string) string { return strings.Replace(s, "connection_alive_interval: 5", "connection_alive_interval: 10", 1) },
+			name: "structural_timers",
+			mutate: func(s string) string {
+				return strings.Replace(s, "connection_alive_interval: 5", "connection_alive_interval: 10", 1)
+			},
 			wantRestart: true,
 		},
 		{
@@ -1850,8 +1852,10 @@ mesh_dns:
 			wantRestart: true,
 		},
 		{
-			name:        "structural_mesh_dns_listen",
-			mutate:      func(s string) string { return strings.Replace(s, "listen: 127.0.0.1:5353", "listen: 127.0.0.1:5354", 1) },
+			name: "structural_mesh_dns_listen",
+			mutate: func(s string) string {
+				return strings.Replace(s, "listen: 127.0.0.1:5353", "listen: 127.0.0.1:5354", 1)
+			},
 			wantRestart: true,
 		},
 		{

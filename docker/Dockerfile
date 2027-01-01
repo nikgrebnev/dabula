@@ -4,10 +4,10 @@ ARG TARGETOS TARGETARCH
 
 ARG VERSION=dev
 ARG REVISION=unknown
-LABEL org.opencontainers.image.title="nebula" \
-      org.opencontainers.image.description="A scalable overlay networking tool with a focus on performance, simplicity and security" \
-      org.opencontainers.image.vendor="Nebula OSS" \
-      org.opencontainers.image.source="https://github.com/slackhq/nebula" \
+LABEL org.opencontainers.image.title="dabula" \
+      org.opencontainers.image.description="A production-hardened fork of Slack Nebula with multi-uplink failover, anti-DPI probing, exit NAT, egress proxy, control plane, and PQC handshakes" \
+      org.opencontainers.image.vendor="Dabula" \
+      org.opencontainers.image.source="https://github.com/nikgrebnev/dabula" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}"
 

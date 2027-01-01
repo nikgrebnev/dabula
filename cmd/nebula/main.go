@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 
@@ -47,6 +48,7 @@ func main() {
 		os.Exit(code)
 	}
 
+	serviceFlag := flag.String("service", "", "Control the system service.")
 	configPath := flag.String("config", "", "Path to either a file or directory to load configuration from")
 	configTest := flag.Bool("test", false, "Test the config and print the end result. Non zero exit indicates a faulty config")
 	vpnRestore := flag.Bool("vpn-restore", false, "Restore host routing, PF killswitch, DNS, and remove persisted vpn_panel Always-On state, then exit")
@@ -99,6 +101,20 @@ func main() {
 		os.Exit(runVpnRestore(*configPath))
 	}
 
+	l := logging.NewLogger(os.Stdout)
+
+	if *serviceFlag != "" {
+		if *configTest {
+			fmt.Println("-test is not supported with -service, run the config test without -service")
+			os.Exit(1)
+		}
+		if err := doService(configPath, Build, serviceFlag); err != nil {
+			l.Error("Service command failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	if *configPath == "" {
 		p, err := config.DefaultPath()
 		if err != nil {
@@ -107,8 +123,6 @@ func main() {
 		}
 		*configPath = p
 	}
-
-	l := logging.NewLogger(os.Stdout)
 
 	if !*configTest {
 		if recovered, rErr := recoverPendingRollbackIfBootFails(l, *configPath, Build); rErr != nil {
@@ -538,6 +552,9 @@ func writeAtomicMode(path string, data []byte, mode os.FileMode) error {
 }
 
 func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	df, err := os.Open(dir)
 	if err != nil {
 		return err

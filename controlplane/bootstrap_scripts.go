@@ -9,7 +9,7 @@ import (
 )
 
 var (
-	publicBaseURLAllowRe = regexp.MustCompile(`^[A-Za-z0-9._:/\-\[\]]+$`)
+	publicBaseURLAllowRe  = regexp.MustCompile(`^[A-Za-z0-9._:/\-\[\]]+$`)
 	bootstrapTokenAllowRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 )
 
@@ -337,7 +337,7 @@ function Install-Dabula {
 
 const dockerComposeTemplate = `services:
   dabula:
-    image: ghcr.io/dabula/nebula:latest
+    image: ghcr.io/nikgrebnev/dabula:latest
     container_name: dabula-node
     restart: unless-stopped
     network_mode: host

@@ -19,20 +19,20 @@ import (
 )
 
 const (
-	phoneProfileQRPrefix             = "dabula1:"
-	phoneProfileVersion1       uint8 = 1
-	phoneProfileMaxEncodedLen        = 128 << 10
-	phoneProfileMaxDecompressed      = 64 << 10
-	phoneProfileMaxNameBytes         = 255
-	phoneProfileMaxLighthouses       = 64
-	phoneProfileMaxEndpoints         = 16
-	phoneProfileMaxExits             = 64
-	phoneProfileMaxRelays            = 64
-	phoneProfileMaxPeerCAs           = 4
-	phoneProfileMaxKeyBytes          = 4096
-	phoneProfileDefaultMTU           = 1280
-	phoneProfileDefaultQRSize        = -6
-	phoneProfileMaxQRSize            = 4096
+	phoneProfileQRPrefix              = "dabula1:"
+	phoneProfileVersion1        uint8 = 1
+	phoneProfileMaxEncodedLen         = 128 << 10
+	phoneProfileMaxDecompressed       = 64 << 10
+	phoneProfileMaxNameBytes          = 255
+	phoneProfileMaxLighthouses        = 64
+	phoneProfileMaxEndpoints          = 16
+	phoneProfileMaxExits              = 64
+	phoneProfileMaxRelays             = 64
+	phoneProfileMaxPeerCAs            = 4
+	phoneProfileMaxKeyBytes           = 4096
+	phoneProfileDefaultMTU            = 1280
+	phoneProfileDefaultQRSize         = -6
+	phoneProfileMaxQRSize             = 4096
 )
 
 const (

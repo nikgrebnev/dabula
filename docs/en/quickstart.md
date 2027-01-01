@@ -8,13 +8,15 @@ This guide brings up a working 3-node encrypted mesh (`10.100.0.0/24`) with one 
 
 ## 1. Install Dabula
 
-### Prebuilt Binaries (Linux, macOS, Windows, FreeBSD)
+### Prebuilt Binaries (Linux, macOS, Windows)
 
-Download the archive for your OS/architecture from [GitHub Releases](https://github.com/nikgrebnev/dabula/releases/latest) (each archive contains `nebula` and `nebula-cert`) and place both binaries on your `PATH` (for example `/usr/local/bin/`):
+Download the static binary for your OS/architecture and `SHA256SUMS` from [GitHub Releases](https://github.com/nikgrebnev/dabula/releases/latest) (`dabula-linux-amd64`, `dabula-linux-arm64`, `dabula-darwin-amd64`, `dabula-darwin-arm64`, `dabula-windows-amd64.exe`), verify the checksum, and install it on your `PATH` (for example `/usr/local/bin/nebula`):
 
 ```sh
-tar -xzf nebula-linux-amd64.tar.gz
-sudo install -m 0755 nebula nebula-cert /usr/local/bin/
+curl -fsSLO https://github.com/nikgrebnev/dabula/releases/latest/download/dabula-linux-amd64
+curl -fsSLO https://github.com/nikgrebnev/dabula/releases/latest/download/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+sudo install -m 0755 dabula-linux-amd64 /usr/local/bin/nebula
 nebula -version
 ```
 
@@ -32,13 +34,13 @@ sudo install -m 0755 nebula nebula-cert /usr/local/bin/
 
 ### Docker
 
-Build a container image directly from the repository (`make docker`) or mount `/etc/nebula` into your container with `NET_ADMIN` and `/dev/net/tun` enabled:
+Pull the multi-arch container image from GHCR (`ghcr.io/nikgrebnev/dabula:latest`, shipping `/nebula` and `/nebula-cert`) or build locally (`make docker`), and mount `/etc/nebula` with `NET_ADMIN` and `/dev/net/tun` enabled:
 
 ```sh
 docker run --rm --cap-add=NET_ADMIN --device=/dev/net/tun \
   -v /etc/nebula:/etc/nebula:ro \
   -p 4242:4242/udp \
-  nebulaoss/nebula -config /etc/nebula/config.yml
+  ghcr.io/nikgrebnev/dabula:latest -config /etc/nebula/config.yml
 ```
 
 > **Note:** On container platforms where `ip_forward` or `iptables` cannot be modified, Dabula's embedded [`exit_nat`](scenarios.md#5-personalteam-exit-vpn-gateway) and [`egress_proxy`](scenarios.md#8-application-level-egress-proxy-without-changing-host-routes) still work out of the box without host NAT rules.

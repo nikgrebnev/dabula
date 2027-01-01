@@ -22,7 +22,12 @@
 | Agent deployment guide (RU) | `https://raw.githubusercontent.com/nikgrebnev/dabula/main/docs/llm/cluster-deployment.ru.md` | `https://nikgrebnev.github.io/dabula/#/llm/cluster-deployment.ru` | Russian mirror of this runbook. |
 
 ### Binaries, Source Builds, Docker & Mobile
-- **Prebuilt releases (Linux, macOS, Windows, FreeBSD):** `https://github.com/nikgrebnev/dabula/releases/latest` (each archive ships `nebula` and `nebula-cert`).
+- **Prebuilt releases (Linux, macOS, Windows):** `https://github.com/nikgrebnev/dabula/releases/latest` (ships static binaries `dabula-linux-amd64`, `dabula-linux-arm64`, `dabula-darwin-amd64`, `dabula-darwin-arm64`, `dabula-windows-amd64.exe`, and `SHA256SUMS`):
+  ```sh
+  curl -fsSLO https://github.com/nikgrebnev/dabula/releases/latest/download/dabula-linux-amd64
+  curl -fsSLO https://github.com/nikgrebnev/dabula/releases/latest/download/SHA256SUMS
+  sha256sum -c --ignore-missing SHA256SUMS
+  ```
 - **Deterministic Go source build (`CGO_ENABLED=0`):**
   ```sh
   git clone https://github.com/nikgrebnev/dabula.git
@@ -31,13 +36,12 @@
   CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.Build=${VERSION}" -o nebula ./cmd/nebula
   CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.Build=${VERSION}" -o nebula-cert ./cmd/nebula-cert
   ```
-- **Docker image build & run:**
+- **Docker image (`ghcr.io/nikgrebnev/dabula:latest`):**
   ```sh
-  make docker
   docker run --rm --cap-add=NET_ADMIN --device=/dev/net/tun \
     -v /etc/nebula:/etc/nebula:ro \
     -p 4242:4242/udp \
-    nebulaoss/nebula -config /etc/nebula/config.yml
+    ghcr.io/nikgrebnev/dabula:latest -config /etc/nebula/config.yml
   ```
 - **Android companion APK (`dabula-android`):** `https://github.com/nikgrebnev/dabula-android/releases/latest` (supports up to 8 concurrent networks, per-app UID routing, mobile `mesh_dns`, and `dabula1:`/`dabula://` QR import).
 

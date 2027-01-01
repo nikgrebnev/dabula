@@ -690,13 +690,13 @@ type protectStubCB struct {
 	id int
 }
 
-func (p *protectStubCB) ProtectSocket(fd int) bool                                 { return fd == p.id }
-func (p *protectStubCB) ResolveConnectionUID(int, string, int, string, int) int    { return -1 }
-func (p *protectStubCB) OnLog(string, string)                                      {}
-func (p *protectStubCB) OnStateChanged(string)                                     {}
-func (p *protectStubCB) OnConfigSynced(string, string)                             {}
-func (p *protectStubCB) OnCertRenewed(string, string, int64)                       {}
-func (p *protectStubCB) OnSyncPendingApproval(string, string)                      {}
+func (p *protectStubCB) ProtectSocket(fd int) bool                              { return fd == p.id }
+func (p *protectStubCB) ResolveConnectionUID(int, string, int, string, int) int { return -1 }
+func (p *protectStubCB) OnLog(string, string)                                   {}
+func (p *protectStubCB) OnStateChanged(string)                                  {}
+func (p *protectStubCB) OnConfigSynced(string, string)                          {}
+func (p *protectStubCB) OnCertRenewed(string, string, int64)                    {}
+func (p *protectStubCB) OnSyncPendingApproval(string, string)                   {}
 
 func TestProtectManager_Refcount(t *testing.T) {
 	var currentFn func(int) bool

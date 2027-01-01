@@ -179,7 +179,7 @@ control_plane:
 		require.NoError(t, mismatchedCA.LoadString(`
 control_plane:
   enabled: true
-  ca_cert: ` + caCertPath + `
+  ca_cert: `+caCertPath+`
 `))
 		_, err = parseControlPlaneRuntimeConfig(mismatchedCA)
 		require.Error(t, err)
@@ -191,8 +191,8 @@ sync_agent:
   control_plane_url: ftp://10.100.0.1:4299
   network_id: fleet
   node_id: node-1
-  control_plane_public_key: ` + cpPubB64 + `
-  state_dir: ` + dir + `
+  control_plane_public_key: `+cpPubB64+`
+  state_dir: `+dir+`
 `))
 		_, err = parseSyncAgentRuntimeConfig(badSync)
 		require.Error(t, err)
@@ -205,7 +205,7 @@ sync_agent:
   network_id: fleet
   node_id: node-1
   control_plane_public_key: invalid-base64
-  state_dir: ` + dir + `
+  state_dir: `+dir+`
 `))
 		_, err = parseSyncAgentRuntimeConfig(badPub)
 		require.Error(t, err)
@@ -216,9 +216,9 @@ sync_agent:
 control_plane:
   enabled: true
   ca_cert: |
-` + indentBlock(caPEMStr, 4) + `
+`+indentBlock(caPEMStr, 4)+`
   ca_key: |
-` + indentBlock(caKeyPEMStr, 4)))
+`+indentBlock(caKeyPEMStr, 4)))
 		_, err = parseControlPlaneRuntimeConfig(inlineCA)
 		require.NoError(t, err)
 

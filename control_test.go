@@ -286,7 +286,7 @@ func Test_ControlPathStats_MatchedFallback(t *testing.T) {
 
 	// Unpinned relay-only peer: currentPathKey returns {relay: r1} without chainNext.
 	hi := hostWithStats("10.0.0.9", map[pathKey]pathStat{
-		{}:                            statRTT(t0, 50*time.Millisecond, "."),
+		{}:                           statRTT(t0, 50*time.Millisecond, "."),
 		{relay: r1, chainNext: hop2}: statRTT(t0, 10*time.Millisecond, "."),
 		{relay: r1, chainNext: hop3}: statRTT(t0, 12*time.Millisecond, "."),
 	})

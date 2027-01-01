@@ -692,9 +692,11 @@ func TestBootstrap_DualContourHTTPAndScripts(t *testing.T) {
 	if svc.Ulimits.Core.Soft != 0 || svc.Ulimits.Core.Hard != 0 {
 		t.Fatalf("expected ulimits.core soft=0 hard=0, got %+v", svc.Ulimits.Core)
 	}
-	// Verify explicit ulimits block presence (not zero-value default).
-	if !strings.Contains(rec.Body.String(), "ulimits:") || !strings.Contains(rec.Body.String(), "DABULA_ENROLL_TOKEN") {
-		t.Fatal("docker-compose.yml missing ulimits or DABULA_ENROLL_TOKEN")
+	// Verify explicit ulimits block presence (not zero-value default) and official image.
+	if !strings.Contains(rec.Body.String(), "ulimits:") ||
+		!strings.Contains(rec.Body.String(), "DABULA_ENROLL_TOKEN") ||
+		!strings.Contains(rec.Body.String(), "ghcr.io/nikgrebnev/dabula:latest") {
+		t.Fatal("docker-compose.yml missing ulimits, DABULA_ENROLL_TOKEN, or official image")
 	}
 
 	// Admin mux routes: create, list (no raw token), revoke.

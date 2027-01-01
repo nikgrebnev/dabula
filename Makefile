@@ -22,7 +22,7 @@ ifndef BUILD_NUMBER
 	endif
 endif
 
-DOCKER_IMAGE_REPO ?= nebulaoss/nebula
+DOCKER_IMAGE_REPO ?= ghcr.io/nikgrebnev/dabula
 DOCKER_IMAGE_TAG ?= latest
 
 LDFLAGS = -X main.Build=$(BUILD_NUMBER)

@@ -74,18 +74,18 @@ type probePortTarget interface {
 }
 
 type dnsNetSpec struct {
-	id          string
-	vpnIP       netip.Addr
-	vpnIP4      [4]byte
-	target      dynamicRouteTarget
-	probeCtrl   probePortTarget
-	memDev      *memDevice
-	exitHealth  func() map[netip.Addr]bool
-	upstreams   []string
-	domain      string
-	minTTL      time.Duration
-	maxTTL      time.Duration
-	hostTTL     time.Duration
+	id         string
+	vpnIP      netip.Addr
+	vpnIP4     [4]byte
+	target     dynamicRouteTarget
+	probeCtrl  probePortTarget
+	memDev     *memDevice
+	exitHealth func() map[netip.Addr]bool
+	upstreams  []string
+	domain     string
+	minTTL     time.Duration
+	maxTTL     time.Duration
+	hostTTL    time.Duration
 }
 
 type dnsPortSlot struct {

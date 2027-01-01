@@ -260,13 +260,13 @@ type testCallback struct {
 	onLog func(level, line string)
 }
 
-func (c *testCallback) ProtectSocket(int) bool                                    { return true }
-func (c *testCallback) ResolveConnectionUID(int, string, int, string, int) int    { return -1 }
-func (c *testCallback) OnLog(level string, line string)                           { c.onLog(level, line) }
-func (c *testCallback) OnStateChanged(string)                                     {}
-func (c *testCallback) OnConfigSynced(string, string)                             {}
-func (c *testCallback) OnCertRenewed(string, string, int64)                       {}
-func (c *testCallback) OnSyncPendingApproval(string, string)                      {}
+func (c *testCallback) ProtectSocket(int) bool                                 { return true }
+func (c *testCallback) ResolveConnectionUID(int, string, int, string, int) int { return -1 }
+func (c *testCallback) OnLog(level string, line string)                        { c.onLog(level, line) }
+func (c *testCallback) OnStateChanged(string)                                  {}
+func (c *testCallback) OnConfigSynced(string, string)                          {}
+func (c *testCallback) OnCertRenewed(string, string, int64)                    {}
+func (c *testCallback) OnSyncPendingApproval(string, string)                   {}
 
 func TestNode_NilAndStoppedSafety(t *testing.T) {
 	var nilNode *Node

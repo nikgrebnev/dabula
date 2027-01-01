@@ -104,9 +104,9 @@ type HandshakeManager struct {
 	kem            *kemHandshakeManager
 	pendingIndexes sync.Map
 
-	mainHostMap                      *HostMap
-	lightHouse                       *LightHouse
-	outside                          udp.Conn
+	mainHostMap *HostMap
+	lightHouse  *LightHouse
+	outside     udp.Conn
 	// uplinkConns are the listen.uplinks sockets in config order, nil when
 	// listen.uplinks is unset. Set once before Run and read-only afterward.
 	uplinkConns                      []udp.Conn
