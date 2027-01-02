@@ -179,9 +179,10 @@ type RestartConfigPatch struct {
 
 // BinaryTarget describes an optional signed/verified binary rollout target.
 type BinaryTarget struct {
-	Version string `json:"version"`
-	SHA256  string `json:"sha256"`
-	URL     string `json:"url"`
+	Version        string `json:"version"`
+	SHA256         string `json:"sha256"`
+	URL            string `json:"url"`
+	AllowDowngrade bool   `json:"allow_downgrade,omitempty"`
 }
 
 // SignedConfigBundle is the Ed25519-authenticated wire bundle delivered to mesh nodes.
@@ -192,15 +193,16 @@ type BinaryTarget struct {
 //     of SignedConfigBundle with Signature cleared, IssuedAt normalized to UTC,
 //     and ExpiresAt omitted when zero or normalized to UTC when non-zero.
 type SignedConfigBundle struct {
-	Rev          uint64              `json:"rev"`
-	NetworkID    string              `json:"network_id"`
-	NodeID       string              `json:"node_id"`
-	IssuedAt     time.Time           `json:"issued_at"`
-	ExpiresAt    time.Time           `json:"expires_at,omitzero"`
-	Hot          HotConfigPatch      `json:"hot"`
-	Restart      *RestartConfigPatch `json:"restart,omitempty"`
-	BinaryTarget *BinaryTarget       `json:"binary_target,omitempty"`
-	Signature    []byte              `json:"signature,omitempty"`
+	Rev           uint64              `json:"rev"`
+	NetworkID     string              `json:"network_id"`
+	NodeID        string              `json:"node_id"`
+	IssuedAt      time.Time           `json:"issued_at"`
+	ExpiresAt     time.Time           `json:"expires_at,omitzero"`
+	Hot           HotConfigPatch      `json:"hot"`
+	Restart       *RestartConfigPatch `json:"restart,omitempty"`
+	BinaryTarget  *BinaryTarget       `json:"binary_target,omitempty"`
+	RuntimePolicy *RuntimePolicy      `json:"runtime_policy,omitempty"`
+	Signature     []byte              `json:"signature,omitempty"`
 }
 
 // CanonicalPayload produces the deterministic, domain-separated bytes signed by Ed25519.
@@ -252,11 +254,22 @@ func (b *SignedConfigBundle) Verify(pub ed25519.PublicKey) error {
 
 // VerifyAt checks the Ed25519 signature and optional ExpiresAt timestamp against now.
 func (b *SignedConfigBundle) VerifyAt(pub ed25519.PublicKey, now time.Time) error {
+	return b.VerifyWithKeysAt([]ed25519.PublicKey{pub}, now)
+}
+
+// VerifyWithKeysAt checks the Ed25519 signature against any trusted public key in keys
+// and enforces the optional ExpiresAt timestamp against now.
+func (b *SignedConfigBundle) VerifyWithKeysAt(keys []ed25519.PublicKey, now time.Time) error {
 	if b == nil {
 		return errors.New("bundle is nil")
 	}
-	if len(pub) != ed25519.PublicKeySize {
+	if len(keys) == 0 {
 		return ErrInvalidPublicKey
+	}
+	for _, pub := range keys {
+		if len(pub) != ed25519.PublicKeySize {
+			return ErrInvalidPublicKey
+		}
 	}
 	if len(b.Signature) != ed25519.SignatureSize {
 		return ErrInvalidSignature
@@ -265,7 +278,14 @@ func (b *SignedConfigBundle) VerifyAt(pub ed25519.PublicKey, now time.Time) erro
 	if err != nil {
 		return err
 	}
-	if !ed25519.Verify(pub, payload, b.Signature) {
+	verified := false
+	for _, pub := range keys {
+		if ed25519.Verify(pub, payload, b.Signature) {
+			verified = true
+			break
+		}
+	}
+	if !verified {
 		return ErrInvalidSignature
 	}
 	if !b.ExpiresAt.IsZero() && now.After(b.ExpiresAt) {
@@ -295,7 +315,19 @@ func (b *SignedConfigBundle) VerifyForNode(pub ed25519.PublicKey, networkID, nod
 // VerifyForNodeAt verifies the bundle signature, optional expiry against now,
 // exact networkID and nodeID binding, and strictly monotonic Rev > currentRev.
 func (b *SignedConfigBundle) VerifyForNodeAt(pub ed25519.PublicKey, networkID, nodeID string, currentRev uint64, now time.Time) error {
-	if err := b.VerifyAt(pub, now); err != nil {
+	return b.VerifyForNodeWithKeysAt([]ed25519.PublicKey{pub}, networkID, nodeID, currentRev, now)
+}
+
+// VerifyForNodeWithKeys verifies the bundle signature against any trusted key in keys,
+// optional expiry against time.Now(), exact networkID and nodeID binding, and strictly monotonic Rev > currentRev.
+func (b *SignedConfigBundle) VerifyForNodeWithKeys(keys []ed25519.PublicKey, networkID, nodeID string, currentRev uint64) error {
+	return b.VerifyForNodeWithKeysAt(keys, networkID, nodeID, currentRev, time.Now().UTC())
+}
+
+// VerifyForNodeWithKeysAt verifies the bundle signature against any trusted key in keys,
+// optional expiry against now, exact networkID and nodeID binding, and strictly monotonic Rev > currentRev.
+func (b *SignedConfigBundle) VerifyForNodeWithKeysAt(keys []ed25519.PublicKey, networkID, nodeID string, currentRev uint64, now time.Time) error {
+	if err := b.VerifyWithKeysAt(keys, now); err != nil {
 		return err
 	}
 	if b.NetworkID != networkID {

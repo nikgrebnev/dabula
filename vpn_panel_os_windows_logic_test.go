@@ -890,3 +890,175 @@ func TestWindowsVpnOSDriver_RecoverAndCheckExternalIP(t *testing.T) {
 		assert.Equal(t, "203.0.113.42", res.IP)
 	})
 }
+
+func TestWindowsVpnOS_DirectDNSUpstreamsAndSyncDirectDynamic(t *testing.T) {
+	t.Run("DirectDNSUpstreams WFP weight ordering and IPv6 filtering", func(t *testing.T) {
+		spec, err := buildWindowsWFPFilterSpec(
+			vpnOSApplyRequest{
+				TunDev:        "Nebula",
+				Killswitch:    true,
+				BlockIPv6:     false,
+				UnderlayPeers: []netip.Prefix{netip.MustParsePrefix("198.51.100.10/32")},
+				DirectDNSUpstreams: []netip.Addr{
+					netip.MustParseAddr("8.8.8.8"),
+					netip.MustParseAddr("1.1.1.1"),
+					netip.MustParseAddr("127.0.0.1"),
+					netip.MustParseAddr("0.0.0.0"),
+					netip.MustParseAddr("2606:4700:4700::1111"),
+					netip.MustParseAddr("1.1.1.1"),
+				},
+			},
+			vpnOSRoutePolicy{
+				DefaultAction: "exit",
+				ViaStaticNets: []netip.Prefix{netip.MustParsePrefix("1.1.1.1/32")},
+			},
+			netip.MustParseAddr("192.0.2.1"),
+			1001,
+		)
+		require.NoError(t, err)
+
+		var dnsRules []winWFPRule
+		var peerW, viaStaticW uint8
+		for _, r := range spec.Rules {
+			if r.Kind == winWFPRuleDirectDNS {
+				dnsRules = append(dnsRules, r)
+			}
+			if r.Name == "Permit nebula_peers out v4" {
+				peerW = r.Weight
+			}
+			if r.Name == "Block via_static_nets out v4" {
+				viaStaticW = r.Weight
+			}
+		}
+		require.Len(t, dnsRules, 4, "expected UDP/TCP for v4 and v6")
+		for _, r := range dnsRules {
+			assert.Equal(t, winWFPActionPermit, r.Action)
+			assert.Equal(t, winWFPWeightDirectDNS, r.Weight)
+			assert.Equal(t, uint16(53), r.RemotePort)
+			assert.Greater(t, peerW, r.Weight)
+			assert.Greater(t, r.Weight, viaStaticW)
+			assert.True(t, r.Layer == winWFPLayerConnectV4 || r.Layer == winWFPLayerConnectV6, "direct DNS rules must be outbound-only")
+		}
+		assert.Equal(t, []netip.Prefix{
+			netip.MustParsePrefix("1.1.1.1/32"),
+			netip.MustParsePrefix("8.8.8.8/32"),
+		}, dnsRules[0].Prefixes)
+		assert.Equal(t, []netip.Prefix{
+			netip.MustParsePrefix("2606:4700:4700::1111/128"),
+		}, dnsRules[2].Prefixes)
+
+		// BlockIPv6=true omits IPv6 direct DNS rules.
+		specV4, err := buildWindowsWFPFilterSpec(
+			vpnOSApplyRequest{
+				TunDev:             "Nebula",
+				Killswitch:         true,
+				BlockIPv6:          true,
+				DirectDNSUpstreams: []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("2606:4700:4700::1111")},
+			},
+			vpnOSRoutePolicy{DefaultAction: "direct"},
+			netip.MustParseAddr("192.0.2.1"),
+			1001,
+		)
+		require.NoError(t, err)
+		var v4DNS int
+		for _, r := range specV4.Rules {
+			if r.Kind == winWFPRuleDirectDNS {
+				assert.Equal(t, winWFPLayerConnectV4, r.Layer)
+				v4DNS++
+			}
+		}
+		assert.Equal(t, 2, v4DNS)
+	})
+
+	t.Run("SyncDirectDynamic add, no-op skip, remove, empty flush, /0 reject, error retry", func(t *testing.T) {
+		b := newMockWindowsOSBackend()
+		d := newTestWindowsDriver(t, b)
+
+		// Inactive driver is a no-op.
+		require.NoError(t, d.SyncDirectDynamic([]netip.Prefix{netip.MustParsePrefix("203.0.113.5/32")}))
+		assert.Empty(t, b.wfpSpecs)
+
+		req := vpnOSApplyRequest{
+			TunDev:             "Nebula",
+			DefaultViaTunnel:   true,
+			Killswitch:         true,
+			ManageDNS:          true,
+			DNSServers:         []netip.Addr{netip.MustParseAddr("10.0.0.1")},
+			DirectDNSUpstreams: []netip.Addr{netip.MustParseAddr("1.1.1.1")},
+		}
+		require.NoError(t, d.ApplyWithPolicy(req, vpnOSRoutePolicy{DefaultAction: "exit"}))
+		require.Len(t, b.wfpSpecs, 1)
+
+		// Empty sync when already empty is a no-op.
+		require.NoError(t, d.SyncDirectDynamic(nil))
+		assert.Len(t, b.wfpSpecs, 1)
+
+		// /0 prefix is rejected.
+		require.Error(t, d.SyncDirectDynamic([]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}))
+		assert.Len(t, b.wfpSpecs, 1)
+
+		// Add prefixes -> atomic WFP re-apply without touching routes or DNS.
+		b.ops = nil
+		require.NoError(t, d.SyncDirectDynamic([]netip.Prefix{
+			netip.MustParsePrefix("203.0.113.9/24"),
+			netip.MustParsePrefix("203.0.113.0/24"),
+			netip.MustParsePrefix("198.51.100.7/32"),
+		}))
+		require.Len(t, b.wfpSpecs, 2)
+		assert.Equal(t, []string{"wfp-apply"}, b.ops)
+		hasDyn := func(spec winWFPFilterSpec) []netip.Prefix {
+			for _, r := range spec.Rules {
+				if r.Weight == winWFPWeightDirectDynamic {
+					return r.Prefixes
+				}
+			}
+			return nil
+		}
+		assert.Equal(t, []netip.Prefix{
+			netip.MustParsePrefix("198.51.100.7/32"),
+			netip.MustParsePrefix("203.0.113.0/24"),
+		}, hasDyn(b.wfpSpecs[1]))
+
+		// Identical normalized set is skipped as no-op.
+		require.NoError(t, d.SyncDirectDynamic([]netip.Prefix{
+			netip.MustParsePrefix("198.51.100.7/32"),
+			netip.MustParsePrefix("203.0.113.42/24"),
+		}))
+		assert.Len(t, b.wfpSpecs, 2)
+
+		// Remove 198.51.100.7/32.
+		require.NoError(t, d.SyncDirectDynamic([]netip.Prefix{
+			netip.MustParsePrefix("203.0.113.0/24"),
+		}))
+		require.Len(t, b.wfpSpecs, 3)
+		assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}, hasDyn(b.wfpSpecs[2]))
+
+		// Error during ApplyWFP must NOT advance lastDirectDynamic; retry succeeds.
+		b.failApplyWFP = errors.New("wfp failed")
+		err := d.SyncDirectDynamic([]netip.Prefix{
+			netip.MustParsePrefix("203.0.113.0/24"),
+			netip.MustParsePrefix("192.0.2.55/32"),
+		})
+		require.Error(t, err)
+		assert.Len(t, b.wfpSpecs, 3)
+
+		b.failApplyWFP = nil
+		require.NoError(t, d.SyncDirectDynamic([]netip.Prefix{
+			netip.MustParsePrefix("203.0.113.0/24"),
+			netip.MustParsePrefix("192.0.2.55/32"),
+		}))
+		require.Len(t, b.wfpSpecs, 4)
+		assert.Equal(t, []netip.Prefix{
+			netip.MustParsePrefix("192.0.2.55/32"),
+			netip.MustParsePrefix("203.0.113.0/24"),
+		}, hasDyn(b.wfpSpecs[3]))
+
+		// Empty flush removes direct_dynamic rules; second flush is a no-op.
+		require.NoError(t, d.SyncDirectDynamic(nil))
+		require.Len(t, b.wfpSpecs, 5)
+		assert.Nil(t, hasDyn(b.wfpSpecs[4]))
+
+		require.NoError(t, d.SyncDirectDynamic(nil))
+		assert.Len(t, b.wfpSpecs, 5)
+	})
+}

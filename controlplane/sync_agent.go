@@ -45,6 +45,9 @@ const (
 	hardMaxRouteSetAssetRawBytes    = 512 << 20 // 512 MiB
 	assetDownloadTimeout            = 3 * time.Minute
 	assetResponseHeaderTimeout      = 15 * time.Second
+
+	urlFailoverBackoffMin = 2 * time.Second
+	urlFailoverBackoffMax = 60 * time.Second
 )
 
 // Sentinel errors returned by SyncAgent.
@@ -120,25 +123,48 @@ type StartupRollbackResult struct {
 	Reason     string `json:"reason,omitempty"`
 }
 
+// StartupBinaryRollbackResult describes the outcome of CheckPendingBinaryRollbackOnStartup.
+type StartupBinaryRollbackResult struct {
+	Pending    bool   `json:"pending"`
+	Verified   bool   `json:"verified"`
+	RolledBack bool   `json:"rolled_back"`
+	ToVersion  string `json:"to_version,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+// SyncRuntimeTelemetry captures live Channel 3 runtime policy and tunnel state
+// reported by the node in sync ACK payloads.
+type SyncRuntimeTelemetry struct {
+	PolicyRev     uint64 `json:"policy_rev,omitempty"`
+	VPNEnabled    *bool  `json:"vpn_enabled,omitempty"`
+	ActiveExit    string `json:"active_exit,omitempty"`
+	DefaultAction string `json:"default_action,omitempty"`
+	Killswitch    *bool  `json:"killswitch,omitempty"`
+}
+
 // SyncAgentStatus exposes JSON-serializable runtime status (usable by Android
 // GetSyncStatusJSON and desktop/server status commands).
 type SyncAgentStatus struct {
-	NodeID             string    `json:"node_id"`
-	NetworkID          string    `json:"network_id"`
-	CurrentRev         uint64    `json:"current_rev"`
-	LastGoodRev        uint64    `json:"last_good_rev"`
-	FailedRev          uint64    `json:"failed_rev,omitempty"`
-	AutoApply          bool      `json:"auto_apply"`
-	Running            bool      `json:"running"`
-	Revoked            bool      `json:"revoked"`
-	PendingApproval    bool      `json:"pending_approval"`
-	PendingRev         uint64    `json:"pending_rev,omitempty"`
-	PendingRollback    bool      `json:"pending_rollback"`
-	RollbackTargetRev  uint64    `json:"rollback_target_rev,omitempty"`
-	LastAppliedAt      time.Time `json:"last_applied_at,omitzero"`
-	LastSyncAt         time.Time `json:"last_sync_at,omitzero"`
-	LastRollbackReason string    `json:"last_rollback_reason,omitempty"`
-	LastError          string    `json:"last_error,omitempty"`
+	NodeID                string    `json:"node_id"`
+	NetworkID             string    `json:"network_id"`
+	ActiveControlPlaneURL string    `json:"active_control_plane_url,omitempty"`
+	CurrentRev            uint64    `json:"current_rev"`
+	LastGoodRev           uint64    `json:"last_good_rev"`
+	FailedRev             uint64    `json:"failed_rev,omitempty"`
+	AutoApply             bool      `json:"auto_apply"`
+	Running               bool      `json:"running"`
+	Revoked               bool      `json:"revoked"`
+	PendingApproval       bool      `json:"pending_approval"`
+	PendingRev            uint64    `json:"pending_rev,omitempty"`
+	PendingRollback       bool      `json:"pending_rollback"`
+	RollbackTargetRev     uint64    `json:"rollback_target_rev,omitempty"`
+	PendingBinaryRollback bool      `json:"pending_binary_rollback,omitempty"`
+	BinaryUpdateStatus    string    `json:"binary_update_status,omitempty"`
+	BinaryRollbackReason  string    `json:"binary_rollback_reason,omitempty"`
+	LastAppliedAt         time.Time `json:"last_applied_at,omitzero"`
+	LastSyncAt            time.Time `json:"last_sync_at,omitzero"`
+	LastRollbackReason    string    `json:"last_rollback_reason,omitempty"`
+	LastError             string    `json:"last_error,omitempty"`
 }
 
 // RouteSetSyncStatus exposes JSON-serializable route-set asset reconciliation status.
@@ -152,13 +178,17 @@ type RouteSetSyncStatus struct {
 
 // SyncAgentConfig configures a live mesh config SyncAgent with a unified Dead Man's Switch.
 type SyncAgentConfig struct {
-	ControlPlaneURL    string
-	NetworkID          string
-	NodeID             string
-	ControlPlanePubKey ed25519.PublicKey
-	ConfigPath         string
-	StateDir           string
-	BinaryVersion      string
+	ControlPlaneURL        string
+	ControlPlaneURLs       []string
+	NetworkID              string
+	NodeID                 string
+	ControlPlanePubKey     ed25519.PublicKey
+	ControlPlanePublicKeys []ed25519.PublicKey
+	ConfigPath             string
+	StateDir               string
+	BinaryVersion          string
+	AutoUpdateBinary       bool
+	BinaryPath             string
 
 	PollInterval           time.Duration // default 30s
 	RollbackTimeout        time.Duration // default 45s
@@ -170,23 +200,25 @@ type SyncAgentConfig struct {
 	// set AutoApply: false to buffer bundles for explicit ApprovePending approval.
 	AutoApply bool
 
-	HTTPClient        *http.Client
-	StreamHTTPClient  *http.Client
-	BlobStore         *RouteSetBlobStore
-	OwnerID           string
-	ReferencedAssets  func() []string
-	OnAssetsUpdated   func()
-	Validator         ConfigValidator
-	HotApply          HotApplyFunc
-	RestartApply      RestartApplyFunc
-	OnRestartRequired func(ctx context.Context, configPath string, reason string) error
-	ConnectivityProbe ConnectivityProbeFunc
-	CertNotAfter      func() time.Time
-	OnPendingBundle   func(bundle *SignedConfigBundle)
-	OnForceRotate     func(ctx context.Context)
-	OnRollback        func(rev uint64, reason string)
-	OnError           func(err error)
-	Now               func() time.Time
+	HTTPClient         *http.Client
+	StreamHTTPClient   *http.Client
+	BlobStore          *RouteSetBlobStore
+	OwnerID            string
+	ReferencedAssets   func() []string
+	OnAssetsUpdated    func()
+	Validator          ConfigValidator
+	HotApply           HotApplyFunc
+	ApplyRuntimePolicy func(policy *RuntimePolicy) error
+	RuntimeTelemetry   func() SyncRuntimeTelemetry
+	RestartApply       RestartApplyFunc
+	OnRestartRequired  func(ctx context.Context, configPath string, reason string) error
+	ConnectivityProbe  ConnectivityProbeFunc
+	CertNotAfter       func() time.Time
+	OnPendingBundle    func(bundle *SignedConfigBundle)
+	OnForceRotate      func(ctx context.Context)
+	OnRollback         func(rev uint64, reason string)
+	OnError            func(err error)
+	Now                func() time.Time
 }
 
 // DefaultSyncAgentConfig returns a SyncAgentConfig pre-populated with recommended defaults
@@ -212,12 +244,18 @@ type syncAckResponse struct {
 // Dead Man's Switch rollback timer.
 type SyncAgent struct {
 	cfg              SyncAgentConfig
-	baseURL          string
-	pubKey           ed25519.PublicKey
+	pubKeys          []ed25519.PublicKey
 	httpClient       *http.Client
 	streamHTTPClient *http.Client
 	nowFn            func() time.Time
 	ownerID          string
+	binaryUpdater    *BinaryUpdater
+
+	urlMu            sync.Mutex
+	baseURLs         []string
+	activeURLIdx     int
+	urlFailures      []int
+	urlCooldownUntil []time.Time
 
 	opMu           sync.Mutex
 	triggerCh      chan struct{}
@@ -249,7 +287,7 @@ type SyncAgent struct {
 // NewSyncAgent validates cfg, restores persisted sync state from StateDir if present,
 // and returns a ready SyncAgent.
 func NewSyncAgent(cfg SyncAgentConfig) (*SyncAgent, error) {
-	baseURL, err := normalizeControlPlaneURL(cfg.ControlPlaneURL)
+	baseURLs, err := mergeControlPlaneURLs(cfg.ControlPlaneURL, cfg.ControlPlaneURLs)
 	if err != nil {
 		return nil, fmt.Errorf("invalid ControlPlaneURL: %w", err)
 	}
@@ -261,8 +299,9 @@ func NewSyncAgent(cfg SyncAgentConfig) (*SyncAgent, error) {
 	if cfg.NodeID == "" {
 		return nil, errors.New("NodeID is required")
 	}
-	if len(cfg.ControlPlanePubKey) != ed25519.PublicKeySize {
-		return nil, ErrInvalidPublicKey
+	pubKeys, err := mergeControlPlanePublicKeys(cfg.ControlPlanePubKey, cfg.ControlPlanePublicKeys)
+	if err != nil {
+		return nil, err
 	}
 	cfg.StateDir = strings.TrimSpace(cfg.StateDir)
 	if cfg.StateDir == "" {
@@ -270,6 +309,7 @@ func NewSyncAgent(cfg SyncAgentConfig) (*SyncAgent, error) {
 	}
 	cfg.ConfigPath = strings.TrimSpace(cfg.ConfigPath)
 	cfg.BinaryVersion = strings.TrimSpace(cfg.BinaryVersion)
+	cfg.BinaryPath = strings.TrimSpace(cfg.BinaryPath)
 
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = DefaultSyncPollInterval
@@ -310,8 +350,10 @@ func NewSyncAgent(cfg SyncAgentConfig) (*SyncAgent, error) {
 
 	agent := &SyncAgent{
 		cfg:              cfg,
-		baseURL:          baseURL,
-		pubKey:           slices.Clone(cfg.ControlPlanePubKey),
+		baseURLs:         baseURLs,
+		urlFailures:      make([]int, len(baseURLs)),
+		urlCooldownUntil: make([]time.Time, len(baseURLs)),
+		pubKeys:          pubKeys,
 		httpClient:       httpClient,
 		streamHTTPClient: streamHTTPClient,
 		nowFn:            nowFn,
@@ -319,6 +361,24 @@ func NewSyncAgent(cfg SyncAgentConfig) (*SyncAgent, error) {
 		triggerCh:        make(chan struct{}, 1),
 		assetTriggerCh:   make(chan struct{}, 1),
 		autoApply:        cfg.AutoApply,
+	}
+
+	if cfg.AutoUpdateBinary {
+		updater, uErr := NewBinaryUpdater(BinaryUpdaterConfig{
+			StateDir:        cfg.StateDir,
+			BinaryPath:      cfg.BinaryPath,
+			CurrentVersion:  cfg.BinaryVersion,
+			ConfigPath:      cfg.ConfigPath,
+			NodeID:          cfg.NodeID,
+			HTTPClient:      streamHTTPClient,
+			RollbackTimeout: cfg.RollbackTimeout,
+			Now:             nowFn,
+			Downloader:      agent.downloadBinaryWithFailover,
+		})
+		if uErr != nil {
+			return nil, fmt.Errorf("init binary updater: %w", uErr)
+		}
+		agent.binaryUpdater = updater
 	}
 
 	if st, err := agent.loadSyncState(); err == nil {
@@ -387,27 +447,52 @@ func (a *SyncAgent) RouteSetSyncStatus() RouteSetSyncStatus {
 	return st
 }
 
+// ActiveControlPlaneURL returns the currently active Control Plane base URL.
+func (a *SyncAgent) ActiveControlPlaneURL() string {
+	if a == nil {
+		return ""
+	}
+	a.urlMu.Lock()
+	defer a.urlMu.Unlock()
+	if len(a.baseURLs) == 0 {
+		return ""
+	}
+	return a.baseURLs[a.activeURLIdx]
+}
+
 // Status returns a JSON-serializable snapshot of the agent's current state.
 func (a *SyncAgent) Status() SyncAgentStatus {
 	a.runMu.Lock()
 	running := a.running
 	a.runMu.Unlock()
 
+	activeURL := a.ActiveControlPlaneURL()
+	var binStatus, binRollbackReason string
+	var pendingBinRollback bool
+	if a.binaryUpdater != nil {
+		binStatus, binRollbackReason = a.binaryUpdater.Status()
+		pendingBinRollback = a.binaryUpdater.HasPendingRollback()
+	}
+
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	st := SyncAgentStatus{
-		NodeID:             a.cfg.NodeID,
-		NetworkID:          a.cfg.NetworkID,
-		CurrentRev:         a.state.CurrentRev,
-		LastGoodRev:        a.state.LastGoodRev,
-		FailedRev:          a.state.FailedRev,
-		AutoApply:          a.autoApply,
-		Running:            running,
-		Revoked:            a.revoked,
-		LastAppliedAt:      a.state.LastAppliedAt,
-		LastSyncAt:         a.lastSyncAt,
-		LastRollbackReason: a.state.LastRollbackReason,
-		LastError:          a.lastError,
+		NodeID:                a.cfg.NodeID,
+		NetworkID:             a.cfg.NetworkID,
+		ActiveControlPlaneURL: activeURL,
+		CurrentRev:            a.state.CurrentRev,
+		LastGoodRev:           a.state.LastGoodRev,
+		FailedRev:             a.state.FailedRev,
+		AutoApply:             a.autoApply,
+		Running:               running,
+		Revoked:               a.revoked,
+		PendingBinaryRollback: pendingBinRollback,
+		BinaryUpdateStatus:    binStatus,
+		BinaryRollbackReason:  binRollbackReason,
+		LastAppliedAt:         a.state.LastAppliedAt,
+		LastSyncAt:            a.lastSyncAt,
+		LastRollbackReason:    a.state.LastRollbackReason,
+		LastError:             a.lastError,
 	}
 	if a.pendingBundle != nil {
 		st.PendingApproval = true
@@ -549,6 +634,9 @@ func (a *SyncAgent) PollOnce(ctx context.Context) (*SyncPollResult, error) {
 	if res, handled, err := a.resolveUnresolvedPendingRollbackLocked(ctx); handled || err != nil {
 		return res, err
 	}
+	if _, err := a.checkPendingBinaryRollbackLocked(ctx); err != nil {
+		return nil, a.recordError(err)
+	}
 
 	a.mu.RLock()
 	currentRev := a.state.CurrentRev
@@ -557,26 +645,12 @@ func (a *SyncAgent) PollOnce(ctx context.Context) (*SyncPollResult, error) {
 	autoApply := a.autoApply
 	a.mu.RUnlock()
 
-	bundleURL := fmt.Sprintf("%s/api/cp/sync/bundle?node_id=%s&current_rev=%s",
-		a.baseURL,
-		url.QueryEscape(a.cfg.NodeID),
-		strconv.FormatUint(currentRev, 10),
-	)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, bundleURL, nil)
-	if err != nil {
-		return nil, a.recordError(fmt.Errorf("build sync bundle request: %w", err))
+	statusCode, rawBody, fetchErr := a.fetchBundleWithFailover(ctx, currentRev)
+	if fetchErr != nil {
+		return nil, a.recordError(fetchErr)
 	}
 
-	resp, err := a.httpClient.Do(req)
-	if err != nil {
-		return nil, a.recordError(fmt.Errorf("fetch sync bundle: %w", err))
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
-		_ = resp.Body.Close()
-	}()
-
-	switch resp.StatusCode {
+	switch statusCode {
 	case http.StatusNotModified:
 		ackResp, ackErr := a.sendAckAndHandleRotate(ctx, currentRev, lastRollbackReason)
 		if ackErr != nil {
@@ -602,15 +676,6 @@ func (a *SyncAgent) PollOnce(ctx context.Context) (*SyncPollResult, error) {
 
 	case http.StatusOK:
 		// Handled below.
-
-	default:
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
-		return nil, a.recordError(fmt.Errorf("sync bundle failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet))))
-	}
-
-	rawBody, err := readBoundedBody(resp.Body, maxSyncBundleResponseBytes)
-	if err != nil {
-		return nil, a.recordError(fmt.Errorf("read sync bundle: %w", err))
 	}
 
 	var bundle SignedConfigBundle
@@ -618,7 +683,7 @@ func (a *SyncAgent) PollOnce(ctx context.Context) (*SyncPollResult, error) {
 		return nil, a.recordError(fmt.Errorf("decode sync bundle: %w", err))
 	}
 
-	if err := bundle.VerifyForNodeAt(a.pubKey, a.cfg.NetworkID, a.cfg.NodeID, currentRev, a.nowFn().UTC()); err != nil {
+	if err := bundle.VerifyForNodeWithKeysAt(a.pubKeys, a.cfg.NetworkID, a.cfg.NodeID, currentRev, a.nowFn().UTC()); err != nil {
 		return &SyncPollResult{
 			Action: SyncActionRejected,
 			Rev:    currentRev,
@@ -693,7 +758,7 @@ func (a *SyncAgent) ApprovePending(ctx context.Context) (*SyncPollResult, error)
 		return nil, ErrNoPendingBundle
 	}
 
-	if err := pending.VerifyForNodeAt(a.pubKey, a.cfg.NetworkID, a.cfg.NodeID, currentRev, a.nowFn().UTC()); err != nil {
+	if err := pending.VerifyForNodeWithKeysAt(a.pubKeys, a.cfg.NetworkID, a.cfg.NodeID, currentRev, a.nowFn().UTC()); err != nil {
 		a.mu.Lock()
 		a.pendingBundle = nil
 		a.mu.Unlock()
@@ -731,6 +796,12 @@ func (a *SyncAgent) applyBundleLocked(ctx context.Context, bundle *SignedConfigB
 		if a.cfg.HotApply != nil {
 			if err := a.cfg.HotApply(ctx, cloneSignedBundle(bundle)); err != nil {
 				return nil, a.recordError(fmt.Errorf("hot apply rev %d: %w", bundle.Rev, err))
+			}
+		}
+
+		if bundle.RuntimePolicy != nil && a.cfg.ApplyRuntimePolicy != nil {
+			if err := a.cfg.ApplyRuntimePolicy(cloneRuntimePolicy(bundle.RuntimePolicy)); err != nil {
+				return nil, a.recordError(fmt.Errorf("apply runtime policy rev %d: %w", bundle.Rev, err))
 			}
 		}
 
@@ -774,6 +845,30 @@ func (a *SyncAgent) applyBundleLocked(ctx context.Context, bundle *SignedConfigB
 			}, a.recordError(ackErr)
 		}
 
+		if a.cfg.AutoUpdateBinary && a.binaryUpdater != nil && bundle.BinaryTarget != nil {
+			restarted, binErr := a.binaryUpdater.ApplyTarget(ctx, bundle.Rev, bundle.BinaryTarget, a.cfg.OnRestartRequired)
+			if binErr != nil {
+				_ = a.recordError(binErr)
+				_, _ = a.sendAckAndHandleRotate(ctx, bundle.Rev, "")
+				return &SyncPollResult{
+					Action:      SyncActionHotReloaded,
+					Rev:         bundle.Rev,
+					TargetRev:   bundle.Rev,
+					ForceRotate: ackResp.ForceRotate,
+					Bundle:      cloneSignedBundle(bundle),
+				}, binErr
+			}
+			if restarted {
+				return &SyncPollResult{
+					Action:      SyncActionRestarted,
+					Rev:         bundle.Rev,
+					TargetRev:   bundle.Rev,
+					ForceRotate: ackResp.ForceRotate,
+					Bundle:      cloneSignedBundle(bundle),
+				}, nil
+			}
+		}
+
 		return &SyncPollResult{
 			Action:      SyncActionHotReloaded,
 			Rev:         bundle.Rev,
@@ -792,10 +887,16 @@ func (a *SyncAgent) applyBundleLocked(ctx context.Context, bundle *SignedConfigB
 		}
 	}
 
-	// Fail closed BEFORE writing ConfigPath or pending_rollback.json if neither
-	// RestartApply nor OnRestartRequired is configured so untested configs are never fake-committed.
+	// Fail closed BEFORE mutating live RuntimePolicy, ConfigPath, or pending_rollback.json if
+	// neither RestartApply nor OnRestartRequired is configured so untested configs are never fake-committed.
 	if !hasRestartCallback {
 		return nil, a.recordError(ErrRestartNotConfigured)
+	}
+
+	if bundle.RuntimePolicy != nil && a.cfg.ApplyRuntimePolicy != nil {
+		if err := a.cfg.ApplyRuntimePolicy(cloneRuntimePolicy(bundle.RuntimePolicy)); err != nil {
+			return nil, a.recordError(fmt.Errorf("apply runtime policy rev %d: %w", bundle.Rev, err))
+		}
 	}
 
 	// (b) Save current working config to last_known_good.yml if not already backed up for this rev.
@@ -886,6 +987,30 @@ func (a *SyncAgent) applyBundleLocked(ctx context.Context, bundle *SignedConfigB
 	a.mu.RLock()
 	finalRev := a.state.CurrentRev
 	a.mu.RUnlock()
+
+	if a.cfg.AutoUpdateBinary && a.binaryUpdater != nil && bundle.BinaryTarget != nil {
+		restarted, binErr := a.binaryUpdater.ApplyTarget(ctx, bundle.Rev, bundle.BinaryTarget, a.cfg.OnRestartRequired)
+		if binErr != nil {
+			_ = a.recordError(binErr)
+			_, _ = a.sendAckAndHandleRotate(ctx, finalRev, "")
+			return &SyncPollResult{
+				Action:      SyncActionRestarted,
+				Rev:         finalRev,
+				TargetRev:   bundle.Rev,
+				ForceRotate: forceRotate,
+				Bundle:      cloneSignedBundle(bundle),
+			}, binErr
+		}
+		if restarted {
+			return &SyncPollResult{
+				Action:      SyncActionRestarted,
+				Rev:         finalRev,
+				TargetRev:   bundle.Rev,
+				ForceRotate: forceRotate,
+				Bundle:      cloneSignedBundle(bundle),
+			}, nil
+		}
+	}
 
 	return &SyncPollResult{
 		Action:      SyncActionRestarted,
@@ -1234,6 +1359,25 @@ func (a *SyncAgent) sendAck(ctx context.Context, rev uint64, rollbackReason stri
 		BinaryVersion:  a.cfg.BinaryVersion,
 		RollbackReason: strings.TrimSpace(rollbackReason),
 	}
+	if a.binaryUpdater != nil {
+		binStatus, binReason := a.binaryUpdater.Status()
+		ackReq.BinaryUpdateStatus = binStatus
+		ackReq.BinaryRollbackReason = binReason
+	}
+	if a.cfg.RuntimeTelemetry != nil {
+		tel := a.cfg.RuntimeTelemetry()
+		ackReq.PolicyRev = tel.PolicyRev
+		if tel.VPNEnabled != nil {
+			v := *tel.VPNEnabled
+			ackReq.VPNEnabled = &v
+		}
+		ackReq.ActiveExit = strings.TrimSpace(tel.ActiveExit)
+		ackReq.DefaultAction = strings.TrimSpace(tel.DefaultAction)
+		if tel.Killswitch != nil {
+			v := *tel.Killswitch
+			ackReq.Killswitch = &v
+		}
+	}
 	if a.cfg.CertNotAfter != nil {
 		if na := a.cfg.CertNotAfter(); !na.IsZero() {
 			ackReq.CertNotAfter = na.UTC()
@@ -1245,38 +1389,61 @@ func (a *SyncAgent) sendAck(ctx context.Context, rev uint64, rollbackReason stri
 		return syncAckResponse{}, fmt.Errorf("marshal sync ack: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+"/api/cp/sync/ack", bytes.NewReader(raw))
-	if err != nil {
-		return syncAckResponse{}, fmt.Errorf("build sync ack request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
+	candidates := a.candidateURLs()
+	var lastErr error
+	for _, cand := range candidates {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, cand.url+"/api/cp/sync/ack", bytes.NewReader(raw))
+		if err != nil {
+			return syncAckResponse{}, fmt.Errorf("build sync ack request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
 
-	resp, err := a.httpClient.Do(req)
-	if err != nil {
-		return syncAckResponse{}, fmt.Errorf("post /api/cp/sync/ack: %w", err)
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
+		resp, err := a.httpClient.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return syncAckResponse{}, fmt.Errorf("post /api/cp/sync/ack: %w", err)
+			}
+			a.markURLFailed(cand.idx)
+			lastErr = fmt.Errorf("post /api/cp/sync/ack: %w", err)
+			continue
+		}
+
+		if resp.StatusCode >= 500 {
+			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
+			_ = resp.Body.Close()
+			a.markURLFailed(cand.idx)
+			lastErr = fmt.Errorf("sync ack failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+			continue
+		}
+
+		a.markURLSuccess(cand.idx)
+
+		if resp.StatusCode == http.StatusForbidden {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
+			_ = resp.Body.Close()
+			return syncAckResponse{}, ErrNodeRevoked
+		}
+		if resp.StatusCode != http.StatusOK {
+			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
+			_ = resp.Body.Close()
+			return syncAckResponse{}, fmt.Errorf("sync ack failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		}
+
+		body, err := readBoundedBody(resp.Body, maxSyncAckResponseBytes)
 		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode == http.StatusForbidden {
-		return syncAckResponse{}, ErrNodeRevoked
+		if err != nil {
+			return syncAckResponse{}, fmt.Errorf("read sync ack response: %w", err)
+		}
+		var out syncAckResponse
+		if err := json.Unmarshal(body, &out); err != nil {
+			return syncAckResponse{}, fmt.Errorf("decode sync ack response: %w", err)
+		}
+		return out, nil
 	}
-	if resp.StatusCode != http.StatusOK {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
-		return syncAckResponse{}, fmt.Errorf("sync ack failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+	if lastErr != nil {
+		return syncAckResponse{}, lastErr
 	}
-
-	body, err := readBoundedBody(resp.Body, maxSyncAckResponseBytes)
-	if err != nil {
-		return syncAckResponse{}, fmt.Errorf("read sync ack response: %w", err)
-	}
-	var out syncAckResponse
-	if err := json.Unmarshal(body, &out); err != nil {
-		return syncAckResponse{}, fmt.Errorf("decode sync ack response: %w", err)
-	}
-	return out, nil
+	return syncAckResponse{}, errors.New("no control plane URLs available for sync ack")
 }
 
 // Start launches the background sync loop (startup rollback recovery check, initial
@@ -1345,6 +1512,16 @@ func (a *SyncAgent) runLoop(ctx context.Context) {
 
 	if _, err := a.CheckPendingRollbackOnStartup(ctx); err != nil && ctx.Err() == nil {
 		_ = a.recordError(err)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	if _, err := a.CheckPendingBinaryRollbackOnStartup(ctx); err != nil && ctx.Err() == nil {
+		_ = a.recordError(err)
+		if a.cfg.OnError != nil {
+			a.cfg.OnError(err)
+		}
 	}
 	if ctx.Err() != nil {
 		return
@@ -1489,7 +1666,7 @@ func (a *SyncAgent) ReconcileRouteSetsOnce(ctx context.Context) error {
 		localStale    bool
 	)
 	if lm, lp, err := a.cfg.BlobStore.LoadOwnerManifest(a.ownerID); err == nil && lm != nil {
-		if verifiedPayload, expired, vErr := VerifyRouteSetManifest(lm, a.pubKey, a.cfg.NetworkID, a.nowFn().UTC(), true); vErr == nil {
+		if verifiedPayload, expired, vErr := verifyRouteSetManifestWithKeys(lm, a.pubKeys, a.cfg.NetworkID, a.nowFn().UTC(), true); vErr == nil {
 			localManifest = lm
 			localPayload = verifiedPayload
 			localPins = lp
@@ -1511,27 +1688,6 @@ func (a *SyncAgent) ReconcileRouteSetsOnce(ctx context.Context) error {
 		cachedManifest = localManifest
 	}
 
-	manifestURL := fmt.Sprintf("%s/api/cp/sync/route-sets/manifest?node_id=%s",
-		a.baseURL,
-		url.QueryEscape(a.cfg.NodeID),
-	)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
-	if err != nil {
-		return a.recordAssetError(fmt.Errorf("build route-set manifest request: %w", err), localRev, localStale, localVerified)
-	}
-	if cachedETag != "" && cachedManifest != nil {
-		req.Header.Set("If-None-Match", cachedETag)
-	}
-
-	resp, err := a.httpClient.Do(req)
-	if err != nil {
-		return a.recordAssetError(fmt.Errorf("fetch route-set manifest: %w", err), localRev, localStale, localVerified)
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
-		_ = resp.Body.Close()
-	}()
-
 	var (
 		manifest    *SignedRouteSetManifest
 		payload     *RouteSetManifestPayload
@@ -1539,7 +1695,12 @@ func (a *SyncAgent) ReconcileRouteSetsOnce(ctx context.Context) error {
 		notModified bool
 	)
 
-	switch resp.StatusCode {
+	statusCode, rawBody, respETag, fetchErr := a.fetchRouteSetManifestWithFailover(ctx, cachedETag, cachedManifest != nil)
+	if fetchErr != nil {
+		return a.recordAssetError(fetchErr, localRev, localStale, localVerified)
+	}
+
+	switch statusCode {
 	case http.StatusNotModified:
 		notModified = true
 		if cachedManifest == nil {
@@ -1548,23 +1709,19 @@ func (a *SyncAgent) ReconcileRouteSetsOnce(ctx context.Context) error {
 		manifest = cachedManifest
 		var expired bool
 		var vErr error
-		payload, expired, vErr = VerifyRouteSetManifest(manifest, a.pubKey, a.cfg.NetworkID, a.nowFn().UTC(), false)
+		payload, expired, vErr = verifyRouteSetManifestWithKeys(manifest, a.pubKeys, a.cfg.NetworkID, a.nowFn().UTC(), false)
 		if vErr != nil {
 			return a.recordAssetError(fmt.Errorf("verify cached route-set manifest: %w", vErr), localRev, expired || localStale, localVerified)
 		}
 
 	case http.StatusOK:
-		rawBody, readErr := readBoundedBody(resp.Body, maxRouteSetManifestBytes)
-		if readErr != nil {
-			return a.recordAssetError(fmt.Errorf("read route-set manifest: %w", readErr), localRev, localStale, localVerified)
-		}
 		var decoded SignedRouteSetManifest
 		if uErr := json.Unmarshal(rawBody, &decoded); uErr != nil {
 			return a.recordAssetError(fmt.Errorf("decode route-set manifest: %w", uErr), localRev, localStale, localVerified)
 		}
 		var expired bool
 		var vErr error
-		payload, expired, vErr = VerifyRouteSetManifest(&decoded, a.pubKey, a.cfg.NetworkID, a.nowFn().UTC(), false)
+		payload, expired, vErr = verifyRouteSetManifestWithKeys(&decoded, a.pubKeys, a.cfg.NetworkID, a.nowFn().UTC(), false)
 		if vErr != nil {
 			return a.recordAssetError(fmt.Errorf("verify route-set manifest: %w", vErr), localRev, expired || localStale, localVerified)
 		}
@@ -1583,16 +1740,9 @@ func (a *SyncAgent) ReconcileRouteSetsOnce(ctx context.Context) error {
 			}
 		}
 		manifest = &decoded
-		if et := strings.TrimSpace(resp.Header.Get("ETag")); et != "" {
-			newETag = et
+		if respETag != "" {
+			newETag = respETag
 		}
-
-	default:
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
-		return a.recordAssetError(
-			fmt.Errorf("fetch route-set manifest failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet))),
-			localRev, localStale, localVerified,
-		)
 	}
 
 	refSet := make(map[string]struct{}, len(referenced))
@@ -1663,30 +1813,6 @@ func (a *SyncAgent) downloadAndStoreAsset(ctx context.Context, asset RouteSetMan
 	dlCtx, cancel := context.WithTimeout(ctx, assetDownloadTimeout)
 	defer cancel()
 
-	assetURL := fmt.Sprintf("%s/api/cp/sync/route-sets/files/%s?node_id=%s",
-		a.baseURL,
-		url.PathEscape(asset.Name),
-		url.QueryEscape(a.cfg.NodeID),
-	)
-	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, assetURL, nil)
-	if err != nil {
-		return fmt.Errorf("build route-set asset %q request: %w", asset.Name, err)
-	}
-
-	resp, err := a.streamHTTPClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("download route-set asset %q: %w", asset.Name, err)
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode != http.StatusOK {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
-		return fmt.Errorf("download route-set asset %q failed with status %d: %s", asset.Name, resp.StatusCode, strings.TrimSpace(string(snippet)))
-	}
-
 	maxGzBytes := int64(defaultMaxRouteSetAssetGzBytes)
 	if asset.GzBytes > 0 {
 		maxGzBytes = asset.GzBytes
@@ -1695,10 +1821,59 @@ func (a *SyncAgent) downloadAndStoreAsset(ctx context.Context, asset RouteSetMan
 		}
 	}
 
-	gzBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxGzBytes+1))
-	if err != nil {
-		return fmt.Errorf("read route-set asset %q gzip body: %w", asset.Name, err)
+	var (
+		gzBytes []byte
+		lastErr error
+	)
+	for _, cand := range a.candidateURLs() {
+		assetURL := fmt.Sprintf("%s/api/cp/sync/route-sets/files/%s?node_id=%s",
+			cand.url,
+			url.PathEscape(asset.Name),
+			url.QueryEscape(a.cfg.NodeID),
+		)
+		req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, assetURL, nil)
+		if err != nil {
+			return fmt.Errorf("build route-set asset %q request: %w", asset.Name, err)
+		}
+
+		resp, err := a.streamHTTPClient.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("download route-set asset %q: %w", asset.Name, err)
+			}
+			a.markURLFailed(cand.idx)
+			lastErr = fmt.Errorf("download route-set asset %q: %w", asset.Name, err)
+			continue
+		}
+
+		if resp.StatusCode >= 500 {
+			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
+			_ = resp.Body.Close()
+			a.markURLFailed(cand.idx)
+			lastErr = fmt.Errorf("download route-set asset %q failed with status %d: %s", asset.Name, resp.StatusCode, strings.TrimSpace(string(snippet)))
+			continue
+		}
+
+		a.markURLSuccess(cand.idx)
+		if resp.StatusCode != http.StatusOK {
+			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
+			_ = resp.Body.Close()
+			return fmt.Errorf("download route-set asset %q failed with status %d: %s", asset.Name, resp.StatusCode, strings.TrimSpace(string(snippet)))
+		}
+
+		bodyBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxGzBytes+1))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return fmt.Errorf("read route-set asset %q gzip body: %w", asset.Name, readErr)
+		}
+		gzBytes = bodyBytes
+		lastErr = nil
+		break
 	}
+	if lastErr != nil {
+		return lastErr
+	}
+
 	if int64(len(gzBytes)) > maxGzBytes {
 		return fmt.Errorf("route-set asset %q gzip body exceeds %d bytes", asset.Name, maxGzBytes)
 	}
@@ -1951,4 +2126,491 @@ func cloneSignedBundle(b *SignedConfigBundle) *SignedConfigBundle {
 		return &cp
 	}
 	return &out
+}
+
+func cloneRuntimePolicy(p *RuntimePolicy) *RuntimePolicy {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Exits = slices.Clone(p.Exits)
+	cp.BlockedExits = slices.Clone(p.BlockedExits)
+	cp.DNSServers = slices.Clone(p.DNSServers)
+	cp.BypassCIDRs = slices.Clone(p.BypassCIDRs)
+	cp.EnforcedFields = slices.Clone(p.EnforcedFields)
+	if p.AlwaysOnDefault != nil {
+		v := *p.AlwaysOnDefault
+		cp.AlwaysOnDefault = &v
+	}
+	if p.KillswitchDefault != nil {
+		v := *p.KillswitchDefault
+		cp.KillswitchDefault = &v
+	}
+	if p.BlockIPv6Default != nil {
+		v := *p.BlockIPv6Default
+		cp.BlockIPv6Default = &v
+	}
+	if p.ManageDNSDefault != nil {
+		v := *p.ManageDNSDefault
+		cp.ManageDNSDefault = &v
+	}
+	return &cp
+}
+
+type urlCandidate struct {
+	idx int
+	url string
+}
+
+func mergeControlPlaneURLs(primary string, extra []string) ([]string, error) {
+	seen := make(map[string]struct{}, 1+len(extra))
+	out := make([]string, 0, 1+len(extra))
+	add := func(raw string) error {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil
+		}
+		norm, err := normalizeControlPlaneURL(trimmed)
+		if err != nil {
+			return err
+		}
+		if _, dup := seen[norm]; dup {
+			return nil
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+		return nil
+	}
+	if err := add(primary); err != nil {
+		return nil, err
+	}
+	for _, u := range extra {
+		if err := add(u); err != nil {
+			return nil, err
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("empty URL")
+	}
+	return out, nil
+}
+
+func mergeControlPlanePublicKeys(primary ed25519.PublicKey, extra []ed25519.PublicKey) ([]ed25519.PublicKey, error) {
+	seen := make(map[string]struct{}, 1+len(extra))
+	out := make([]ed25519.PublicKey, 0, 1+len(extra))
+	add := func(k ed25519.PublicKey) error {
+		if len(k) == 0 {
+			return nil
+		}
+		if len(k) != ed25519.PublicKeySize {
+			return ErrInvalidPublicKey
+		}
+		ks := string(k)
+		if _, dup := seen[ks]; dup {
+			return nil
+		}
+		seen[ks] = struct{}{}
+		out = append(out, slices.Clone(k))
+		return nil
+	}
+	if err := add(primary); err != nil {
+		return nil, err
+	}
+	for _, k := range extra {
+		if err := add(k); err != nil {
+			return nil, err
+		}
+	}
+	if len(out) == 0 {
+		return nil, ErrInvalidPublicKey
+	}
+	return out, nil
+}
+
+func (a *SyncAgent) candidateURLs() []urlCandidate {
+	a.urlMu.Lock()
+	defer a.urlMu.Unlock()
+
+	n := len(a.baseURLs)
+	if n == 0 {
+		return nil
+	}
+	now := a.nowFn().UTC()
+	ready := make([]urlCandidate, 0, n)
+	cooled := make([]urlCandidate, 0, n)
+	for i := 0; i < n; i++ {
+		idx := (a.activeURLIdx + i) % n
+		cand := urlCandidate{idx: idx, url: a.baseURLs[idx]}
+		until := a.urlCooldownUntil[idx]
+		if until.IsZero() || !now.Before(until) {
+			ready = append(ready, cand)
+		} else {
+			cooled = append(cooled, cand)
+		}
+	}
+	if len(ready) > 0 {
+		return ready
+	}
+	sort.SliceStable(cooled, func(i, j int) bool {
+		return a.urlCooldownUntil[cooled[i].idx].Before(a.urlCooldownUntil[cooled[j].idx])
+	})
+	return cooled
+}
+
+func (a *SyncAgent) markURLSuccess(idx int) {
+	a.urlMu.Lock()
+	defer a.urlMu.Unlock()
+	if idx < 0 || idx >= len(a.baseURLs) {
+		return
+	}
+	a.urlFailures[idx] = 0
+	a.urlCooldownUntil[idx] = time.Time{}
+	a.activeURLIdx = idx
+}
+
+func (a *SyncAgent) markURLFailed(idx int) {
+	a.urlMu.Lock()
+	defer a.urlMu.Unlock()
+	if idx < 0 || idx >= len(a.baseURLs) {
+		return
+	}
+	a.urlFailures[idx]++
+	shift := a.urlFailures[idx] - 1
+	if shift > 6 {
+		shift = 6
+	}
+	backoff := urlFailoverBackoffMin << shift
+	if backoff > urlFailoverBackoffMax {
+		backoff = urlFailoverBackoffMax
+	}
+	a.urlCooldownUntil[idx] = a.nowFn().UTC().Add(backoff)
+}
+
+func (a *SyncAgent) fetchBundleWithFailover(ctx context.Context, currentRev uint64) (int, []byte, error) {
+	candidates := a.candidateURLs()
+	var lastErr error
+	for _, cand := range candidates {
+		bundleURL := fmt.Sprintf("%s/api/cp/sync/bundle?node_id=%s&current_rev=%s",
+			cand.url,
+			url.QueryEscape(a.cfg.NodeID),
+			strconv.FormatUint(currentRev, 10),
+		)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, bundleURL, nil)
+		if err != nil {
+			return 0, nil, fmt.Errorf("build sync bundle request: %w", err)
+		}
+
+		resp, err := a.httpClient.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, nil, fmt.Errorf("fetch sync bundle: %w", err)
+			}
+			a.markURLFailed(cand.idx)
+			lastErr = fmt.Errorf("fetch sync bundle: %w", err)
+			continue
+		}
+
+		if resp.StatusCode >= 500 {
+			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
+			_ = resp.Body.Close()
+			a.markURLFailed(cand.idx)
+			lastErr = fmt.Errorf("sync bundle failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+			continue
+		}
+
+		a.markURLSuccess(cand.idx)
+
+		switch resp.StatusCode {
+		case http.StatusNotModified, http.StatusForbidden:
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
+			_ = resp.Body.Close()
+			return resp.StatusCode, nil, nil
+		case http.StatusOK:
+			rawBody, readErr := readBoundedBody(resp.Body, maxSyncBundleResponseBytes)
+			_ = resp.Body.Close()
+			if readErr != nil {
+				return 0, nil, fmt.Errorf("read sync bundle: %w", readErr)
+			}
+			return http.StatusOK, rawBody, nil
+		default:
+			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
+			_ = resp.Body.Close()
+			return resp.StatusCode, nil, fmt.Errorf("sync bundle failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		}
+	}
+	if lastErr != nil {
+		return 0, nil, lastErr
+	}
+	return 0, nil, errors.New("no control plane URLs available for sync bundle")
+}
+
+func (a *SyncAgent) fetchRouteSetManifestWithFailover(ctx context.Context, cachedETag string, hasCached bool) (int, []byte, string, error) {
+	candidates := a.candidateURLs()
+	var lastErr error
+	for _, cand := range candidates {
+		manifestURL := fmt.Sprintf("%s/api/cp/sync/route-sets/manifest?node_id=%s",
+			cand.url,
+			url.QueryEscape(a.cfg.NodeID),
+		)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
+		if err != nil {
+			return 0, nil, "", fmt.Errorf("build route-set manifest request: %w", err)
+		}
+		if cachedETag != "" && hasCached {
+			req.Header.Set("If-None-Match", cachedETag)
+		}
+
+		resp, err := a.httpClient.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0, nil, "", fmt.Errorf("fetch route-set manifest: %w", err)
+			}
+			a.markURLFailed(cand.idx)
+			lastErr = fmt.Errorf("fetch route-set manifest: %w", err)
+			continue
+		}
+
+		if resp.StatusCode >= 500 {
+			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
+			_ = resp.Body.Close()
+			a.markURLFailed(cand.idx)
+			lastErr = fmt.Errorf("fetch route-set manifest failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+			continue
+		}
+
+		a.markURLSuccess(cand.idx)
+
+		switch resp.StatusCode {
+		case http.StatusNotModified:
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
+			_ = resp.Body.Close()
+			return http.StatusNotModified, nil, "", nil
+		case http.StatusOK:
+			rawBody, readErr := readBoundedBody(resp.Body, maxRouteSetManifestBytes)
+			etag := strings.TrimSpace(resp.Header.Get("ETag"))
+			_ = resp.Body.Close()
+			if readErr != nil {
+				return 0, nil, "", fmt.Errorf("read route-set manifest: %w", readErr)
+			}
+			return http.StatusOK, rawBody, etag, nil
+		default:
+			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncErrorSnippetBytes))
+			_ = resp.Body.Close()
+			return resp.StatusCode, nil, "", fmt.Errorf("fetch route-set manifest failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		}
+	}
+	if lastErr != nil {
+		return 0, nil, "", lastErr
+	}
+	return 0, nil, "", errors.New("no control plane URLs available for route-set manifest")
+}
+
+func (a *SyncAgent) downloadBinaryWithFailover(ctx context.Context, relPath, dstPath, expectedSHA256 string, maxBytes int64) error {
+	candidates := a.candidateURLs()
+	var lastErr error
+	for _, cand := range candidates {
+		fullURL := fmt.Sprintf("%s%s?node_id=%s", cand.url, relPath, url.QueryEscape(a.cfg.NodeID))
+		err := downloadBinaryToFile(ctx, a.streamHTTPClient, fullURL, dstPath, expectedSHA256, maxBytes)
+		if err == nil {
+			a.markURLSuccess(cand.idx)
+			return nil
+		}
+		if ctx.Err() != nil {
+			return err
+		}
+		var httpErr *binaryHTTPError
+		if errors.As(err, &httpErr) {
+			if httpErr.StatusCode >= 500 {
+				a.markURLFailed(cand.idx)
+				lastErr = err
+				continue
+			}
+			a.markURLSuccess(cand.idx)
+			return err
+		}
+		// Only fail over on transport/network errors; abort immediately on SHA-256 or size violations.
+		errMsg := err.Error()
+		if strings.Contains(errMsg, "sha256") || strings.Contains(errMsg, "X-Dabula-SHA256") || strings.Contains(errMsg, "exceeds") || strings.Contains(errMsg, "empty") {
+			return err
+		}
+		a.markURLFailed(cand.idx)
+		lastErr = err
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return errors.New("no control plane URLs available for binary download")
+}
+
+func verifyRouteSetManifestWithKeys(m *SignedRouteSetManifest, keys []ed25519.PublicKey, expectedNetworkID string, now time.Time, allowExpired bool) (*RouteSetManifestPayload, bool, error) {
+	if len(keys) == 0 {
+		return nil, false, ErrInvalidPublicKey
+	}
+	var lastErr error
+	for _, pub := range keys {
+		payload, expired, err := VerifyRouteSetManifest(m, pub, expectedNetworkID, now, allowExpired)
+		if err == nil {
+			return payload, expired, nil
+		}
+		lastErr = err
+		if !errors.Is(err, ErrInvalidSignature) {
+			return payload, expired, err
+		}
+	}
+	return nil, false, lastErr
+}
+
+// CheckPendingBinaryRollbackOnStartup inspects pending_binary_rollback.json after a
+// process restart following a binary update. If a healthy Control Plane poll+ACK
+// succeeds before the Dead Man's Switch deadline, it deletes pending_binary_rollback.json,
+// sets status="verified", and ACKs; otherwise it restores <exe>.prev -> <exe>, records
+// binary_rollback_reason, clears pending_binary_rollback.json, and invokes OnRestartRequired.
+func (a *SyncAgent) CheckPendingBinaryRollbackOnStartup(ctx context.Context) (*StartupBinaryRollbackResult, error) {
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+
+	return a.checkPendingBinaryRollbackLocked(ctx)
+}
+
+func (a *SyncAgent) checkPendingBinaryRollbackLocked(ctx context.Context) (*StartupBinaryRollbackResult, error) {
+	if a.binaryUpdater == nil || !a.binaryUpdater.HasPendingRollback() {
+		return &StartupBinaryRollbackResult{Pending: false}, nil
+	}
+	pending := a.binaryUpdater.PendingRollback()
+	if pending == nil {
+		return &StartupBinaryRollbackResult{Pending: false}, nil
+	}
+
+	a.mu.RLock()
+	currentRev := a.state.CurrentRev
+	lastRollbackReason := a.state.LastRollbackReason
+	a.mu.RUnlock()
+
+	waitBudget := a.cfg.RollbackTimeout
+	if !pending.Deadline.IsZero() {
+		remaining := pending.Deadline.Sub(a.nowFn().UTC())
+		if remaining <= 0 {
+			waitBudget = 0
+		} else if remaining < waitBudget {
+			waitBudget = remaining
+		}
+	}
+
+	wallDeadline := time.Now().Add(waitBudget)
+
+	probeBinaryHealth := func() error {
+		probeCtx := ctx
+		var cancel context.CancelFunc
+		if waitBudget > 0 {
+			probeCtx, cancel = context.WithDeadline(ctx, wallDeadline)
+		} else {
+			probeCtx, cancel = context.WithTimeout(ctx, a.cfg.ProbeInterval)
+		}
+		defer cancel()
+
+		if a.cfg.ConnectivityProbe != nil {
+			if err := a.cfg.ConnectivityProbe(probeCtx); err != nil {
+				return err
+			}
+		}
+
+		statusCode, rawBody, fetchErr := a.fetchBundleWithFailover(probeCtx, currentRev)
+		if fetchErr != nil {
+			return fetchErr
+		}
+		switch statusCode {
+		case http.StatusNotModified:
+			// Healthy.
+		case http.StatusOK:
+			var b SignedConfigBundle
+			if err := json.Unmarshal(rawBody, &b); err != nil {
+				return fmt.Errorf("decode sync bundle during binary DMS probe: %w", err)
+			}
+			if err := b.VerifyForNodeWithKeysAt(a.pubKeys, a.cfg.NetworkID, a.cfg.NodeID, currentRev, a.nowFn().UTC()); err != nil {
+				return fmt.Errorf("verify sync bundle during binary DMS probe: %w", err)
+			}
+		case http.StatusForbidden:
+			return ErrNodeRevoked
+		default:
+			return fmt.Errorf("unexpected sync bundle status %d", statusCode)
+		}
+
+		if _, ackErr := a.sendAckAndHandleRotate(probeCtx, currentRev, lastRollbackReason); ackErr != nil {
+			return ackErr
+		}
+		return nil
+	}
+
+	commitVerified := func() (*StartupBinaryRollbackResult, error) {
+		if err := a.binaryUpdater.MarkVerified(); err != nil {
+			return nil, err
+		}
+		_, _ = a.sendAckAndHandleRotate(ctx, currentRev, lastRollbackReason)
+		return &StartupBinaryRollbackResult{
+			Pending:   true,
+			Verified:  true,
+			ToVersion: pending.ToVersion,
+		}, nil
+	}
+
+	triggerRollback := func(lastErr error) (*StartupBinaryRollbackResult, error) {
+		reason := fmt.Sprintf("binary dead man's switch rollback after %s: control plane unreachable: %v", a.cfg.RollbackTimeout, lastErr)
+		if rbErr := a.binaryUpdater.RollbackPending(ctx, reason, a.cfg.OnRestartRequired); rbErr != nil {
+			return nil, rbErr
+		}
+		if a.cfg.OnRollback != nil {
+			a.cfg.OnRollback(pending.BundleRev, reason)
+		}
+		_, _ = a.sendAckAndHandleRotate(ctx, currentRev, reason)
+		return &StartupBinaryRollbackResult{
+			Pending:    true,
+			RolledBack: true,
+			ToVersion:  pending.ToVersion,
+			Reason:     reason,
+		}, nil
+	}
+
+	lastErr := probeBinaryHealth()
+	if lastErr == nil {
+		return commitVerified()
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if waitBudget <= 0 || errors.Is(lastErr, ErrNodeRevoked) {
+		return triggerRollback(lastErr)
+	}
+
+	deadlineTimer := time.NewTimer(time.Until(wallDeadline))
+	defer func() {
+		if !deadlineTimer.Stop() {
+			select {
+			case <-deadlineTimer.C:
+			default:
+			}
+		}
+	}()
+
+	probeTicker := time.NewTicker(a.cfg.ProbeInterval)
+	defer probeTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-deadlineTimer.C:
+			return triggerRollback(lastErr)
+		case <-probeTicker.C:
+			lastErr = probeBinaryHealth()
+			if lastErr == nil {
+				return commitVerified()
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(lastErr, ErrNodeRevoked) {
+				return triggerRollback(lastErr)
+			}
+		}
+	}
 }

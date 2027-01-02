@@ -68,6 +68,14 @@ type ServerConfig struct {
 	RouteSetCredsPath            string
 	RouteSetMirror               *RouteSetMirror
 	AllowLoopbackRouteSetForTest bool
+
+	// Multi-lighthouse HA replication & in-mesh binary mirror.
+	Role                string
+	Peers               []string
+	PrimaryURL          string
+	TrustedPublicKeys   []ed25519.PublicKey
+	ReplicaPollInterval time.Duration
+	BinaryMirror        *BinaryMirror
 }
 
 // Server hosts the Admin Web UI, Admin REST API, Mesh Sync endpoints, and an
@@ -85,6 +93,8 @@ type Server struct {
 	adminHandler   http.Handler
 	renewalSvc     *RenewalService
 	routeSetMirror *RouteSetMirror
+	binaryMirror   *BinaryMirror
+	replica        *replicaManager
 	routeSetSem    chan struct{}
 
 	topoMu  sync.Mutex
@@ -116,13 +126,28 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, err
 	}
 
-	privKey, err := resolveServerSigningKey(cfg.SigningKey, cfg.SigningKeyPath)
-	if err != nil {
-		return nil, err
+	role := strings.ToLower(strings.TrimSpace(cfg.Role))
+	if role == "" {
+		role = "primary"
 	}
-	pubKey, ok := privKey.Public().(ed25519.PublicKey)
-	if !ok || len(pubKey) != ed25519.PublicKeySize {
-		return nil, ErrInvalidPrivateKey
+	if role != "primary" && role != "mirror" {
+		return nil, fmt.Errorf("invalid server role %q (must be \"primary\" or \"mirror\")", cfg.Role)
+	}
+	cfg.Role = role
+
+	var privKey ed25519.PrivateKey
+	var pubKey ed25519.PublicKey
+	if role == "primary" {
+		var err error
+		privKey, err = resolveServerSigningKey(cfg.SigningKey, cfg.SigningKeyPath)
+		if err != nil {
+			return nil, err
+		}
+		var ok bool
+		pubKey, ok = privKey.Public().(ed25519.PublicKey)
+		if !ok || len(pubKey) != ed25519.PublicKeySize {
+			return nil, ErrInvalidPrivateKey
+		}
 	}
 
 	adminToken := strings.TrimSpace(cfg.AdminToken)
@@ -147,7 +172,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	co.Validator = validator
 
 	renewalSvc := cfg.RenewalService
-	if renewalSvc == nil && (cfg.CertRenewer != nil || cfg.RenewalProofVerifier != nil || cfg.RenewalProofVerifierWithDH != nil) {
+	if role == "primary" && renewalSvc == nil && (cfg.CertRenewer != nil || cfg.RenewalProofVerifier != nil || cfg.RenewalProofVerifierWithDH != nil) {
 		dhPriv, dhErr := DeriveRenewalDHKey(privKey)
 		if dhErr != nil {
 			return nil, fmt.Errorf("derive renewal DH key: %w", dhErr)
@@ -166,6 +191,17 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		})
 	}
 
+	binaryMirror := cfg.BinaryMirror
+	if binaryMirror == nil {
+		var bErr error
+		binaryMirror, bErr = NewBinaryMirror(BinaryMirrorConfig{
+			ReleasesDir: filepath.Join(filepath.Dir(cfg.Store.TopologyPath()), "releases"),
+		})
+		if bErr != nil {
+			return nil, fmt.Errorf("init binary mirror: %w", bErr)
+		}
+	}
+
 	routeSetMirror := cfg.RouteSetMirror
 	if routeSetMirror == nil {
 		mirrorDir := strings.TrimSpace(cfg.RouteSetMirrorDir)
@@ -177,6 +213,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 			Store:                cfg.Store,
 			Dir:                  mirrorDir,
 			SigningKey:           privKey,
+			TrustedPublicKeys:    cfg.TrustedPublicKeys,
+			MirrorMode:           role == "mirror",
 			CredsPath:            cfg.RouteSetCredsPath,
 			Now:                  nowFn,
 			AllowLoopbackForTest: cfg.AllowLoopbackRouteSetForTest,
@@ -184,8 +222,10 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		if mErr != nil {
 			return nil, fmt.Errorf("init route set mirror: %w", mErr)
 		}
-		if err := routeSetMirror.EnsureEmptyManifestIfUnpublished(); err != nil {
-			return nil, fmt.Errorf("init empty route set manifest: %w", err)
+		if role == "primary" {
+			if err := routeSetMirror.EnsureEmptyManifestIfUnpublished(); err != nil {
+				return nil, fmt.Errorf("init empty route set manifest: %w", err)
+			}
 		}
 	}
 
@@ -200,8 +240,17 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		now:            nowFn,
 		renewalSvc:     renewalSvc,
 		routeSetMirror: routeSetMirror,
+		binaryMirror:   binaryMirror,
 		routeSetSem:    make(chan struct{}, maxRouteSetConcurrentDownloads),
 		fleet:          make(map[string]*fleetEntry),
+	}
+	replicaMgr, rErr := newReplicaManager(s, cfg)
+	if rErr != nil {
+		return nil, fmt.Errorf("init replica manager: %w", rErr)
+	}
+	s.replica = replicaMgr
+	if err := s.replica.initFromDisk(); err != nil {
+		return nil, fmt.Errorf("init replica state: %w", err)
 	}
 	s.adminHandler = s.buildAdminHandler()
 	return s, nil
@@ -280,6 +329,10 @@ func (s *Server) buildAdminHandler() http.Handler {
 	adminMux.HandleFunc("POST /api/cp/nodes/{id}/force-rotate", s.handleForceRotate)
 	adminMux.HandleFunc("GET /api/cp/route-sets/status", s.handleGetRouteSetsStatus)
 	adminMux.HandleFunc("POST /api/cp/route-sets/refresh", s.handleRefreshRouteSets)
+	adminMux.HandleFunc("PUT /api/cp/nodes/{id}/runtime", s.handlePutNodeRuntime)
+	adminMux.HandleFunc("PUT /api/cp/profiles/{name}/runtime", s.handlePutProfileRuntime)
+	adminMux.HandleFunc("GET /api/cp/releases", s.handleGetReleases)
+	adminMux.HandleFunc("POST /api/cp/releases/sync", s.handleSyncReleases)
 	if s.cfg.BootstrapAdminRoutes != nil {
 		s.cfg.BootstrapAdminRoutes(adminMux)
 	}
@@ -290,8 +343,14 @@ func (s *Server) buildAdminHandler() http.Handler {
 	topMux.HandleFunc("/api/cp/sync/ack", s.handleSyncAck)
 	topMux.HandleFunc("/api/cp/sync/route-sets/manifest", s.handleSyncRouteSetManifest)
 	topMux.HandleFunc("/api/cp/sync/route-sets/files/", s.handleSyncRouteSetFile)
+	topMux.HandleFunc("/api/cp/sync/bin/", s.handleSyncBin)
 	topMux.HandleFunc("/api/cp/renew/key", s.handleSyncRenewKey)
 	topMux.HandleFunc("/api/cp/renew", s.handleSyncRenew)
+	topMux.HandleFunc("/api/cp/replica/snapshot", s.handleReplicaSnapshot)
+	topMux.HandleFunc("/api/cp/replica/notify", s.handleReplicaNotify)
+	topMux.HandleFunc("/api/cp/replica/fleet", s.handleReplicaFleet)
+	topMux.HandleFunc("/api/cp/replica/route-sets/files/", s.handleReplicaRouteSetFile)
+	topMux.HandleFunc("/api/cp/replica/bin/", s.handleReplicaBin)
 	topMux.Handle("/api/cp/", s.adminAuthMiddleware(adminMux))
 	return topMux
 }
@@ -314,6 +373,11 @@ func (s *Server) PublicKey() ed25519.PublicKey {
 // RouteSetMirror returns the server's route set mirror instance.
 func (s *Server) RouteSetMirror() *RouteSetMirror {
 	return s.routeSetMirror
+}
+
+// BinaryMirror returns the server's binary mirror instance.
+func (s *Server) BinaryMirror() *BinaryMirror {
+	return s.binaryMirror
 }
 
 // AdminBoundAddr returns the actual bound host:port of the admin listener once started.
@@ -401,6 +465,9 @@ func (s *Server) Start(ctx context.Context) error {
 	if s.routeSetMirror != nil {
 		s.routeSetMirror.Start(runCtx)
 	}
+	if s.replica != nil {
+		s.replica.Start(runCtx)
+	}
 
 	errCh := make(chan error, 2)
 	var wg sync.WaitGroup
@@ -429,6 +496,9 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 
 	cancel()
+	if s.replica != nil {
+		s.replica.Close()
+	}
 	_ = s.shutdownServers()
 	if s.routeSetMirror != nil {
 		s.routeSetMirror.Stop()
@@ -482,6 +552,9 @@ func (s *Server) Close() error {
 
 	if cancel != nil {
 		cancel()
+	}
+	if s.replica != nil {
+		s.replica.Close()
 	}
 	shutErr := s.shutdownServers()
 	if doneCh != nil {

@@ -207,6 +207,59 @@ func (s *Store) Rollback(targetRev uint64) (*Topology, error) {
 	return target, nil
 }
 
+// SaveReplicated persists an exact raw topology.yaml snapshot received by a mirror
+// from a verified primary ReplicaSnapshot, enforcing monotonic rev >= currentMaxRev.
+func (s *Store) SaveReplicated(rawYAML []byte) (*Topology, error) {
+	topo, err := ParseTopology(rawYAML)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+	if topo.Rev == 0 {
+		return nil, fmt.Errorf("%w: replicated topology rev must be > 0", ErrValidation)
+	}
+	if err := topo.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrValidation, err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	oldRev, err := s.currentMaxRevLocked()
+	if err != nil {
+		return nil, err
+	}
+	if topo.Rev < oldRev {
+		return nil, fmt.Errorf("%w: replicated rev %d is older than current rev %d", ErrRevConflict, topo.Rev, oldRev)
+	}
+
+	if s.validator != nil {
+		co := s.compileOpts
+		co.Validator = s.validator
+		if _, err := CompileAll(topo, co); err != nil {
+			return nil, fmt.Errorf("%w: compiled node configs: %v", ErrValidation, err)
+		}
+	}
+
+	if topo.Rev == oldRev {
+		if curBytes, readErr := os.ReadFile(s.topologyPath); readErr == nil && string(curBytes) == string(rawYAML) {
+			return topo, nil
+		}
+	}
+
+	if err := os.MkdirAll(s.historyDir, 0700); err != nil {
+		return nil, fmt.Errorf("create history directory: %w", err)
+	}
+
+	histPath := filepath.Join(s.historyDir, formatRevisionFileName(topo.Rev))
+	if err := atomicWriteFile(histPath, rawYAML, 0600); err != nil {
+		return nil, fmt.Errorf("write revision snapshot %s: %w", histPath, err)
+	}
+	if err := atomicWriteFile(s.topologyPath, rawYAML, 0600); err != nil {
+		return nil, fmt.Errorf("write %s: %w", s.topologyPath, err)
+	}
+	return topo, nil
+}
+
 func (s *Store) saveLocked(topo *Topology) (uint64, error) {
 	oldRev, err := s.currentMaxRevLocked()
 	if err != nil {

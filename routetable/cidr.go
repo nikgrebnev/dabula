@@ -28,6 +28,16 @@ type CIDRMatcher struct {
 }
 
 func LoadCIDR(path string, maxBytes int64, bounds CIDRBounds) (*CIDRMatcher, error) {
+	return loadCIDRFile(path, maxBytes, bounds, false)
+}
+
+// LoadMixedCIDR loads all valid IP/CIDR entries from a mixed domain+IP/CIDR file,
+// gracefully skipping domain lines.
+func LoadMixedCIDR(path string, maxBytes int64, bounds CIDRBounds) (*CIDRMatcher, error) {
+	return loadCIDRFile(path, maxBytes, bounds, true)
+}
+
+func loadCIDRFile(path string, maxBytes int64, bounds CIDRBounds, skipNonCIDR bool) (*CIDRMatcher, error) {
 	if maxBytes <= 0 {
 		maxBytes = 32 << 20
 	}
@@ -47,10 +57,20 @@ func LoadCIDR(path string, maxBytes int64, bounds CIDRBounds) (*CIDRMatcher, err
 	}
 	defer f.Close()
 
-	return ParseCIDR(f, maxBytes, bounds)
+	return parseCIDR(f, maxBytes, bounds, skipNonCIDR)
 }
 
 func ParseCIDR(r io.Reader, maxBytes int64, bounds CIDRBounds) (*CIDRMatcher, error) {
+	return parseCIDR(r, maxBytes, bounds, false)
+}
+
+// ParseMixedCIDR parses all valid IP/CIDR entries from a mixed domain+IP/CIDR reader,
+// gracefully skipping domain lines.
+func ParseMixedCIDR(r io.Reader, maxBytes int64, bounds CIDRBounds) (*CIDRMatcher, error) {
+	return parseCIDR(r, maxBytes, bounds, true)
+}
+
+func parseCIDR(r io.Reader, maxBytes int64, bounds CIDRBounds, skipNonCIDR bool) (*CIDRMatcher, error) {
 	if maxBytes <= 0 {
 		maxBytes = 32 << 20
 	}
@@ -104,6 +124,9 @@ func ParseCIDR(r io.Reader, maxBytes int64, bounds CIDRBounds) (*CIDRMatcher, er
 		}
 
 		if parseErr != nil {
+			if skipNonCIDR {
+				continue
+			}
 			return nil, fmt.Errorf("invalid CIDR/IP %q: %w", line, parseErr)
 		}
 

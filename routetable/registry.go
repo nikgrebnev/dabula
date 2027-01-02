@@ -22,6 +22,7 @@ type backingKind uint8
 
 const (
 	kindCIDR backingKind = iota + 1
+	kindMixedCIDR
 	kindMMDB
 )
 
@@ -200,6 +201,16 @@ func NewRegistry(l *slog.Logger) *Registry {
 // OpenCIDR loads (or reuses cached) CIDR list at path, validates bounds,
 // and returns a Handle. If watchInterval > 0, the file is watched for reloads.
 func (r *Registry) OpenCIDR(path string, watchInterval time.Duration, bounds CIDRBounds) (*Handle, error) {
+	return r.openCIDRWithKind(kindCIDR, path, watchInterval, bounds)
+}
+
+// OpenMixedCIDR loads (or reuses cached) mixed domain+IP/CIDR list at path,
+// skipping domain lines, validates bounds, and returns a Handle.
+func (r *Registry) OpenMixedCIDR(path string, watchInterval time.Duration, bounds CIDRBounds) (*Handle, error) {
+	return r.openCIDRWithKind(kindMixedCIDR, path, watchInterval, bounds)
+}
+
+func (r *Registry) openCIDRWithKind(kind backingKind, path string, watchInterval time.Duration, bounds CIDRBounds) (*Handle, error) {
 	if r == nil {
 		return nil, errors.New("nil Registry")
 	}
@@ -220,8 +231,8 @@ func (r *Registry) OpenCIDR(path string, watchInterval time.Duration, bounds CID
 		return nil, fmt.Errorf("not a regular file: %s", cleanPath)
 	}
 
-	key := cidrBackingKey(cleanPath, info)
-	cidrMatcher, err := r.loadCIDRBacking(cleanPath, info, key)
+	key := cidrBackingKey(kind, cleanPath, info)
+	cidrMatcher, err := r.loadCIDRBacking(kind, cleanPath, info, key)
 	if err != nil {
 		return nil, err
 	}
@@ -249,7 +260,7 @@ func (r *Registry) OpenCIDR(path string, watchInterval time.Duration, bounds CID
 	}
 	entry := r.attachBackingLocked(key, info, cidrMatcher, nil)
 	var m Matcher = cidrMatcher
-	h := r.newHandleLocked(kindCIDR, cleanPath, watchInterval, bounds, nil, MMDBOptions{}, info, entry, m)
+	h := r.newHandleLocked(kind, cleanPath, watchInterval, bounds, nil, MMDBOptions{}, info, entry, m)
 	r.mu.Unlock()
 
 	if watchInterval > 0 {
@@ -369,9 +380,9 @@ func (r *Registry) Close() {
 	r.wg.Wait()
 }
 
-func cidrBackingKey(cleanPath string, info os.FileInfo) backingKey {
+func cidrBackingKey(kind backingKind, cleanPath string, info os.FileInfo) backingKey {
 	return backingKey{
-		kind:            kindCIDR,
+		kind:            kind,
 		cleanPath:       cleanPath,
 		size:            info.Size(),
 		modTimeUnixNano: info.ModTime().UnixNano(),
@@ -390,7 +401,7 @@ func mmdbBackingKey(cleanPath string, info os.FileInfo, opts MMDBOptions) backin
 	}
 }
 
-func (r *Registry) loadCIDRBacking(cleanPath string, info os.FileInfo, key backingKey) (*CIDRMatcher, error) {
+func (r *Registry) loadCIDRBacking(kind backingKind, cleanPath string, info os.FileInfo, key backingKey) (*CIDRMatcher, error) {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -404,6 +415,9 @@ func (r *Registry) loadCIDRBacking(cleanPath string, info os.FileInfo, key backi
 	r.mu.Unlock()
 
 	v, err, _ := r.sf.Do(key.sfKey(), func() (any, error) {
+		if kind == kindMixedCIDR {
+			return LoadMixedCIDR(cleanPath, 0, CIDRBounds{})
+		}
 		return LoadCIDR(cleanPath, 0, CIDRBounds{})
 	})
 	if err != nil {
@@ -664,9 +678,9 @@ func (r *Registry) reloadHandle(ctx context.Context, task reloadTask) {
 	)
 
 	switch task.kind {
-	case kindCIDR:
-		key = cidrBackingKey(task.path, info)
-		newCIDR, err = r.loadCIDRBacking(task.path, info, key)
+	case kindCIDR, kindMixedCIDR:
+		key = cidrBackingKey(task.kind, task.path, info)
+		newCIDR, err = r.loadCIDRBacking(task.kind, task.path, info, key)
 		if err != nil {
 			r.log.Warn("routetable reload failed", "path", task.path, "err", err)
 			return
@@ -700,7 +714,7 @@ func (r *Registry) reloadHandle(ctx context.Context, task reloadTask) {
 	}
 	if existing := r.findBackingLocked(key, info); existing != nil {
 		switch task.kind {
-		case kindCIDR:
+		case kindCIDR, kindMixedCIDR:
 			if existing.cidr != newCIDR {
 				newCIDR = existing.cidr
 				r.mu.Unlock()

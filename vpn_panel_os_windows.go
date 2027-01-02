@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -79,6 +81,10 @@ var (
 		Data1: 0xc35a604d, Data2: 0xd22b, Data3: 0x4e1a,
 		Data4: [8]byte{0x91, 0xb4, 0x68, 0xf6, 0x74, 0xee, 0x67, 0x4b},
 	}
+	winFWPConditionALEAppID = windows.GUID{
+		Data1: 0xd78e1e87, Data2: 0x8644, Data3: 0x4ea5,
+		Data4: [8]byte{0x94, 0x37, 0xd8, 0x09, 0xec, 0xef, 0xc9, 0x71},
+	}
 )
 
 const (
@@ -91,6 +97,7 @@ const (
 	winFWPDataTypeUint16     uint32 = 2
 	winFWPDataTypeUint32     uint32 = 3
 	winFWPDataTypeUint64     uint32 = 4
+	winFWPDataTypeByteBlob   uint32 = 12
 	winFWPDataTypeV4AddrMask uint32 = 0x100
 	winFWPDataTypeV6AddrMask uint32 = 0x101
 
@@ -103,6 +110,7 @@ const (
 	winFWPMSublayerFlagPersistent uint32 = 0x00000001
 	winFWPMFilterFlagPersistent   uint32 = 0x00000001
 
+	winIPProtoTCP uint8 = 6
 	winIPProtoUDP uint8 = 17
 
 	winFWPEFilterNotFound   uintptr = 0x80320003
@@ -221,6 +229,7 @@ var (
 	procWinFwpmFilterEnum0             = modWinFwpuclnt.NewProc("FwpmFilterEnum0")
 	procWinFwpmFilterDestroyEnumHandle = modWinFwpuclnt.NewProc("FwpmFilterDestroyEnumHandle0")
 	procWinFwpmFreeMemory0             = modWinFwpuclnt.NewProc("FwpmFreeMemory0")
+	procWinFwpmGetAppIdFromFileName0   = modWinFwpuclnt.NewProc("FwpmGetAppIdFromFileName0")
 
 	modWinDnsapi                 = windows.NewLazySystemDLL("dnsapi.dll")
 	procWinDnsFlushResolverCache = modWinDnsapi.NewProc("DnsFlushResolverCache")
@@ -684,6 +693,8 @@ func addWFPFilterRule(engine uintptr, rule winWFPRule) error {
 	var luidVal uint64
 	var v4Masks []winFwpV4AddrAndMask
 	var v6Masks []winFwpV6AddrAndMask
+	var appIDBytes []byte
+	var appIDBlob winFwpByteBlob
 
 	switch rule.Kind {
 	case winWFPRuleLoopback:
@@ -775,6 +786,82 @@ func addWFPFilterRule(engine uintptr, rule winWFPRule) error {
 				})
 			}
 		}
+	case winWFPRuleDirectDNS:
+		if len(rule.Prefixes) == 0 || rule.Protocol == 0 || rule.RemotePort == 0 {
+			return nil
+		}
+		var appErr error
+		appIDBytes, appErr = winCurrentExecutableAppID()
+		if appErr != nil {
+			return fmt.Errorf("resolve current executable WFP app id: %w", appErr)
+		}
+		appIDBlob = winFwpByteBlob{
+			size: uint32(len(appIDBytes)),
+			data: &appIDBytes[0],
+		}
+		isV6 := rule.Layer == winWFPLayerConnectV6 || rule.Layer == winWFPLayerRecvAcceptV6
+		conds = make([]winFwpmFilterCondition0, 0, 3+len(rule.Prefixes))
+		conds = append(conds,
+			winFwpmFilterCondition0{
+				fieldKey:  winFWPConditionALEAppID,
+				matchType: winFWPMatchEqual,
+				conditionValue: winFwpValue0{
+					dataType: winFWPDataTypeByteBlob,
+					value:    uintptr(unsafe.Pointer(&appIDBlob)),
+				},
+			},
+			winFwpmFilterCondition0{
+				fieldKey:  winFWPConditionIPProtocol,
+				matchType: winFWPMatchEqual,
+				conditionValue: winFwpValue0{
+					dataType: winFWPDataTypeUint8,
+					value:    uintptr(rule.Protocol),
+				},
+			},
+			winFwpmFilterCondition0{
+				fieldKey:  winFWPConditionIPRemotePort,
+				matchType: winFWPMatchEqual,
+				conditionValue: winFwpValue0{
+					dataType: winFWPDataTypeUint16,
+					value:    uintptr(rule.RemotePort),
+				},
+			},
+		)
+		if isV6 {
+			v6Masks = make([]winFwpV6AddrAndMask, len(rule.Prefixes))
+			for i, p := range rule.Prefixes {
+				norm := p.Masked()
+				v6Masks[i] = winFwpV6AddrAndMask{
+					addr:         norm.Addr().As16(),
+					prefixLength: uint8(norm.Bits()),
+				}
+				conds = append(conds, winFwpmFilterCondition0{
+					fieldKey:  winFWPConditionIPRemoteAddress,
+					matchType: winFWPMatchEqual,
+					conditionValue: winFwpValue0{
+						dataType: winFWPDataTypeV6AddrMask,
+						value:    uintptr(unsafe.Pointer(&v6Masks[i])),
+					},
+				})
+			}
+		} else {
+			v4Masks = make([]winFwpV4AddrAndMask, len(rule.Prefixes))
+			for i, p := range rule.Prefixes {
+				addr, mask, ok := encodeWinWFPv4AddrMask(p)
+				if !ok {
+					return fmt.Errorf("invalid IPv4 WFP prefix %s", p)
+				}
+				v4Masks[i] = winFwpV4AddrAndMask{addr: addr, mask: mask}
+				conds = append(conds, winFwpmFilterCondition0{
+					fieldKey:  winFWPConditionIPRemoteAddress,
+					matchType: winFWPMatchEqual,
+					conditionValue: winFwpValue0{
+						dataType: winFWPDataTypeV4AddrMask,
+						value:    uintptr(unsafe.Pointer(&v4Masks[i])),
+					},
+				})
+			}
+		}
 	default:
 		return fmt.Errorf("unsupported WFP rule kind %d", rule.Kind)
 	}
@@ -809,6 +896,8 @@ func addWFPFilterRule(engine uintptr, rule winWFPRule) error {
 	runtime.KeepAlive(&luidVal)
 	runtime.KeepAlive(v4Masks)
 	runtime.KeepAlive(v6Masks)
+	runtime.KeepAlive(appIDBytes)
+	runtime.KeepAlive(&appIDBlob)
 	runtime.KeepAlive(conds)
 	runtime.KeepAlive(&filter)
 
@@ -831,4 +920,54 @@ func wfpLayerGUID(layer winWFPLayer) (windows.GUID, error) {
 	default:
 		return windows.GUID{}, fmt.Errorf("unknown WFP layer %d", layer)
 	}
+}
+
+var (
+	winCurAppIDOnce  sync.Once
+	winCurAppIDBytes []byte
+	winCurAppIDErr   error
+)
+
+func winCurrentExecutableAppID() ([]byte, error) {
+	winCurAppIDOnce.Do(func() {
+		if err := procWinFwpmGetAppIdFromFileName0.Find(); err != nil {
+			winCurAppIDErr = fmt.Errorf("resolve FwpmGetAppIdFromFileName0: %w", err)
+			return
+		}
+		if err := procWinFwpmFreeMemory0.Find(); err != nil {
+			winCurAppIDErr = fmt.Errorf("resolve FwpmFreeMemory0: %w", err)
+			return
+		}
+		exePath, err := os.Executable()
+		if err != nil {
+			winCurAppIDErr = fmt.Errorf("os.Executable: %w", err)
+			return
+		}
+		exeUTF16, err := windows.UTF16PtrFromString(exePath)
+		if err != nil {
+			winCurAppIDErr = fmt.Errorf("UTF16PtrFromString(%q): %w", exePath, err)
+			return
+		}
+		var blob *winFwpByteBlob
+		r1, _, _ := syscall.SyscallN(
+			procWinFwpmGetAppIdFromFileName0.Addr(),
+			uintptr(unsafe.Pointer(exeUTF16)),
+			uintptr(unsafe.Pointer(&blob)),
+		)
+		runtime.KeepAlive(exeUTF16)
+		if r1 != 0 {
+			winCurAppIDErr = fmt.Errorf("FwpmGetAppIdFromFileName0(%q): 0x%x", exePath, r1)
+			return
+		}
+		if blob == nil || blob.size == 0 || blob.data == nil {
+			if blob != nil {
+				syscall.SyscallN(procWinFwpmFreeMemory0.Addr(), uintptr(unsafe.Pointer(&blob)))
+			}
+			winCurAppIDErr = errors.New("FwpmGetAppIdFromFileName0 returned empty app ID")
+			return
+		}
+		defer syscall.SyscallN(procWinFwpmFreeMemory0.Addr(), uintptr(unsafe.Pointer(&blob)))
+		winCurAppIDBytes = append([]byte(nil), unsafe.Slice(blob.data, blob.size)...)
+	})
+	return winCurAppIDBytes, winCurAppIDErr
 }

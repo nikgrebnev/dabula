@@ -82,6 +82,7 @@ type Control struct {
 	phoneRegistryStart     func(context.Context)
 	exitClientStart        func(context.Context)
 	routeTableRegistry     *routetable.Registry
+	meshDNS                *MeshDNS
 	meshDNSStart           func()
 	meshDNSReady           func() bool
 	meshDNSClose           func()
@@ -803,9 +804,15 @@ func (c *Control) ClearAllProbePorts() {
 }
 
 // SetRouteSetResolver configures the assetID -> local file path resolver on
-// both exitClient and proxyRouter.
+// exitClient, proxyRouter, and meshDNS.
 func (c *Control) SetRouteSetResolver(fn func(assetID string) (path string, ok bool)) {
-	if c == nil || c.f == nil {
+	if c == nil {
+		return
+	}
+	if c.meshDNS != nil {
+		c.meshDNS.SetRouteSetResolver(fn)
+	}
+	if c.f == nil {
 		return
 	}
 	if c.f.exitClient != nil {
@@ -816,17 +823,24 @@ func (c *Control) SetRouteSetResolver(fn func(assetID string) (path string, ok b
 	}
 }
 
-// ReloadRouteSets re-resolves asset/path route_sets on both exitClient and
-// proxyRouter.
+// ReloadRouteSets re-resolves asset/path route_sets on exitClient, proxyRouter,
+// and meshDNS.
 func (c *Control) ReloadRouteSets() {
-	if c == nil || c.f == nil {
+	if c == nil {
 		return
 	}
-	if c.f.exitClient != nil {
-		c.f.exitClient.ReloadRouteSets()
+	if c.f != nil {
+		if c.f.exitClient != nil {
+			c.f.exitClient.ReloadRouteSets()
+		}
+		if c.f.proxyRouter != nil {
+			c.f.proxyRouter.ReloadRouteSets()
+		}
 	}
-	if c.f.proxyRouter != nil {
-		c.f.proxyRouter.ReloadRouteSets()
+	if c.meshDNS != nil {
+		if err := c.meshDNS.ReloadPatternFiles(); err != nil && c.l != nil {
+			c.l.Warn("Failed to reload mesh_dns pattern files", "error", err)
+		}
 	}
 }
 

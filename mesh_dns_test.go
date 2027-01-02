@@ -13,6 +13,8 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/firewall"
+	"github.com/slackhq/nebula/iputil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -831,4 +833,418 @@ mesh_dns:
 		assert.Equal(t, int32(1), directCalls.Load())
 		assert.Equal(t, int32(2), normalCalls.Load())
 	})
+}
+
+func TestMeshDNS_ExitAwareUpstreamExchange(t *testing.T) {
+	exitDefault := netip.MustParseAddr("10.100.0.1")
+	exitTarget := netip.MustParseAddr("10.100.0.9")
+	selfIP := netip.MustParseAddr("10.100.0.10")
+
+	for _, defaultAction := range []string{"exit", "direct"} {
+		t.Run("pins_udp_and_tcp_fallback_under_default_action_"+defaultAction, func(t *testing.T) {
+			ec, err := newExitClient(exitClientOptions{
+				Config: ExitClientConfig{
+					DefaultEnabled: defaultAction == "exit",
+					DefaultAction:  defaultAction,
+					Exits:          []netip.Addr{exitDefault, exitTarget},
+				},
+				IsSelf: func(ip netip.Addr) bool { return ip == selfIP },
+			})
+			require.NoError(t, err)
+
+			// Start dual UDP+TCP mock DNS server on 127.0.0.1:0.
+			pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer pc.Close()
+			udpAddr := pc.LocalAddr().(*net.UDPAddr)
+
+			ln, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", itoaPort(udpAddr.Port)))
+			if err != nil {
+				ln, err = net.Listen("tcp4", "127.0.0.1:0")
+				require.NoError(t, err)
+			}
+			defer ln.Close()
+			tcpPort := ln.Addr().(*net.TCPAddr).Port
+			// If UDP and TCP ports differ, test UDP on udpAddr and TCP truncation on a dedicated dual listener below.
+			_ = tcpPort
+
+			var seenUDPPort atomic.Uint32
+			var seenUDPRouteOK atomic.Bool
+			var forceTruncate atomic.Bool
+
+			udpReady := make(chan struct{})
+			udpSrv := &dns.Server{
+				PacketConn:        pc,
+				NotifyStartedFunc: func() { close(udpReady) },
+				Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+					ra := w.RemoteAddr().(*net.UDPAddr)
+					srcPort := uint16(ra.Port)
+					seenUDPPort.Store(uint32(srcPort))
+
+					gw, ok := ec.RouteForPacket(&firewall.Packet{
+						Protocol:   iputil.IPProtocolUDP,
+						LocalAddr:  selfIP,
+						LocalPort:  srcPort,
+						RemoteAddr: netip.MustParseAddr("1.1.1.1"),
+						RemotePort: 53,
+					})
+					if ok && gw == exitTarget {
+						seenUDPRouteOK.Store(true)
+					}
+
+					resp := new(dns.Msg)
+					resp.SetReply(r)
+					if forceTruncate.Load() {
+						resp.Truncated = true
+					} else {
+						resp.Answer = []dns.RR{
+							&dns.A{
+								Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 120},
+								A:   net.ParseIP("198.51.100.42"),
+							},
+						}
+					}
+					_ = w.WriteMsg(resp)
+				}),
+			}
+			go func() { _ = udpSrv.ActivateAndServe() }()
+			defer func() { _ = udpSrv.Shutdown() }()
+			<-udpReady
+
+			exFn := NewExitAwareDNSExchange(ec, WithExitDNSTimeout(2*time.Second))
+			m, err := NewMeshDNS(MeshDNSConfig{
+				Enabled:   true,
+				Upstreams: []string{pc.LocalAddr().String()},
+				DomainRoutes: []MeshDomainRoute{
+					{Pattern: "*.work.example", ExitIP: exitTarget},
+				},
+			}, MeshDNSOptions{
+				ExitClient:       ec,
+				UpstreamExchange: exFn,
+			})
+			require.NoError(t, err)
+
+			// 1. UDP path: query triggers SetProbePortExit -> RouteForPacket returns exitTarget -> cleaned up after.
+			q := new(dns.Msg)
+			q.SetQuestion("portal.work.example.", dns.TypeA)
+			resp := m.HandleQuery(context.Background(), q)
+			require.NotNil(t, resp)
+			require.Equal(t, dns.RcodeSuccess, resp.Rcode)
+			require.Len(t, resp.Answer, 1)
+			assert.Equal(t, "198.51.100.42", resp.Answer[0].(*dns.A).A.String())
+			assert.NotZero(t, seenUDPPort.Load())
+			assert.True(t, seenUDPRouteOK.Load(), "RouteForPacket must pin UDP query source port to targetExit during exchange")
+			assert.Nil(t, ec.probePortOverrides.Load(), "probe port override must be cleared after UDP exchange")
+
+			// Dynamic split route injected for resolved IP -> exitTarget.
+			gw, handled := ec.RouteFor(netip.MustParseAddr("198.51.100.42"))
+			assert.True(t, handled)
+			assert.Equal(t, exitTarget, gw)
+
+			// 2. Unmatched query (no targetExit) does not set probe port overrides.
+			seenUDPPort.Store(0)
+			seenUDPRouteOK.Store(false)
+			qDirect := new(dns.Msg)
+			qDirect.SetQuestion("unmatched.example.org.", dns.TypeA)
+			respDirect := m.HandleQuery(context.Background(), qDirect)
+			require.Equal(t, dns.RcodeSuccess, respDirect.Rcode)
+			assert.Nil(t, ec.probePortOverrides.Load())
+		})
+	}
+
+	t.Run("tcp_fallback_pins_syn_port_before_connect_and_clears_after", func(t *testing.T) {
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{
+				DefaultAction: "direct",
+				Exits:         []netip.Addr{exitDefault, exitTarget},
+			},
+			IsSelf: func(ip netip.Addr) bool { return ip == selfIP },
+		})
+		require.NoError(t, err)
+
+		// Bind matching UDP + TCP ports on 127.0.0.1:0.
+		pc, ln, boundAddr, err := bindDualStackDNSListeners("127.0.0.1:0")
+		require.NoError(t, err)
+		defer pc.Close()
+		defer ln.Close()
+
+		var seenTCPPort atomic.Uint32
+		var seenTCPRouteOK atomic.Bool
+
+		udpReady := make(chan struct{})
+		tcpReady := make(chan struct{})
+		udpSrv := &dns.Server{
+			PacketConn:        pc,
+			NotifyStartedFunc: func() { close(udpReady) },
+			Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+				resp := new(dns.Msg)
+				resp.SetReply(r)
+				resp.Truncated = true
+				_ = w.WriteMsg(resp)
+			}),
+		}
+		tcpSrv := &dns.Server{
+			Listener:          ln,
+			NotifyStartedFunc: func() { close(tcpReady) },
+			Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+				ra := w.RemoteAddr().(*net.TCPAddr)
+				srcPort := uint16(ra.Port)
+				seenTCPPort.Store(uint32(srcPort))
+
+				gw, ok := ec.RouteForPacket(&firewall.Packet{
+					Protocol:   iputil.IPProtocolTCP,
+					LocalAddr:  selfIP,
+					LocalPort:  srcPort,
+					RemoteAddr: netip.MustParseAddr("1.1.1.1"),
+					RemotePort: 53,
+				})
+				if ok && gw == exitTarget {
+					seenTCPRouteOK.Store(true)
+				}
+
+				resp := new(dns.Msg)
+				resp.SetReply(r)
+				resp.Answer = []dns.RR{
+					&dns.A{
+						Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 120},
+						A:   net.ParseIP("203.0.113.77"),
+					},
+				}
+				_ = w.WriteMsg(resp)
+			}),
+		}
+		go func() { _ = udpSrv.ActivateAndServe() }()
+		go func() { _ = tcpSrv.ActivateAndServe() }()
+		defer func() {
+			_ = udpSrv.Shutdown()
+			_ = tcpSrv.Shutdown()
+		}()
+		<-udpReady
+		<-tcpReady
+
+		exFn := NewExitAwareDNSExchange(ec, WithExitDNSTimeout(2*time.Second))
+		q := new(dns.Msg)
+		q.SetQuestion("big.work.example.", dns.TypeA)
+		resp, err := exFn(context.Background(), q, exitTarget, []string{boundAddr})
+		require.NoError(t, err)
+		require.Len(t, resp.Answer, 1)
+		assert.Equal(t, "203.0.113.77", resp.Answer[0].(*dns.A).A.String())
+		assert.NotZero(t, seenTCPPort.Load())
+		assert.True(t, seenTCPRouteOK.Load(), "RouteForPacket must pin TCP fallback source port to targetExit")
+		assert.Nil(t, ec.probePortOverrides.Load(), "probe port override must be cleared after TCP fallback")
+	})
+
+	t.Run("fail_closed_and_cleanup_on_errors_and_cancel", func(t *testing.T) {
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{DefaultAction: "direct", Exits: []netip.Addr{exitTarget}},
+			IsSelf: func(ip netip.Addr) bool { return ip == selfIP },
+		})
+		require.NoError(t, err)
+
+		q := new(dns.Msg)
+		q.SetQuestion("test.example.", dns.TypeA)
+
+		// nil ExitClient must fail closed when targetExit is valid.
+		nilEx := NewExitAwareDNSExchange(nil)
+		_, err = nilEx(context.Background(), q, exitTarget, []string{"127.0.0.1:53"})
+		require.Error(t, err)
+
+		exFn := NewExitAwareDNSExchange(ec, WithExitDNSTimeout(200*time.Millisecond))
+		// selfIP rejected
+		_, err = exFn(context.Background(), q, selfIP, []string{"127.0.0.1:53"})
+		require.Error(t, err)
+		// unspecified rejected
+		_, err = exFn(context.Background(), q, netip.IPv4Unspecified(), []string{"127.0.0.1:53"})
+		require.Error(t, err)
+		// empty upstreams rejected
+		_, err = exFn(context.Background(), q, exitTarget, nil)
+		require.Error(t, err)
+
+		// Silent blackhole UDP socket + canceled context still cleans up probePortOverrides.
+		silentPC, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer silentPC.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		_, err = exFn(ctx, q, exitTarget, []string{silentPC.LocalAddr().String()})
+		require.Error(t, err)
+		assert.Nil(t, ec.probePortOverrides.Load(), "probe port override must be cleared even when exchange times out")
+	})
+}
+
+func itoaPort(p int) string {
+	return netip.AddrPortFrom(netip.IPv4Unspecified(), uint16(p)).String()[len("0.0.0.0:"):]
+}
+
+func TestMeshDNS_ParseDomainAndCIDRFileAndMixedPatternsFile(t *testing.T) {
+	dir := t.TempDir()
+	mixedPath := filepath.Join(dir, "discord.txt")
+	content := "# Mixed awg-manager list\r\n" +
+		"\r\n" +
+		"discord.com # primary\r\n" +
+		"*.discord.gg\r\n" +
+		".discordapp.net\r\n" +
+		"162.159.128.0/20 # discord voice CIDR\r\n" +
+		"162.159.135.232\r\n" +
+		"2001:db8:1::/48\r\n" +
+		"2001:db8:1::5\r\n" +
+		"  media.discordapp.net.  \r\n"
+	require.NoError(t, os.WriteFile(mixedPath, []byte(content), 0o600))
+
+	domains, cidrs, err := ParseDomainAndCIDRFile(mixedPath)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"discord.com", "*.discord.gg", ".discordapp.net", "media.discordapp.net."}, domains)
+	assert.Equal(t, []netip.Prefix{
+		netip.MustParsePrefix("162.159.128.0/20"),
+		netip.MustParsePrefix("162.159.135.232/32"),
+		netip.MustParsePrefix("2001:db8:1::/48"),
+		netip.MustParsePrefix("2001:db8:1::5/128"),
+	}, cidrs)
+
+	// patterns_file cleanly loads domains and ignores IP/CIDR lines.
+	cidrOnlyPath := filepath.Join(dir, "telegram_cidr_only.txt")
+	require.NoError(t, os.WriteFile(cidrOnlyPath, []byte("# only CIDRs\n149.154.160.0/20\n91.108.4.0/22\n"), 0o600))
+
+	c := config.NewC(nil)
+	require.NoError(t, c.LoadString(`
+mesh_dns:
+  enabled: true
+  exit_groups:
+    eu: ["10.100.0.3"]
+  domain_routes:
+    - patterns_file: "`+mixedPath+`"
+      match_subdomains: true
+      exit_group: "eu"
+    - patterns_file: "`+cidrOnlyPath+`"
+      match_subdomains: true
+      exit_group: "eu"
+`))
+	cfg, err := parseMeshDNSConfig(c)
+	require.NoError(t, err)
+	m, err := NewMeshDNS(cfg, MeshDNSOptions{})
+	require.NoError(t, err)
+
+	for _, hit := range []string{"discord.com", "gateway.discord.gg", "cdn.discordapp.net", "media.discordapp.net"} {
+		r, ok := m.MatchDomainRoute(hit)
+		require.True(t, ok, "expected mixed file domain %q to match", hit)
+		assert.Equal(t, "eu", r.ExitGroup)
+	}
+	_, ok := m.MatchDomainRoute("162.159.135.232")
+	assert.False(t, ok, "IP lines from mixed file must not be treated as domains")
+}
+
+func TestMeshDNS_HotReloadDomainRoutesAndPatternFilesRace(t *testing.T) {
+	dir := t.TempDir()
+	listPath := filepath.Join(dir, "wizards.txt")
+	require.NoError(t, os.WriteFile(listPath, []byte("alpha.example\n198.51.100.0/24\n"), 0o600))
+
+	blobV1 := filepath.Join(dir, "blob_v1.txt")
+	blobV2 := filepath.Join(dir, "blob_v2.txt")
+	require.NoError(t, os.WriteFile(blobV1, []byte("asset-one.example\n"), 0o600))
+	require.NoError(t, os.WriteFile(blobV2, []byte("asset-two.example\n203.0.113.0/24\n"), 0o600))
+
+	var blobMu sync.RWMutex
+	activeBlob := blobV1
+
+	exit1 := netip.MustParseAddr("10.100.0.3")
+	c := config.NewC(nil)
+	require.NoError(t, c.LoadString(`
+mesh_dns:
+  enabled: true
+  exit_groups:
+    eu: ["10.100.0.3"]
+  domain_routes:
+    - patterns_file: "`+listPath+`"
+      match_subdomains: true
+      action: "direct"
+    - pattern: "static.example"
+      match_subdomains: true
+      exit_group: "eu"
+`))
+	cfg, err := parseMeshDNSConfig(c)
+	require.NoError(t, err)
+
+	m, err := NewMeshDNS(cfg, MeshDNSOptions{
+		RouteSetResolver: func(assetID string) (string, bool) {
+			if assetID != "asset_wizards" {
+				return "", false
+			}
+			blobMu.RLock()
+			defer blobMu.RUnlock()
+			return activeBlob, true
+		},
+	})
+	require.NoError(t, err)
+
+	r, ok := m.MatchDomainRoute("sub.alpha.example")
+	require.True(t, ok)
+	assert.Equal(t, "direct", r.Action)
+
+	// Update file on disk and ReloadPatternFiles().
+	require.NoError(t, os.WriteFile(listPath, []byte("beta.example\n203.0.113.10\n"), 0o600))
+	require.NoError(t, m.ReloadPatternFiles())
+
+	_, ok = m.MatchDomainRoute("sub.alpha.example")
+	assert.False(t, ok, "old file pattern should be gone after ReloadPatternFiles")
+	r, ok = m.MatchDomainRoute("sub.beta.example")
+	require.True(t, ok)
+	assert.Equal(t, "direct", r.Action)
+
+	// Static inline route remains intact.
+	r, ok = m.MatchDomainRoute("api.static.example")
+	require.True(t, ok)
+	assert.Equal(t, exit1.String(), exit1.String())
+	assert.Equal(t, "eu", r.ExitGroup)
+
+	// Failed ReloadPatternFiles (invalid domain in file) preserves previous working routes.
+	require.NoError(t, os.WriteFile(listPath, []byte("bad.*.pattern.example\n"), 0o600))
+	require.Error(t, m.ReloadPatternFiles())
+	r, ok = m.MatchDomainRoute("sub.beta.example")
+	require.True(t, ok, "failed reload must preserve previous routes")
+	assert.Equal(t, "direct", r.Action)
+
+	// Restore valid file and switch via ReloadDomainRoutes including AssetID.
+	require.NoError(t, os.WriteFile(listPath, []byte("gamma.example\n"), 0o600))
+	require.NoError(t, m.ReloadDomainRoutes([]MeshDNSDomainRoute{
+		{PatternsFile: listPath, MatchSubdomains: true, Action: "direct"},
+		{AssetID: "asset_wizards", MatchSubdomains: true, ExitIP: exit1},
+		{Pattern: "always.example", Action: "direct"},
+	}))
+
+	r, ok = m.MatchDomainRoute("app.asset-one.example")
+	require.True(t, ok)
+	assert.Equal(t, exit1, r.ExitIP)
+
+	// Concurrent readers + ReloadPatternFiles + blob swap under -race.
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				r, ok := m.MatchDomainRoute("always.example")
+				assert.True(t, ok)
+				assert.Equal(t, "direct", r.Action)
+				_, _ = m.MatchDomainRoute("app.asset-two.example")
+				_, _ = m.MatchDomainRoute("sub.gamma.example")
+			}
+		}()
+	}
+
+	blobMu.Lock()
+	activeBlob = blobV2
+	blobMu.Unlock()
+	for range 10 {
+		require.NoError(t, m.ReloadPatternFiles())
+	}
+	stop.Store(true)
+	wg.Wait()
+
+	_, ok = m.MatchDomainRoute("app.asset-one.example")
+	assert.False(t, ok)
+	r, ok = m.MatchDomainRoute("app.asset-two.example")
+	require.True(t, ok)
+	assert.Equal(t, exit1, r.ExitIP)
 }

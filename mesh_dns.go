@@ -35,28 +35,36 @@ var defaultMeshDNSUpstreams = []string{"1.1.1.1:53", "8.8.8.8:53"}
 // MeshDomainRoute defines a domain-based split-routing rule evaluated by MeshDNS.
 // When Action is "direct", resolved IPs bypass the default exit. Otherwise, DNS
 // resolution and resolved IPs are routed through ExitIP or a member of ExitGroup.
+// A route may specify an inline Pattern, a PatternsFile path, or an AssetID
+// resolved via RouteSetBlobStore.
 type MeshDomainRoute struct {
-	Pattern         string     `json:"pattern"`
+	Pattern         string     `json:"pattern,omitempty"`
+	PatternsFile    string     `json:"patternsFile,omitempty"`
+	AssetID         string     `json:"assetId,omitempty"`
 	MatchSubdomains bool       `json:"matchSubdomains,omitempty"`
 	ExitGroup       string     `json:"exitGroup,omitempty"`
 	ExitIP          netip.Addr `json:"exitIp,omitzero"`
 	Action          string     `json:"action,omitempty"`
 }
 
+// MeshDNSDomainRoute is an alias for MeshDomainRoute.
+type MeshDNSDomainRoute = MeshDomainRoute
+
 // MeshDNSConfig configures the local miekg/dns split-DNS resolver and domain
 // routing engine. It never modifies host /etc/resolv.conf.
 type MeshDNSConfig struct {
-	Enabled         bool                    `json:"enabled"`
-	Listen          string                  `json:"listen,omitempty"`
-	Domain          string                  `json:"domain"`
-	Upstreams       []string                `json:"upstreams"`
-	DirectUpstreams []string                `json:"directUpstreams,omitempty"`
-	Hosts           map[string][]netip.Addr `json:"hosts,omitempty"`
-	ExitGroups      map[string][]netip.Addr `json:"exitGroups,omitempty"`
-	DomainRoutes    []MeshDomainRoute       `json:"domainRoutes,omitempty"`
-	MinTTL          time.Duration           `json:"minTtl"`
-	MaxTTL          time.Duration           `json:"maxTtl"`
-	HostTTL         time.Duration           `json:"hostTtl"`
+	Enabled              bool                    `json:"enabled"`
+	Listen               string                  `json:"listen,omitempty"`
+	Domain               string                  `json:"domain"`
+	Upstreams            []string                `json:"upstreams"`
+	DirectUpstreams      []string                `json:"directUpstreams,omitempty"`
+	Hosts                map[string][]netip.Addr `json:"hosts,omitempty"`
+	ExitGroups           map[string][]netip.Addr `json:"exitGroups,omitempty"`
+	DomainRoutes         []MeshDomainRoute       `json:"domainRoutes,omitempty"`
+	domainRouteTemplates []MeshDomainRoute
+	MinTTL               time.Duration `json:"minTtl"`
+	MaxTTL               time.Duration `json:"maxTtl"`
+	HostTTL              time.Duration `json:"hostTtl"`
 }
 
 // MeshDNSOptions supplies runtime hooks and dependencies for MeshDNS.
@@ -66,6 +74,7 @@ type MeshDNSOptions struct {
 	UpstreamExchange            func(ctx context.Context, req *dns.Msg, targetExit netip.Addr, upstreams []string) (*dns.Msg, error)
 	DirectUpstreamExchange      func(ctx context.Context, req *dns.Msg, upstreams []string) (*dns.Msg, error)
 	PickExit                    func(group string, candidates []netip.Addr) netip.Addr
+	RouteSetResolver            func(assetID string) (path string, ok bool)
 	Now                         func() time.Time
 	Logger                      *slog.Logger
 }
@@ -90,9 +99,12 @@ type MeshDNS struct {
 	pickExitFn                  func(group string, candidates []netip.Addr) netip.Addr
 	nowFn                       func() time.Time
 
-	mu       sync.RWMutex
-	cfg      MeshDNSConfig
-	compiled []compiledDomainRoute
+	mu             sync.RWMutex
+	cfg            MeshDNSConfig
+	compiled       []compiledDomainRoute
+	routeTemplates []MeshDomainRoute
+	routeGen       uint64
+	assetResolver  func(assetID string) (string, bool)
 
 	srvMu     sync.Mutex
 	started   bool
@@ -119,7 +131,7 @@ func defaultMeshDNSConfig() MeshDNSConfig {
 
 // NewMeshDNS validates cfg and constructs a ready-to-use MeshDNS resolver.
 func NewMeshDNS(cfg MeshDNSConfig, opts MeshDNSOptions) (*MeshDNS, error) {
-	norm, compiled, err := normalizeMeshDNSConfig(cfg)
+	norm, compiled, templates, err := normalizeMeshDNSConfigWithResolver(cfg, opts.RouteSetResolver)
 	if err != nil {
 		return nil, err
 	}
@@ -141,6 +153,8 @@ func NewMeshDNS(cfg MeshDNSConfig, opts MeshDNSOptions) (*MeshDNS, error) {
 		nowFn:                       nowFn,
 		cfg:                         norm,
 		compiled:                    compiled,
+		routeTemplates:              templates,
+		assetResolver:               opts.RouteSetResolver,
 		stopCh:                      make(chan struct{}),
 	}
 	if opts.UpstreamExchange != nil {
@@ -228,7 +242,10 @@ func parseMeshDNSConfig(c *config.C) (MeshDNSConfig, error) {
 		return cfg, err
 	}
 
-	norm, _, err := normalizeMeshDNSConfig(cfg)
+	norm, _, templates, err := normalizeMeshDNSConfigWithResolver(cfg, nil)
+	if err == nil {
+		norm.domainRouteTemplates = templates
+	}
 	return norm, err
 }
 
@@ -346,7 +363,7 @@ func parseMeshDNSDomainRoutes(c *config.C) ([]MeshDomainRoute, error) {
 			return nil, fmt.Errorf("mesh_dns.domain_routes[%d] must be a map, got %T", i, item)
 		}
 		var base MeshDomainRoute
-		var singlePattern, patternsFile string
+		var singlePattern, patternsFile, assetID string
 		if rawPat, exists := rm["pattern"]; exists && rawPat != nil {
 			s, ok := rawPat.(string)
 			if !ok {
@@ -361,7 +378,27 @@ func parseMeshDNSDomainRoutes(c *config.C) ([]MeshDomainRoute, error) {
 			}
 			patternsFile = strings.TrimSpace(s)
 		}
-		if singlePattern == "" && patternsFile == "" {
+		if rawAsset, exists := rm["asset_id"]; exists && rawAsset != nil {
+			s, ok := rawAsset.(string)
+			if !ok {
+				return nil, fmt.Errorf("mesh_dns.domain_routes[%d]: asset_id must be a string, got %T", i, rawAsset)
+			}
+			assetID = strings.TrimSpace(s)
+		}
+		if rawDomainSet, exists := rm["domain_set"]; exists && rawDomainSet != nil {
+			s, ok := rawDomainSet.(string)
+			if !ok {
+				return nil, fmt.Errorf("mesh_dns.domain_routes[%d]: domain_set must be a string, got %T", i, rawDomainSet)
+			}
+			domainSet := strings.TrimSpace(s)
+			if domainSet != "" {
+				if assetID != "" && assetID != domainSet {
+					return nil, fmt.Errorf("mesh_dns.domain_routes[%d]: domain_set %q conflicts with asset_id %q", i, domainSet, assetID)
+				}
+				assetID = domainSet
+			}
+		}
+		if singlePattern == "" && patternsFile == "" && assetID == "" {
 			return nil, fmt.Errorf("mesh_dns.domain_routes[%d]: pattern or patterns_file is required", i)
 		}
 		if rawSub, exists := rm["match_subdomains"]; exists && rawSub != nil {
@@ -405,27 +442,29 @@ func parseMeshDNSDomainRoutes(c *config.C) ([]MeshDomainRoute, error) {
 			r.Pattern = singlePattern
 			out = append(out, r)
 		}
-		if patternsFile != "" {
-			filePatterns, err := readMeshDNSPatternsFile(patternsFile)
-			if err != nil {
-				return nil, fmt.Errorf("mesh_dns.domain_routes[%d]: %w", i, err)
-			}
-			for _, fp := range filePatterns {
-				r := base
-				r.Pattern = fp
-				out = append(out, r)
-			}
+		if patternsFile != "" || assetID != "" {
+			r := base
+			r.PatternsFile = patternsFile
+			r.AssetID = assetID
+			out = append(out, r)
 		}
 	}
 	return out, nil
 }
 
-func readMeshDNSPatternsFile(path string) ([]string, error) {
+// ParseDomainAndCIDRFile reads a mixed domain/IP/CIDR pattern file (such as
+// awg-manager lists), ignoring blank lines and # comments, separating IP/CIDR
+// entries into cidrs and domain patterns into domains.
+func ParseDomainAndCIDRFile(path string) (domains []string, cidrs []netip.Prefix, err error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read patterns_file %q: %w", path, err)
+		return nil, nil, fmt.Errorf("read patterns_file %q: %w", path, err)
 	}
-	var patterns []string
+	domains, cidrs = parseDomainAndCIDRData(data)
+	return domains, cidrs, nil
+}
+
+func parseDomainAndCIDRData(data []byte) (domains []string, cidrs []netip.Prefix) {
 	for _, rawLine := range strings.Split(string(data), "\n") {
 		line := rawLine
 		if idx := strings.IndexByte(line, '#'); idx >= 0 {
@@ -435,22 +474,45 @@ func readMeshDNSPatternsFile(path string) ([]string, error) {
 		if line == "" {
 			continue
 		}
-		patterns = append(patterns, line)
+		if pfx, err := netip.ParsePrefix(line); err == nil && pfx.IsValid() {
+			cidrs = append(cidrs, pfx.Masked())
+			continue
+		}
+		if ip, err := netip.ParseAddr(line); err == nil && ip.IsValid() {
+			unmapped := ip.Unmap()
+			cidrs = append(cidrs, netip.PrefixFrom(unmapped, unmapped.BitLen()))
+			continue
+		}
+		domains = append(domains, line)
 	}
-	return patterns, nil
+	return domains, cidrs
+}
+
+func readMeshDNSPatternsFile(path string) ([]string, error) {
+	domains, _, err := ParseDomainAndCIDRFile(path)
+	return domains, err
 }
 
 func normalizeMeshDNSConfig(in MeshDNSConfig) (MeshDNSConfig, []compiledDomainRoute, error) {
+	norm, compiled, _, err := normalizeMeshDNSConfigWithResolver(in, nil)
+	return norm, compiled, err
+}
+
+func normalizeMeshDNSConfigWithResolver(
+	in MeshDNSConfig,
+	resolver func(assetID string) (string, bool),
+) (MeshDNSConfig, []compiledDomainRoute, []MeshDomainRoute, error) {
 	out := in
+	out.domainRouteTemplates = nil
 	out.Listen = strings.TrimSpace(out.Listen)
 	if out.Listen != "" {
 		_, portStr, err := net.SplitHostPort(out.Listen)
 		if err != nil {
-			return MeshDNSConfig{}, nil, fmt.Errorf("mesh_dns.listen %q: %w", out.Listen, err)
+			return MeshDNSConfig{}, nil, nil, fmt.Errorf("mesh_dns.listen %q: %w", out.Listen, err)
 		}
 		port, err := strconv.Atoi(portStr)
 		if err != nil || port < 0 || port > 65535 {
-			return MeshDNSConfig{}, nil, fmt.Errorf("mesh_dns.listen %q: invalid port %q", out.Listen, portStr)
+			return MeshDNSConfig{}, nil, nil, fmt.Errorf("mesh_dns.listen %q: invalid port %q", out.Listen, portStr)
 		}
 	}
 
@@ -460,7 +522,7 @@ func normalizeMeshDNSConfig(in MeshDNSConfig) (MeshDNSConfig, []compiledDomainRo
 		out.Domain = normalizeDNSName(out.Domain)
 	}
 	if out.Domain == "" || !isValidHostLabelSet(out.Domain) {
-		return MeshDNSConfig{}, nil, fmt.Errorf("mesh_dns.domain %q is invalid", in.Domain)
+		return MeshDNSConfig{}, nil, nil, fmt.Errorf("mesh_dns.domain %q is invalid", in.Domain)
 	}
 
 	if out.Upstreams == nil {
@@ -468,7 +530,7 @@ func normalizeMeshDNSConfig(in MeshDNSConfig) (MeshDNSConfig, []compiledDomainRo
 	} else {
 		normUpstreams, err := normalizeMeshDNSUpstreams("mesh_dns.upstreams", out.Upstreams)
 		if err != nil {
-			return MeshDNSConfig{}, nil, err
+			return MeshDNSConfig{}, nil, nil, err
 		}
 		out.Upstreams = normUpstreams
 	}
@@ -477,7 +539,7 @@ func normalizeMeshDNSConfig(in MeshDNSConfig) (MeshDNSConfig, []compiledDomainRo
 	} else {
 		normDirectUpstreams, err := normalizeMeshDNSUpstreams("mesh_dns.direct_upstreams", out.DirectUpstreams)
 		if err != nil {
-			return MeshDNSConfig{}, nil, err
+			return MeshDNSConfig{}, nil, nil, err
 		}
 		out.DirectUpstreams = normDirectUpstreams
 	}
@@ -485,39 +547,50 @@ func normalizeMeshDNSConfig(in MeshDNSConfig) (MeshDNSConfig, []compiledDomainRo
 	if out.MinTTL == 0 {
 		out.MinTTL = defaultMeshDNSMinTTL
 	} else if out.MinTTL < 0 {
-		return MeshDNSConfig{}, nil, fmt.Errorf("mesh_dns.min_ttl must be > 0, got %s", out.MinTTL)
+		return MeshDNSConfig{}, nil, nil, fmt.Errorf("mesh_dns.min_ttl must be > 0, got %s", out.MinTTL)
 	}
 	if out.MaxTTL == 0 {
 		out.MaxTTL = defaultMeshDNSMaxTTL
 	} else if out.MaxTTL < 0 {
-		return MeshDNSConfig{}, nil, fmt.Errorf("mesh_dns.max_ttl must be > 0, got %s", out.MaxTTL)
+		return MeshDNSConfig{}, nil, nil, fmt.Errorf("mesh_dns.max_ttl must be > 0, got %s", out.MaxTTL)
 	}
 	if out.MinTTL > out.MaxTTL {
-		return MeshDNSConfig{}, nil, fmt.Errorf("mesh_dns.min_ttl (%s) must be <= mesh_dns.max_ttl (%s)", out.MinTTL, out.MaxTTL)
+		return MeshDNSConfig{}, nil, nil, fmt.Errorf("mesh_dns.min_ttl (%s) must be <= mesh_dns.max_ttl (%s)", out.MinTTL, out.MaxTTL)
 	}
 	if out.HostTTL == 0 {
 		out.HostTTL = defaultMeshDNSHostTTL
 	} else if out.HostTTL < 0 {
-		return MeshDNSConfig{}, nil, fmt.Errorf("mesh_dns.host_ttl must be > 0, got %s", out.HostTTL)
+		return MeshDNSConfig{}, nil, nil, fmt.Errorf("mesh_dns.host_ttl must be > 0, got %s", out.HostTTL)
 	}
 
 	var err error
 	out.Hosts, err = validateAndNormalizeHostMap(out.Hosts)
 	if err != nil {
-		return MeshDNSConfig{}, nil, err
+		return MeshDNSConfig{}, nil, nil, err
 	}
 
 	out.ExitGroups, err = validateAndNormalizeExitGroups(out.ExitGroups)
 	if err != nil {
-		return MeshDNSConfig{}, nil, err
+		return MeshDNSConfig{}, nil, nil, err
 	}
 
-	compiled, normRoutes, err := compileDomainRoutes(out.DomainRoutes, out.ExitGroups)
+	templates := in.domainRouteTemplates
+	if len(templates) == 0 {
+		templates = in.DomainRoutes
+	}
+	templatesCopy := slices.Clone(templates)
+
+	loadedFiles, err := loadDomainRoutePatternFiles(templatesCopy, resolver)
 	if err != nil {
-		return MeshDNSConfig{}, nil, err
+		return MeshDNSConfig{}, nil, nil, err
+	}
+
+	compiled, normRoutes, err := compileDomainRoutesWithLoadedFiles(templatesCopy, out.ExitGroups, loadedFiles)
+	if err != nil {
+		return MeshDNSConfig{}, nil, nil, err
 	}
 	out.DomainRoutes = normRoutes
-	return out, compiled, nil
+	return out, compiled, templatesCopy, nil
 }
 
 func normalizeMeshDNSUpstreams(field string, rawList []string) ([]string, error) {
@@ -634,7 +707,47 @@ func filterValidAddrs(in []netip.Addr) []netip.Addr {
 	return out
 }
 
+func loadDomainRoutePatternFiles(
+	routes []MeshDomainRoute,
+	resolver func(assetID string) (string, bool),
+) ([][]string, error) {
+	if len(routes) == 0 {
+		return nil, nil
+	}
+	loaded := make([][]string, len(routes))
+	for i, r := range routes {
+		var path string
+		if assetID := strings.TrimSpace(r.AssetID); assetID != "" {
+			if resolver != nil {
+				if resolved, ok := resolver(assetID); ok && strings.TrimSpace(resolved) != "" {
+					path = resolved
+				}
+			}
+		}
+		if path == "" {
+			path = strings.TrimSpace(r.PatternsFile)
+		}
+		if path == "" {
+			continue
+		}
+		domains, err := readMeshDNSPatternsFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("mesh_dns.domain_routes[%d]: %w", i, err)
+		}
+		loaded[i] = domains
+	}
+	return loaded, nil
+}
+
 func compileDomainRoutes(routes []MeshDomainRoute, exitGroups map[string][]netip.Addr) ([]compiledDomainRoute, []MeshDomainRoute, error) {
+	return compileDomainRoutesWithLoadedFiles(routes, exitGroups, nil)
+}
+
+func compileDomainRoutesWithLoadedFiles(
+	routes []MeshDomainRoute,
+	exitGroups map[string][]netip.Addr,
+	loadedFiles [][]string,
+) ([]compiledDomainRoute, []MeshDomainRoute, error) {
 	if len(routes) == 0 {
 		return nil, nil, nil
 	}
@@ -642,14 +755,80 @@ func compileDomainRoutes(routes []MeshDomainRoute, exitGroups map[string][]netip
 	norm := make([]MeshDomainRoute, 0, len(routes))
 
 	for i, r := range routes {
-		cr, nr, err := validateAndCompileDomainRoute(r, exitGroups)
-		if err != nil {
-			return nil, nil, fmt.Errorf("mesh_dns.domain_routes[%d]: %w", i, err)
+		hasSource := strings.TrimSpace(r.PatternsFile) != "" || strings.TrimSpace(r.AssetID) != ""
+		if strings.TrimSpace(r.Pattern) == "" && !hasSource {
+			return nil, nil, fmt.Errorf("mesh_dns.domain_routes[%d]: pattern or patterns_file is required", i)
 		}
-		compiled = append(compiled, cr)
-		norm = append(norm, nr)
+		if strings.TrimSpace(r.Pattern) != "" {
+			cr, nr, err := validateAndCompileDomainRoute(r, exitGroups)
+			if err != nil {
+				return nil, nil, fmt.Errorf("mesh_dns.domain_routes[%d]: %w", i, err)
+			}
+			compiled = append(compiled, cr)
+			norm = append(norm, nr)
+		}
+		if hasSource {
+			// Validate route target/action even if the file/asset currently has 0 domains.
+			if err := validateDomainRouteTarget(r, exitGroups); err != nil {
+				return nil, nil, fmt.Errorf("mesh_dns.domain_routes[%d]: %w", i, err)
+			}
+			if i < len(loadedFiles) {
+				for _, fp := range loadedFiles[i] {
+					entry := r
+					entry.Pattern = fp
+					entry.PatternsFile = ""
+					entry.AssetID = ""
+					cr, nr, err := validateAndCompileDomainRoute(entry, exitGroups)
+					if err != nil {
+						return nil, nil, fmt.Errorf("mesh_dns.domain_routes[%d]: %w", i, err)
+					}
+					compiled = append(compiled, cr)
+					norm = append(norm, nr)
+				}
+			}
+		}
 	}
 	return compiled, norm, nil
+}
+
+func validateDomainRouteTarget(r MeshDomainRoute, exitGroups map[string][]netip.Addr) error {
+	action := strings.ToLower(strings.TrimSpace(r.Action))
+	group := strings.TrimSpace(r.ExitGroup)
+	exitIP := r.ExitIP
+	subject := r.Pattern
+	if subject == "" {
+		subject = r.PatternsFile
+	}
+	if subject == "" {
+		subject = r.AssetID
+	}
+
+	switch action {
+	case "", "exit":
+		if group != "" && exitIP.IsValid() {
+			return fmt.Errorf("pattern %q cannot set both exit_group and exit_ip", subject)
+		}
+		if group == "" && !exitIP.IsValid() {
+			return fmt.Errorf("pattern %q requires exit_group, exit_ip, or action=direct", subject)
+		}
+		if group != "" {
+			if _, ok := exitGroups[group]; !ok {
+				return fmt.Errorf("pattern %q references unknown exit_group %q", subject, group)
+			}
+		}
+		if exitIP.IsValid() {
+			if exitIP.IsUnspecified() || exitIP.Is4In6() {
+				return fmt.Errorf("pattern %q has invalid exit_ip %s", subject, exitIP)
+			}
+		}
+	case "direct":
+		if group != "" || exitIP.IsValid() {
+			return fmt.Errorf("pattern %q with action=direct cannot also set exit_group or exit_ip", subject)
+		}
+	default:
+		return fmt.Errorf("pattern %q has unsupported action %q", subject, r.Action)
+	}
+	return nil
 }
 
 func validateAndCompileDomainRoute(r MeshDomainRoute, exitGroups map[string][]netip.Addr) (compiledDomainRoute, MeshDomainRoute, error) {
@@ -833,22 +1012,101 @@ func (m *MeshDNS) UpdateExitGroups(groups map[string][]netip.Addr) {
 	m.mu.Unlock()
 }
 
+// SetRouteSetResolver configures the assetID -> local file path resolver used
+// by asset-backed domain_routes entries (such as RouteSetBlobStore).
+func (m *MeshDNS) SetRouteSetResolver(fn func(assetID string) (path string, ok bool)) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.assetResolver = fn
+	m.mu.Unlock()
+}
+
 // UpdateDomainRoutes validates and replaces domain_routes against the current
 // exit_groups without restart.
 func (m *MeshDNS) UpdateDomainRoutes(routes []MeshDomainRoute) error {
+	return m.ReloadDomainRoutes(routes)
+}
+
+// ReloadDomainRoutes validates, expands any referenced patterns_file/asset_id
+// sources, and atomically replaces domain_routes against the current
+// exit_groups without restart or packet drops.
+func (m *MeshDNS) ReloadDomainRoutes(routes []MeshDomainRoute) error {
 	if m == nil {
 		return errors.New("mesh_dns is nil")
 	}
+	templatesCopy := slices.Clone(routes)
+
+	m.mu.RLock()
+	resolver := m.assetResolver
+	m.mu.RUnlock()
+
+	loadedFiles, err := loadDomainRoutePatternFiles(templatesCopy, resolver)
+	if err != nil {
+		return err
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	compiled, normRoutes, err := compileDomainRoutes(routes, m.cfg.ExitGroups)
+	compiled, normRoutes, err := compileDomainRoutesWithLoadedFiles(templatesCopy, m.cfg.ExitGroups, loadedFiles)
 	if err != nil {
 		return err
 	}
 	m.cfg.DomainRoutes = normRoutes
 	m.compiled = compiled
+	m.routeTemplates = templatesCopy
+	m.routeGen++
 	return nil
+}
+
+// ReloadPatternFiles re-reads any configured patterns_file or asset_id sources
+// and atomically swaps compiled domain_routes without interrupting live queries.
+func (m *MeshDNS) ReloadPatternFiles() error {
+	if m == nil {
+		return errors.New("mesh_dns is nil")
+	}
+	for range 3 {
+		m.mu.RLock()
+		templatesCopy := slices.Clone(m.routeTemplates)
+		resolver := m.assetResolver
+		gen := m.routeGen
+		m.mu.RUnlock()
+
+		hasSource := false
+		for _, r := range templatesCopy {
+			if strings.TrimSpace(r.PatternsFile) != "" || strings.TrimSpace(r.AssetID) != "" {
+				hasSource = true
+				break
+			}
+		}
+		if !hasSource {
+			return nil
+		}
+
+		loadedFiles, err := loadDomainRoutePatternFiles(templatesCopy, resolver)
+		if err != nil {
+			return err
+		}
+
+		m.mu.Lock()
+		if m.routeGen != gen {
+			m.mu.Unlock()
+			continue
+		}
+		compiled, normRoutes, err := compileDomainRoutesWithLoadedFiles(templatesCopy, m.cfg.ExitGroups, loadedFiles)
+		if err != nil {
+			m.mu.Unlock()
+			return err
+		}
+		m.cfg.DomainRoutes = normRoutes
+		m.compiled = compiled
+		m.routeGen++
+		m.mu.Unlock()
+		return nil
+	}
+	return errors.New("mesh_dns: concurrent route updates prevented pattern file reload")
 }
 
 // ReloadConfig validates and atomically swaps the live MeshDNS configuration.
@@ -856,13 +1114,19 @@ func (m *MeshDNS) ReloadConfig(cfg MeshDNSConfig) error {
 	if m == nil {
 		return errors.New("mesh_dns is nil")
 	}
-	norm, compiled, err := normalizeMeshDNSConfig(cfg)
+	m.mu.RLock()
+	resolver := m.assetResolver
+	m.mu.RUnlock()
+
+	norm, compiled, templates, err := normalizeMeshDNSConfigWithResolver(cfg, resolver)
 	if err != nil {
 		return err
 	}
 	m.mu.Lock()
 	m.cfg = norm
 	m.compiled = compiled
+	m.routeTemplates = templates
+	m.routeGen++
 	m.mu.Unlock()
 	return nil
 }

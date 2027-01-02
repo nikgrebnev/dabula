@@ -81,30 +81,38 @@ type RouteSetRef struct {
 	Optional      bool     `yaml:"optional,omitempty" json:"optional,omitempty"`
 }
 
+// BinaryReleaseSpec describes a platform-indexed release target for a binary channel (e.g. "stable", "canary").
+type BinaryReleaseSpec struct {
+	Version          string            `yaml:"version" json:"version"`
+	SHA256ByPlatform map[string]string `yaml:"sha256_by_platform,omitempty" json:"sha256_by_platform,omitempty"`
+	AllowDowngrade   bool              `yaml:"allow_downgrade,omitempty" json:"allow_downgrade,omitempty"`
+}
+
 // NetworkConfig defines fleet-wide network addressing, PKI, isolation, and endpoints.
 type NetworkConfig struct {
-	Name                       string                 `yaml:"name" json:"name"`
-	CIDR                       string                 `yaml:"cidr" json:"cidr"`
-	DNSDomain                  string                 `yaml:"dns_domain,omitempty" json:"dns_domain,omitempty"`
-	DefaultMTU                 int                    `yaml:"default_mtu,omitempty" json:"default_mtu,omitempty"`
-	LowMTU                     int                    `yaml:"low_mtu,omitempty" json:"low_mtu,omitempty"`
-	MobileMTU                  int                    `yaml:"mobile_mtu,omitempty" json:"mobile_mtu,omitempty"`
-	Cipher                     string                 `yaml:"cipher,omitempty" json:"cipher,omitempty"`
-	CertDuration               string                 `yaml:"cert_duration,omitempty" json:"cert_duration,omitempty"`
-	CACert                     string                 `yaml:"ca_cert,omitempty" json:"ca_cert,omitempty"`
-	ExtraCACerts               []string               `yaml:"extra_ca_certs,omitempty" json:"extra_ca_certs,omitempty"`
-	SubCACert                  string                 `yaml:"sub_ca_cert,omitempty" json:"sub_ca_cert,omitempty"`
-	SubCAKey                   string                 `yaml:"sub_ca_key,omitempty" json:"sub_ca_key,omitempty"`
-	SigningKey                 string                 `yaml:"signing_key,omitempty" json:"signing_key,omitempty"`
-	RevokedFingerprints        []string               `yaml:"revoked_fingerprints,omitempty" json:"revoked_fingerprints,omitempty"`
-	IPv6Disabled               *bool                  `yaml:"ipv6_disabled,omitempty" json:"ipv6_disabled,omitempty"`
-	PreferredRanges            []string               `yaml:"preferred_ranges,omitempty" json:"preferred_ranges,omitempty"`
-	ServeDenyCIDRs             []string               `yaml:"serve_deny_cidrs,omitempty" json:"serve_deny_cidrs,omitempty"`
-	IsolatedExitCIDRs          []string               `yaml:"isolated_exit_cidrs,omitempty" json:"isolated_exit_cidrs,omitempty"`
-	IsolatedExitAllowedTargets []string               `yaml:"isolated_exit_allowed_targets,omitempty" json:"isolated_exit_allowed_targets,omitempty"`
-	IsolatedExitDenyCIDRs      []string               `yaml:"isolated_exit_deny_cidrs,omitempty" json:"isolated_exit_deny_cidrs,omitempty"`
-	PhoneVPN                   *PhoneVPNNetworkConfig `yaml:"phone_vpn,omitempty" json:"phone_vpn,omitempty"`
-	ControlPlane               *ControlPlaneEndpoints `yaml:"control_plane,omitempty" json:"control_plane,omitempty"`
+	Name                       string                       `yaml:"name" json:"name"`
+	CIDR                       string                       `yaml:"cidr" json:"cidr"`
+	DNSDomain                  string                       `yaml:"dns_domain,omitempty" json:"dns_domain,omitempty"`
+	DefaultMTU                 int                          `yaml:"default_mtu,omitempty" json:"default_mtu,omitempty"`
+	LowMTU                     int                          `yaml:"low_mtu,omitempty" json:"low_mtu,omitempty"`
+	MobileMTU                  int                          `yaml:"mobile_mtu,omitempty" json:"mobile_mtu,omitempty"`
+	Cipher                     string                       `yaml:"cipher,omitempty" json:"cipher,omitempty"`
+	CertDuration               string                       `yaml:"cert_duration,omitempty" json:"cert_duration,omitempty"`
+	CACert                     string                       `yaml:"ca_cert,omitempty" json:"ca_cert,omitempty"`
+	ExtraCACerts               []string                     `yaml:"extra_ca_certs,omitempty" json:"extra_ca_certs,omitempty"`
+	SubCACert                  string                       `yaml:"sub_ca_cert,omitempty" json:"sub_ca_cert,omitempty"`
+	SubCAKey                   string                       `yaml:"sub_ca_key,omitempty" json:"sub_ca_key,omitempty"`
+	SigningKey                 string                       `yaml:"signing_key,omitempty" json:"signing_key,omitempty"`
+	RevokedFingerprints        []string                     `yaml:"revoked_fingerprints,omitempty" json:"revoked_fingerprints,omitempty"`
+	IPv6Disabled               *bool                        `yaml:"ipv6_disabled,omitempty" json:"ipv6_disabled,omitempty"`
+	PreferredRanges            []string                     `yaml:"preferred_ranges,omitempty" json:"preferred_ranges,omitempty"`
+	ServeDenyCIDRs             []string                     `yaml:"serve_deny_cidrs,omitempty" json:"serve_deny_cidrs,omitempty"`
+	IsolatedExitCIDRs          []string                     `yaml:"isolated_exit_cidrs,omitempty" json:"isolated_exit_cidrs,omitempty"`
+	IsolatedExitAllowedTargets []string                     `yaml:"isolated_exit_allowed_targets,omitempty" json:"isolated_exit_allowed_targets,omitempty"`
+	IsolatedExitDenyCIDRs      []string                     `yaml:"isolated_exit_deny_cidrs,omitempty" json:"isolated_exit_deny_cidrs,omitempty"`
+	PhoneVPN                   *PhoneVPNNetworkConfig       `yaml:"phone_vpn,omitempty" json:"phone_vpn,omitempty"`
+	ControlPlane               *ControlPlaneEndpoints       `yaml:"control_plane,omitempty" json:"control_plane,omitempty"`
+	BinaryReleases             map[string]BinaryReleaseSpec `yaml:"binary_releases,omitempty" json:"binary_releases,omitempty"`
 }
 
 // PhoneVPNNetworkConfig configures fleet-wide phone VPN sub-CA and address pool settings.
@@ -121,17 +129,63 @@ type PhoneVPNNetworkConfig struct {
 	PeerCACert  string   `yaml:"peer_ca_cert,omitempty" json:"peer_ca_cert,omitempty"`
 }
 
-// ControlPlaneEndpoints holds URLs and verification key for control-plane clients.
+// ControlPlaneReplicationConfig configures multi-lighthouse HA replication role and peer URLs.
+type ControlPlaneReplicationConfig struct {
+	Role  string   `yaml:"role,omitempty" json:"role,omitempty"`
+	Peers []string `yaml:"peers,omitempty" json:"peers,omitempty"`
+}
+
+// EffectiveRole returns the normalized replication role ("primary" by default).
+func (r *ControlPlaneReplicationConfig) EffectiveRole() string {
+	if r == nil {
+		return "primary"
+	}
+	role := strings.TrimSpace(r.Role)
+	if role == "" {
+		return "primary"
+	}
+	return role
+}
+
+// ControlPlaneEndpoints holds URLs, verification keys, and replication config for control-plane clients.
 type ControlPlaneEndpoints struct {
-	MeshURL      string `yaml:"mesh_url,omitempty" json:"mesh_url,omitempty"`
-	BootstrapURL string `yaml:"bootstrap_url,omitempty" json:"bootstrap_url,omitempty"`
-	PublicKey    string `yaml:"public_key,omitempty" json:"public_key,omitempty"`
+	MeshURL      string                         `yaml:"mesh_url,omitempty" json:"mesh_url,omitempty"`
+	MeshURLs     []string                       `yaml:"mesh_urls,omitempty" json:"mesh_urls,omitempty"`
+	BootstrapURL string                         `yaml:"bootstrap_url,omitempty" json:"bootstrap_url,omitempty"`
+	PublicKey    string                         `yaml:"public_key,omitempty" json:"public_key,omitempty"`
+	PublicKeys   []string                       `yaml:"public_keys,omitempty" json:"public_keys,omitempty"`
+	Replication  *ControlPlaneReplicationConfig `yaml:"replication,omitempty" json:"replication,omitempty"`
+}
+
+// EffectiveMeshURLs returns deduplicated mesh control-plane URLs starting with MeshURL followed by MeshURLs.
+func (c *ControlPlaneEndpoints) EffectiveMeshURLs() []string {
+	if c == nil {
+		return nil
+	}
+	var base []string
+	if u := strings.TrimSpace(c.MeshURL); u != "" {
+		base = []string{u}
+	}
+	return mergeUniqueTrimmedStrings(base, c.MeshURLs)
+}
+
+// EffectivePublicKeys returns deduplicated base64 Ed25519 public keys starting with PublicKey followed by PublicKeys.
+func (c *ControlPlaneEndpoints) EffectivePublicKeys() []string {
+	if c == nil {
+		return nil
+	}
+	var base []string
+	if k := strings.TrimSpace(c.PublicKey); k != "" {
+		base = []string{k}
+	}
+	return mergeUniqueTrimmedStrings(base, c.PublicKeys)
 }
 
 // DefaultsConfig holds network-wide defaults inherited by profiles and nodes.
 type DefaultsConfig struct {
 	PKILayout          string                   `yaml:"pki_layout,omitempty" json:"pki_layout,omitempty"`
 	PKIDir             string                   `yaml:"pki_dir,omitempty" json:"pki_dir,omitempty"`
+	BinaryChannel      string                   `yaml:"binary_channel,omitempty" json:"binary_channel,omitempty"`
 	TunDev             string                   `yaml:"tun_dev,omitempty" json:"tun_dev,omitempty"`
 	TxQueue            *int                     `yaml:"tx_queue,omitempty" json:"tx_queue,omitempty"`
 	DropLocalBroadcast *bool                    `yaml:"drop_local_broadcast,omitempty" json:"drop_local_broadcast,omitempty"`
@@ -147,6 +201,7 @@ type DefaultsConfig struct {
 	Stats              *StatsSpec               `yaml:"stats,omitempty" json:"stats,omitempty"`
 	Logging            *LoggingSpec             `yaml:"logging,omitempty" json:"logging,omitempty"`
 	MeshDNS            *MeshDNSSpec             `yaml:"mesh_dns,omitempty" json:"mesh_dns,omitempty"`
+	RuntimePolicy      *RuntimePolicy           `yaml:"runtime_policy,omitempty" json:"runtime_policy,omitempty"`
 	RawOverrides       map[string]any           `yaml:"raw_overrides,omitempty" json:"raw_overrides,omitempty"`
 }
 
@@ -239,12 +294,15 @@ type ExitGroup struct {
 	Exits []string `yaml:"exits" json:"exits"`
 }
 
-// DomainRoute maps a domain suffix/pattern to direct egress, an exit group, or a specific exit IP.
+// DomainRoute maps a domain suffix/pattern, domain_set, or patterns_file to direct egress, an exit group, or a specific exit IP.
 type DomainRoute struct {
-	Pattern   string `yaml:"pattern" json:"pattern"`
-	ExitGroup string `yaml:"exit_group,omitempty" json:"exit_group,omitempty"`
-	ExitIP    string `yaml:"exit_ip,omitempty" json:"exit_ip,omitempty"`
-	Action    string `yaml:"action,omitempty" json:"action,omitempty"`
+	Pattern         string `yaml:"pattern,omitempty" json:"pattern,omitempty"`
+	DomainSet       string `yaml:"domain_set,omitempty" json:"domain_set,omitempty"`
+	PatternsFile    string `yaml:"patterns_file,omitempty" json:"patterns_file,omitempty"`
+	MatchSubdomains bool   `yaml:"match_subdomains,omitempty" json:"match_subdomains,omitempty"`
+	ExitGroup       string `yaml:"exit_group,omitempty" json:"exit_group,omitempty"`
+	ExitIP          string `yaml:"exit_ip,omitempty" json:"exit_ip,omitempty"`
+	Action          string `yaml:"action,omitempty" json:"action,omitempty"`
 }
 
 // FirewallPolicy is a named reusable set of inbound/outbound firewall rules.
@@ -409,10 +467,28 @@ type PhoneVPNNodeOverride struct {
 	PeerCACert  string   `yaml:"peer_ca_cert,omitempty" json:"peer_ca_cert,omitempty"`
 }
 
+// RuntimePolicy configures versioned live runtime policy defaults and enforced settings pushed via SignedConfigBundle.
+type RuntimePolicy struct {
+	PolicyRev         uint64   `yaml:"policy_rev,omitempty" json:"policy_rev,omitempty"`
+	DefaultAction     string   `yaml:"default_action,omitempty" json:"default_action,omitempty"`
+	Exits             []string `yaml:"exits,omitempty" json:"exits,omitempty"`
+	BlockedExits      []string `yaml:"blocked_exits,omitempty" json:"blocked_exits,omitempty"`
+	DNSServers        []string `yaml:"dns_servers,omitempty" json:"dns_servers,omitempty"`
+	BypassCIDRs       []string `yaml:"bypass_cidrs,omitempty" json:"bypass_cidrs,omitempty"`
+	AlwaysOnDefault   *bool    `yaml:"always_on_default,omitempty" json:"always_on_default,omitempty"`
+	KillswitchDefault *bool    `yaml:"killswitch_default,omitempty" json:"killswitch_default,omitempty"`
+	BlockIPv6Default  *bool    `yaml:"block_ipv6_default,omitempty" json:"block_ipv6_default,omitempty"`
+	ManageDNSDefault  *bool    `yaml:"manage_dns_default,omitempty" json:"manage_dns_default,omitempty"`
+	RoutingProfile    string   `yaml:"routing_profile,omitempty" json:"routing_profile,omitempty"`
+	EnforcedFields    []string `yaml:"enforced_fields,omitempty" json:"enforced_fields,omitempty"`
+	ForceApply        bool     `yaml:"force_apply,omitempty" json:"force_apply,omitempty"`
+}
+
 // NodeProfile is a reusable template merged between defaults and nodes.
 type NodeProfile struct {
 	Role                    string                   `yaml:"role,omitempty" json:"role,omitempty"`
 	Platform                string                   `yaml:"platform,omitempty" json:"platform,omitempty"`
+	BinaryChannel           string                   `yaml:"binary_channel,omitempty" json:"binary_channel,omitempty"`
 	DC                      string                   `yaml:"dc,omitempty" json:"dc,omitempty"`
 	Groups                  []string                 `yaml:"groups,omitempty" json:"groups,omitempty"`
 	CertSubnets             []string                 `yaml:"cert_subnets,omitempty" json:"cert_subnets,omitempty"`
@@ -462,6 +538,7 @@ type NodeProfile struct {
 	StatusPort              *int                     `yaml:"status_port,omitempty" json:"status_port,omitempty"`
 	Stats                   *StatsSpec               `yaml:"stats,omitempty" json:"stats,omitempty"`
 	Logging                 *LoggingSpec             `yaml:"logging,omitempty" json:"logging,omitempty"`
+	RuntimePolicy           *RuntimePolicy           `yaml:"runtime_policy,omitempty" json:"runtime_policy,omitempty"`
 	RawOverrides            map[string]any           `yaml:"raw_overrides,omitempty" json:"raw_overrides,omitempty"`
 }
 
@@ -474,6 +551,7 @@ type NodeSpec struct {
 	Profile                 string                   `yaml:"profile,omitempty" json:"profile,omitempty"`
 	Profiles                []string                 `yaml:"profiles,omitempty" json:"profiles,omitempty"`
 	Platform                string                   `yaml:"platform,omitempty" json:"platform,omitempty"`
+	BinaryChannel           string                   `yaml:"binary_channel,omitempty" json:"binary_channel,omitempty"`
 	DC                      string                   `yaml:"dc,omitempty" json:"dc,omitempty"`
 	Groups                  []string                 `yaml:"groups,omitempty" json:"groups,omitempty"`
 	CertSubnets             []string                 `yaml:"cert_subnets,omitempty" json:"cert_subnets,omitempty"`
@@ -530,6 +608,7 @@ type NodeSpec struct {
 	StatusPort              *int                     `yaml:"status_port,omitempty" json:"status_port,omitempty"`
 	Stats                   *StatsSpec               `yaml:"stats,omitempty" json:"stats,omitempty"`
 	Logging                 *LoggingSpec             `yaml:"logging,omitempty" json:"logging,omitempty"`
+	RuntimePolicy           *RuntimePolicy           `yaml:"runtime_policy,omitempty" json:"runtime_policy,omitempty"`
 	RawOverrides            map[string]any           `yaml:"raw_overrides,omitempty" json:"raw_overrides,omitempty"`
 }
 
@@ -719,10 +798,19 @@ func (t *Topology) Validate() error {
 		}
 	}
 
+	if t.Network.ControlPlane != nil {
+		if err := validateControlPlaneEndpoints(t.Network.ControlPlane); err != nil {
+			return err
+		}
+	}
+	if err := validateBinaryReleases(t.Network.BinaryReleases); err != nil {
+		return err
+	}
+
 	if _, ok := validPKILayouts[t.Defaults.PKILayout]; !ok {
 		return fmt.Errorf("defaults.pki_layout %q is invalid", t.Defaults.PKILayout)
 	}
-	if err := validateDefaults(&t.Defaults); err != nil {
+	if err := t.validateDefaults(&t.Defaults); err != nil {
 		return err
 	}
 
@@ -844,8 +932,21 @@ func (t *Topology) Validate() error {
 	// Validate domain_routes.
 	for i, dr := range t.DomainRoutes {
 		prefix := fmt.Sprintf("domain_routes[%d]", i)
-		if strings.TrimSpace(dr.Pattern) == "" {
-			return fmt.Errorf("%s.pattern is required", prefix)
+		hasPattern := strings.TrimSpace(dr.Pattern) != ""
+		hasDomainSet := strings.TrimSpace(dr.DomainSet) != ""
+		hasPatternsFile := strings.TrimSpace(dr.PatternsFile) != ""
+		srcCount := 0
+		if hasPattern {
+			srcCount++
+		}
+		if hasDomainSet {
+			srcCount++
+		}
+		if hasPatternsFile {
+			srcCount++
+		}
+		if srcCount != 1 {
+			return fmt.Errorf("%s: specify exactly one of pattern, domain_set, or patterns_file", prefix)
 		}
 		hasDirect := dr.Action != ""
 		hasGroup := strings.TrimSpace(dr.ExitGroup) != ""
@@ -1050,6 +1151,14 @@ func (t *Topology) Validate() error {
 		if err := validateConntrack(fmt.Sprintf("node %q firewall_conntrack", n.ID), rn.FirewallConntrack); err != nil {
 			return err
 		}
+		if rn.BinaryChannel != "" {
+			if _, ok := t.Network.BinaryReleases[rn.BinaryChannel]; !ok {
+				return fmt.Errorf("node %q: binary_channel %q references unknown network.binary_releases entry", n.ID, rn.BinaryChannel)
+			}
+		}
+		if err := t.validateRuntimePolicy(fmt.Sprintf("node %q runtime_policy", n.ID), rn.RuntimePolicy); err != nil {
+			return err
+		}
 		if err := validateStats(fmt.Sprintf("node %q stats", n.ID), rn.Stats); err != nil {
 			return err
 		}
@@ -1205,13 +1314,29 @@ func (t *Topology) validateProfile(name string, p *NodeProfile) error {
 			return fmt.Errorf("%s.proxy_router references unknown profile %q", prefix, p.ProxyRouter)
 		}
 	}
+	if p.BinaryChannel != "" {
+		if _, ok := t.Network.BinaryReleases[p.BinaryChannel]; !ok {
+			return fmt.Errorf("%s.binary_channel %q references unknown network.binary_releases entry", prefix, p.BinaryChannel)
+		}
+	}
+	if err := t.validateRuntimePolicy(prefix+".runtime_policy", p.RuntimePolicy); err != nil {
+		return err
+	}
 	if err := t.validateExitClientSpec(prefix+".exit_client", p.ExitClient); err != nil {
 		return err
 	}
 	return nil
 }
 
-func validateDefaults(d *DefaultsConfig) error {
+func (t *Topology) validateDefaults(d *DefaultsConfig) error {
+	if d.BinaryChannel != "" {
+		if _, ok := t.Network.BinaryReleases[d.BinaryChannel]; !ok {
+			return fmt.Errorf("defaults.binary_channel %q references unknown network.binary_releases entry", d.BinaryChannel)
+		}
+	}
+	if err := t.validateRuntimePolicy("defaults.runtime_policy", d.RuntimePolicy); err != nil {
+		return err
+	}
 	if d.TxQueue != nil && *d.TxQueue < 0 {
 		return fmt.Errorf("defaults.tx_queue must be >= 0, got %d", *d.TxQueue)
 	}
@@ -1744,8 +1869,10 @@ func validateRouteSetSource(name string, src *RouteSetSourceSpec) error {
 	if src.Name != "" && src.Name != name {
 		return fmt.Errorf("%s.name %q does not match map key %q", prefix, src.Name, name)
 	}
-	if src.Type != "cidr" && src.Type != "mmdb" {
-		return fmt.Errorf("%s.type %q must be \"cidr\" or \"mmdb\"", prefix, src.Type)
+	switch src.Type {
+	case "cidr", "mmdb", "domain", "mixed":
+	default:
+		return fmt.Errorf("%s.type %q must be \"cidr\", \"mmdb\", \"domain\", or \"mixed\"", prefix, src.Type)
 	}
 	rawURL := strings.TrimSpace(src.URL)
 	hasURL := rawURL != ""
@@ -1791,8 +1918,10 @@ func (t *Topology) validateRouteSetRef(prefix string, rs *RouteSetRef, forExitCl
 	if strings.TrimSpace(rs.Name) == "" {
 		return fmt.Errorf("%s.name is required", prefix)
 	}
-	if rs.Type != "cidr" && rs.Type != "mmdb" {
-		return fmt.Errorf("%s.type %q must be \"cidr\" or \"mmdb\"", prefix, rs.Type)
+	switch rs.Type {
+	case "cidr", "mmdb", "domain", "mixed":
+	default:
+		return fmt.Errorf("%s.type %q must be \"cidr\", \"mmdb\", \"domain\", or \"mixed\"", prefix, rs.Type)
 	}
 	hasPath := strings.TrimSpace(rs.Path) != ""
 	hasAsset := strings.TrimSpace(rs.Asset) != ""
@@ -1811,8 +1940,8 @@ func (t *Topology) validateRouteSetRef(prefix string, rs *RouteSetRef, forExitCl
 	if rs.Type == "mmdb" && len(rs.Countries) == 0 {
 		return fmt.Errorf("%s.countries is required for type \"mmdb\"", prefix)
 	}
-	if rs.Type == "cidr" && len(rs.Countries) > 0 {
-		return fmt.Errorf("%s.countries is not allowed for type \"cidr\"", prefix)
+	if (rs.Type == "cidr" || rs.Type == "domain") && len(rs.Countries) > 0 {
+		return fmt.Errorf("%s.countries is not allowed for type %q", prefix, rs.Type)
 	}
 	if rs.WatchInterval != "" {
 		if err := validateNonNegDuration(prefix+".watch_interval", rs.WatchInterval); err != nil {
@@ -2224,4 +2353,97 @@ func hasDefaultRouteCIDR(cidrs []string) bool {
 		}
 	}
 	return false
+}
+
+var validBinaryPlatforms = map[string]struct{}{
+	"linux/amd64":   {},
+	"linux/arm64":   {},
+	"darwin/arm64":  {},
+	"darwin/amd64":  {},
+	"windows/amd64": {},
+}
+
+func validateControlPlaneEndpoints(cp *ControlPlaneEndpoints) error {
+	if cp == nil {
+		return nil
+	}
+	for i, raw := range cp.EffectivePublicKeys() {
+		if _, err := DecodePublicKey(raw); err != nil {
+			return fmt.Errorf("network.control_plane public_key[%d]: %w", i, err)
+		}
+	}
+	if cp.Replication != nil {
+		role := cp.Replication.EffectiveRole()
+		if role != "primary" && role != "mirror" {
+			return fmt.Errorf("network.control_plane.replication.role %q must be \"primary\" or \"mirror\"", cp.Replication.Role)
+		}
+		for i, peer := range cp.Replication.Peers {
+			p := strings.TrimSpace(peer)
+			if p == "" || strings.ContainsAny(p, "\r\n\x00 \t") {
+				return fmt.Errorf("network.control_plane.replication.peers[%d] %q is invalid", i, peer)
+			}
+			if strings.Contains(p, "://") {
+				u, err := url.Parse(p)
+				if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+					return fmt.Errorf("network.control_plane.replication.peers[%d] %q is not a valid http/https URL", i, peer)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateBinaryReleases(releases map[string]BinaryReleaseSpec) error {
+	for ch, rel := range releases {
+		if strings.TrimSpace(ch) == "" {
+			return errors.New("network.binary_releases contains an empty channel name")
+		}
+		prefix := fmt.Sprintf("network.binary_releases.%s", ch)
+		if strings.TrimSpace(rel.Version) == "" {
+			return fmt.Errorf("%s.version is required", prefix)
+		}
+		for plat, sha := range rel.SHA256ByPlatform {
+			normPlat := strings.ToLower(strings.TrimSpace(plat))
+			if _, ok := validBinaryPlatforms[normPlat]; !ok {
+				return fmt.Errorf("%s.sha256_by_platform key %q is not a supported platform", prefix, plat)
+			}
+			if !isValidSHA256Hex(strings.TrimSpace(sha)) {
+				return fmt.Errorf("%s.sha256_by_platform[%q] must be a 64-char hex sha256", prefix, plat)
+			}
+		}
+	}
+	return nil
+}
+
+func (t *Topology) validateRuntimePolicy(prefix string, rp *RuntimePolicy) error {
+	if rp == nil {
+		return nil
+	}
+	if rp.DefaultAction != "" && rp.DefaultAction != "exit" && rp.DefaultAction != "direct" && rp.DefaultAction != "drop" {
+		return fmt.Errorf("%s.default_action %q must be \"exit\", \"direct\", or \"drop\"", prefix, rp.DefaultAction)
+	}
+	for i, ref := range rp.Exits {
+		if _, ok := t.ResolveNodeIP(ref); !ok {
+			return fmt.Errorf("%s.exits[%d] %q does not resolve to a valid node ID or IP", prefix, i, ref)
+		}
+	}
+	for i, ref := range rp.BlockedExits {
+		if _, ok := t.ResolveNodeIP(ref); !ok {
+			return fmt.Errorf("%s.blocked_exits[%d] %q does not resolve to a valid node ID or IP", prefix, i, ref)
+		}
+	}
+	for i, dns := range rp.DNSServers {
+		if _, err := parseStrictAddr(fmt.Sprintf("%s.dns_servers[%d]", prefix, i), dns); err != nil {
+			return err
+		}
+	}
+	if err := validatePrefixList(prefix+".bypass_cidrs", rp.BypassCIDRs); err != nil {
+		return err
+	}
+	for i, f := range rp.EnforcedFields {
+		if strings.TrimSpace(f) == "" {
+			return fmt.Errorf("%s.enforced_fields[%d] must not be empty", prefix, i)
+		}
+	}
+	return nil
 }

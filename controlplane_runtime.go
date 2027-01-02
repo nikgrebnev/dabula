@@ -51,33 +51,46 @@ type ControlPlaneRuntimeConfig struct {
 	Listen                string
 	BootstrapListen       string
 	PublicBaseURL         string
+	StateDir              string
 	TopologyPath          string
 	SigningKeyPath        string
 	AdminToken            string
+	AdminTokenFile        string
 	AllowNonLoopbackAdmin bool
 	ReleasesDir           string
 	UpstreamReleasesURL   string
 	CACert                string
 	CAKey                 string
 	RootCACert            string
+	Role                  string
+	Peers                 []string
+	PrimaryURL            string
+	TrustedPublicKeysRaw  []string
+	TrustedPublicKeys     []ed25519.PublicKey
+	ReplicaPollInterval   time.Duration
 }
 
 // SyncAgentRuntimeConfig configures the in-mesh Control Plane config sync and cert renewal agent.
 type SyncAgentRuntimeConfig struct {
-	Enabled               bool
-	ControlPlaneURL       string
-	NetworkID             string
-	NodeID                string
-	ControlPlanePublicKey string
-	ControlPlanePubKey    ed25519.PublicKey
-	ConfigPath            string
-	StateDir              string
-	PollInterval          time.Duration
-	RollbackTimeout       time.Duration
-	AutoApply             bool
-	AutoRenew             bool
-	RenewBefore           time.Duration
-	RenewCheckInterval    time.Duration
+	Enabled                   bool
+	ControlPlaneURL           string
+	ControlPlaneURLs          []string
+	NetworkID                 string
+	NodeID                    string
+	ControlPlanePublicKey     string
+	ControlPlanePubKey        ed25519.PublicKey
+	ControlPlanePublicKeysRaw []string
+	ControlPlanePublicKeys    []ed25519.PublicKey
+	ConfigPath                string
+	StateDir                  string
+	BinaryPath                string
+	AutoUpdateBinary          bool
+	PollInterval              time.Duration
+	RollbackTimeout           time.Duration
+	AutoApply                 bool
+	AutoRenew                 bool
+	RenewBefore               time.Duration
+	RenewCheckInterval        time.Duration
 }
 
 func defaultControlPlaneRuntimeConfig() ControlPlaneRuntimeConfig {
@@ -86,6 +99,7 @@ func defaultControlPlaneRuntimeConfig() ControlPlaneRuntimeConfig {
 		Listen:         defaultControlPlaneListen,
 		TopologyPath:   defaultControlPlaneTopologyPath,
 		SigningKeyPath: defaultControlPlaneSigningKey,
+		Role:           "primary",
 	}
 }
 
@@ -113,6 +127,32 @@ func parseRuntimeString(c *config.C, key string, def string) (string, error) {
 	return strings.TrimSpace(s), nil
 }
 
+func parseRuntimeStringSlice(c *config.C, key string) ([]string, error) {
+	if !c.IsSet(key) {
+		return nil, nil
+	}
+	raw, err := c.GetStringSliceStrict(key)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		trimmed := strings.TrimSpace(s)
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out, nil
+}
+
+func normalizeRuntimeHTTPURL(key, raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("%s %q must be an http or https URL with host", key, raw)
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
 func parseControlPlaneRuntimeConfig(c *config.C) (ControlPlaneRuntimeConfig, error) {
 	cfg := defaultControlPlaneRuntimeConfig()
 	if c == nil || !c.IsSet("control_plane") {
@@ -135,13 +175,26 @@ func parseControlPlaneRuntimeConfig(c *config.C) (ControlPlaneRuntimeConfig, err
 	if cfg.PublicBaseURL, err = parseRuntimeString(c, "control_plane.public_base_url", ""); err != nil {
 		return cfg, err
 	}
-	if cfg.TopologyPath, err = parseRuntimeString(c, "control_plane.topology_path", defaultControlPlaneTopologyPath); err != nil {
+	if cfg.StateDir, err = parseRuntimeString(c, "control_plane.state_dir", ""); err != nil {
 		return cfg, err
+	}
+	if cfg.TopologyPath, err = parseRuntimeString(c, "control_plane.topology_path", ""); err != nil {
+		return cfg, err
+	}
+	if cfg.TopologyPath == "" {
+		if cfg.StateDir != "" {
+			cfg.TopologyPath = filepath.Join(cfg.StateDir, "topology.yaml")
+		} else if !c.IsSet("control_plane.topology_path") {
+			cfg.TopologyPath = defaultControlPlaneTopologyPath
+		}
 	}
 	if cfg.SigningKeyPath, err = parseRuntimeString(c, "control_plane.signing_key_path", defaultControlPlaneSigningKey); err != nil {
 		return cfg, err
 	}
 	if cfg.AdminToken, err = parseRuntimeString(c, "control_plane.admin_token", ""); err != nil {
+		return cfg, err
+	}
+	if cfg.AdminTokenFile, err = parseRuntimeString(c, "control_plane.admin_token_file", ""); err != nil {
 		return cfg, err
 	}
 	if cfg.AllowNonLoopbackAdmin, err = parseExitNatBool(c, "control_plane.allow_non_loopback_admin", false); err != nil {
@@ -162,9 +215,68 @@ func parseControlPlaneRuntimeConfig(c *config.C) (ControlPlaneRuntimeConfig, err
 	if cfg.RootCACert, err = parseRuntimeString(c, "control_plane.root_ca_cert", ""); err != nil {
 		return cfg, err
 	}
+	if cfg.Role, err = parseRuntimeString(c, "control_plane.role", "primary"); err != nil {
+		return cfg, err
+	}
+	cfg.Role = strings.ToLower(strings.TrimSpace(cfg.Role))
+	if cfg.Role == "" {
+		cfg.Role = "primary"
+	}
+	if cfg.Peers, err = parseRuntimeStringSlice(c, "control_plane.peers"); err != nil {
+		return cfg, err
+	}
+	if cfg.PrimaryURL, err = parseRuntimeString(c, "control_plane.primary_url", ""); err != nil {
+		return cfg, err
+	}
+	if cfg.TrustedPublicKeysRaw, err = parseRuntimeStringSlice(c, "control_plane.trusted_public_keys"); err != nil {
+		return cfg, err
+	}
+	if cfg.ReplicaPollInterval, err = parseExitNatDuration(c, "control_plane.replica_poll_interval", 0); err != nil {
+		return cfg, err
+	}
 
 	if !cfg.Enabled {
 		return cfg, nil
+	}
+
+	if cfg.Role != "primary" && cfg.Role != "mirror" {
+		return cfg, fmt.Errorf("control_plane.role %q must be \"primary\" or \"mirror\"", cfg.Role)
+	}
+	if c.IsSet("control_plane.replica_poll_interval") && cfg.ReplicaPollInterval <= 0 {
+		return cfg, fmt.Errorf("control_plane.replica_poll_interval must be > 0, got %s", cfg.ReplicaPollInterval)
+	}
+	if cfg.AdminToken == "" && cfg.AdminTokenFile != "" {
+		rawTok, err := os.ReadFile(cfg.AdminTokenFile)
+		if err != nil {
+			return cfg, fmt.Errorf("read control_plane.admin_token_file %q: %w", cfg.AdminTokenFile, err)
+		}
+		tok := strings.TrimSpace(string(rawTok))
+		if tok == "" {
+			return cfg, fmt.Errorf("control_plane.admin_token_file %q is empty", cfg.AdminTokenFile)
+		}
+		cfg.AdminToken = tok
+	}
+	if cfg.PrimaryURL != "" {
+		cfg.PrimaryURL, err = normalizeRuntimeHTTPURL("control_plane.primary_url", cfg.PrimaryURL)
+		if err != nil {
+			return cfg, err
+		}
+	}
+	for i, peer := range cfg.Peers {
+		cfg.Peers[i], err = normalizeRuntimeHTTPURL(fmt.Sprintf("control_plane.peers[%d]", i), peer)
+		if err != nil {
+			return cfg, err
+		}
+	}
+	if len(cfg.TrustedPublicKeysRaw) > 0 {
+		cfg.TrustedPublicKeys = make([]ed25519.PublicKey, 0, len(cfg.TrustedPublicKeysRaw))
+		for i, rawKey := range cfg.TrustedPublicKeysRaw {
+			pub, kErr := controlplane.DecodePublicKey(rawKey)
+			if kErr != nil {
+				return cfg, fmt.Errorf("control_plane.trusted_public_keys[%d]: %w", i, kErr)
+			}
+			cfg.TrustedPublicKeys = append(cfg.TrustedPublicKeys, pub)
+		}
 	}
 
 	if _, _, err := net.SplitHostPort(cfg.Listen); err != nil {
@@ -173,7 +285,7 @@ func parseControlPlaneRuntimeConfig(c *config.C) (ControlPlaneRuntimeConfig, err
 	if cfg.TopologyPath == "" {
 		return cfg, errors.New("control_plane.topology_path must not be empty")
 	}
-	if cfg.SigningKeyPath == "" {
+	if cfg.Role != "mirror" && cfg.SigningKeyPath == "" {
 		return cfg, errors.New("control_plane.signing_key_path must not be empty")
 	}
 	if err := controlplane.ValidateAdminListen(cfg.Listen, cfg.AllowNonLoopbackAdmin, controlplane.NewStore(cfg.TopologyPath)); err != nil {
@@ -230,6 +342,9 @@ func parseSyncAgentRuntimeConfig(c *config.C) (SyncAgentRuntimeConfig, error) {
 	if cfg.ControlPlaneURL, err = parseRuntimeString(c, "sync_agent.control_plane_url", ""); err != nil {
 		return cfg, err
 	}
+	if cfg.ControlPlaneURLs, err = parseRuntimeStringSlice(c, "sync_agent.control_plane_urls"); err != nil {
+		return cfg, err
+	}
 	if cfg.NetworkID, err = parseRuntimeString(c, "sync_agent.network_id", ""); err != nil {
 		return cfg, err
 	}
@@ -239,10 +354,19 @@ func parseSyncAgentRuntimeConfig(c *config.C) (SyncAgentRuntimeConfig, error) {
 	if cfg.ControlPlanePublicKey, err = parseRuntimeString(c, "sync_agent.control_plane_public_key", ""); err != nil {
 		return cfg, err
 	}
+	if cfg.ControlPlanePublicKeysRaw, err = parseRuntimeStringSlice(c, "sync_agent.control_plane_public_keys"); err != nil {
+		return cfg, err
+	}
 	if cfg.ConfigPath, err = parseRuntimeString(c, "sync_agent.config_path", ""); err != nil {
 		return cfg, err
 	}
 	if cfg.StateDir, err = parseRuntimeString(c, "sync_agent.state_dir", ""); err != nil {
+		return cfg, err
+	}
+	if cfg.AutoUpdateBinary, err = parseExitNatBool(c, "sync_agent.auto_update_binary", false); err != nil {
+		return cfg, err
+	}
+	if cfg.BinaryPath, err = parseRuntimeString(c, "sync_agent.binary_path", ""); err != nil {
 		return cfg, err
 	}
 	if cfg.PollInterval, err = parseExitNatDuration(c, "sync_agent.poll_interval", controlplane.DefaultSyncPollInterval); err != nil {
@@ -268,11 +392,21 @@ func parseSyncAgentRuntimeConfig(c *config.C) (SyncAgentRuntimeConfig, error) {
 		return cfg, nil
 	}
 
-	u, err := url.Parse(cfg.ControlPlaneURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return cfg, fmt.Errorf("sync_agent.control_plane_url %q must be an http or https URL with host", cfg.ControlPlaneURL)
+	if cfg.ControlPlaneURL != "" {
+		cfg.ControlPlaneURL, err = normalizeRuntimeHTTPURL("sync_agent.control_plane_url", cfg.ControlPlaneURL)
+		if err != nil {
+			return cfg, err
+		}
 	}
-	cfg.ControlPlaneURL = strings.TrimRight(u.String(), "/")
+	for i, rawURL := range cfg.ControlPlaneURLs {
+		cfg.ControlPlaneURLs[i], err = normalizeRuntimeHTTPURL(fmt.Sprintf("sync_agent.control_plane_urls[%d]", i), rawURL)
+		if err != nil {
+			return cfg, err
+		}
+	}
+	if cfg.ControlPlaneURL == "" && len(cfg.ControlPlaneURLs) == 0 {
+		return cfg, errors.New("sync_agent.control_plane_url or sync_agent.control_plane_urls must be set")
+	}
 
 	if cfg.NetworkID == "" {
 		return cfg, errors.New("sync_agent.network_id must not be empty")
@@ -280,14 +414,26 @@ func parseSyncAgentRuntimeConfig(c *config.C) (SyncAgentRuntimeConfig, error) {
 	if cfg.NodeID == "" {
 		return cfg, errors.New("sync_agent.node_id must not be empty")
 	}
-	if cfg.ControlPlanePublicKey == "" {
-		return cfg, errors.New("sync_agent.control_plane_public_key must not be empty")
+	if cfg.ControlPlanePublicKey != "" {
+		pub, err := controlplane.DecodePublicKey(cfg.ControlPlanePublicKey)
+		if err != nil {
+			return cfg, fmt.Errorf("sync_agent.control_plane_public_key: %w", err)
+		}
+		cfg.ControlPlanePubKey = pub
 	}
-	pub, err := controlplane.DecodePublicKey(cfg.ControlPlanePublicKey)
-	if err != nil {
-		return cfg, fmt.Errorf("sync_agent.control_plane_public_key: %w", err)
+	if len(cfg.ControlPlanePublicKeysRaw) > 0 {
+		cfg.ControlPlanePublicKeys = make([]ed25519.PublicKey, 0, len(cfg.ControlPlanePublicKeysRaw))
+		for i, rawKey := range cfg.ControlPlanePublicKeysRaw {
+			pub, err := controlplane.DecodePublicKey(rawKey)
+			if err != nil {
+				return cfg, fmt.Errorf("sync_agent.control_plane_public_keys[%d]: %w", i, err)
+			}
+			cfg.ControlPlanePublicKeys = append(cfg.ControlPlanePublicKeys, pub)
+		}
 	}
-	cfg.ControlPlanePubKey = pub
+	if len(cfg.ControlPlanePubKey) == 0 && len(cfg.ControlPlanePublicKeys) == 0 {
+		return cfg, errors.New("sync_agent.control_plane_public_key or sync_agent.control_plane_public_keys must not be empty")
+	}
 
 	if cfg.StateDir == "" {
 		return cfg, errors.New("sync_agent.state_dir must not be empty")
@@ -958,12 +1104,19 @@ func wireControlPlaneRuntime(
 			exitClientPtr = ifce.exitClient
 		}
 		directExchangeFn, directRebindFn, directCloseFn := newMeshDNSDirectExchange(l, ifce)
-		var err error
-		meshDNS, err = NewMeshDNS(meshDNSCfg, MeshDNSOptions{
+		meshOpts := MeshDNSOptions{
 			ExitClient:             exitClientPtr,
 			DirectUpstreamExchange: directExchangeFn,
 			Logger:                 l,
-		})
+		}
+		if exitClientPtr != nil {
+			meshOpts.UpstreamExchange = NewExitAwareDNSExchange(exitClientPtr)
+		}
+		if ctrl != nil && ctrl.routeSetBlobStore != nil {
+			meshOpts.RouteSetResolver = ctrl.routeSetBlobStore.ResolverFor(ctrl.routeSetOwnerID)
+		}
+		var err error
+		meshDNS, err = NewMeshDNS(meshDNSCfg, meshOpts)
 		if err != nil {
 			if directCloseFn != nil {
 				directCloseFn()
@@ -971,6 +1124,7 @@ func wireControlPlaneRuntime(
 			return fmt.Errorf("create mesh_dns: %w", err)
 		}
 		if ctrl != nil {
+			ctrl.meshDNS = meshDNS
 			ctrl.meshDNSRebind = directRebindFn
 		}
 		c.RegisterReloadCallback(func(nc *config.C, r *config.Reload) {
@@ -1014,15 +1168,22 @@ func wireControlPlaneRuntime(
 				"control_plane.listen",
 				"control_plane.bootstrap_listen",
 				"control_plane.public_base_url",
+				"control_plane.state_dir",
 				"control_plane.topology_path",
 				"control_plane.signing_key_path",
 				"control_plane.admin_token",
+				"control_plane.admin_token_file",
 				"control_plane.allow_non_loopback_admin",
 				"control_plane.releases_dir",
 				"control_plane.upstream_releases_url",
 				"control_plane.ca_cert",
 				"control_plane.ca_key",
 				"control_plane.root_ca_cert",
+				"control_plane.role",
+				"control_plane.peers",
+				"control_plane.primary_url",
+				"control_plane.trusted_public_keys",
+				"control_plane.replica_poll_interval",
 			)
 		})
 
@@ -1047,11 +1208,15 @@ func wireControlPlaneRuntime(
 			r.RestartRequiredIfChanged(
 				"sync_agent.enabled",
 				"sync_agent.control_plane_url",
+				"sync_agent.control_plane_urls",
 				"sync_agent.network_id",
 				"sync_agent.node_id",
 				"sync_agent.control_plane_public_key",
+				"sync_agent.control_plane_public_keys",
 				"sync_agent.config_path",
 				"sync_agent.state_dir",
+				"sync_agent.auto_update_binary",
+				"sync_agent.binary_path",
 				"sync_agent.poll_interval",
 				"sync_agent.rollback_timeout",
 				"sync_agent.auto_apply",
@@ -1120,9 +1285,20 @@ func resolveOrCreateSigningKey(keyPath string) (ed25519.PrivateKey, error) {
 func buildControlPlaneServer(cpCfg ControlPlaneRuntimeConfig, buildVersion string) (*controlplane.Server, error) {
 	store := controlplane.NewStore(cpCfg.TopologyPath)
 	validator := newControlPlaneConfigValidator(buildVersion)
-	signingKey, err := resolveOrCreateSigningKey(cpCfg.SigningKeyPath)
-	if err != nil {
-		return nil, err
+	role := strings.ToLower(strings.TrimSpace(cpCfg.Role))
+	if role == "" {
+		role = "primary"
+	}
+
+	var (
+		signingKey ed25519.PrivateKey
+		err        error
+	)
+	if role != "mirror" {
+		signingKey, err = resolveOrCreateSigningKey(cpCfg.SigningKeyPath)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var mirror *controlplane.BinaryMirror
@@ -1142,7 +1318,7 @@ func buildControlPlaneServer(cpCfg ControlPlaneRuntimeConfig, buildVersion strin
 		renewer              controlplane.CertRenewer
 		proofVerifierFactory func(*ecdh.PrivateKey) controlplane.ProofVerifier
 	)
-	if cpCfg.CACert != "" && cpCfg.CAKey != "" {
+	if role != "mirror" && cpCfg.CACert != "" && cpCfg.CAKey != "" {
 		signer, renewer, proofVerifierFactory, err = newNebulaCACertSignerAndRenewer(cpCfg.CACert, cpCfg.CAKey, cpCfg.RootCACert)
 		if err != nil {
 			return nil, fmt.Errorf("initialize CA issuer: %w", err)
@@ -1159,6 +1335,9 @@ func buildControlPlaneServer(cpCfg ControlPlaneRuntimeConfig, buildVersion strin
 		bootAdminRoutes func(mux *http.ServeMux)
 	)
 	if cpCfg.BootstrapListen != "" || cpCfg.PublicBaseURL != "" {
+		if role == "mirror" {
+			return nil, errors.New("control_plane.bootstrap_listen is not supported in mirror role")
+		}
 		pubBase := cpCfg.PublicBaseURL
 		if pubBase == "" && cpCfg.BootstrapListen != "" {
 			hostPort := cpCfg.BootstrapListen
@@ -1195,6 +1374,12 @@ func buildControlPlaneServer(cpCfg ControlPlaneRuntimeConfig, buildVersion strin
 		CompileOptions:             compileOpts,
 		Validator:                  validator,
 		AllowNonLoopbackAdmin:      cpCfg.AllowNonLoopbackAdmin,
+		Role:                       role,
+		Peers:                      cpCfg.Peers,
+		PrimaryURL:                 cpCfg.PrimaryURL,
+		TrustedPublicKeys:          cpCfg.TrustedPublicKeys,
+		ReplicaPollInterval:        cpCfg.ReplicaPollInterval,
+		BinaryMirror:               mirror,
 	})
 }
 
@@ -1209,29 +1394,28 @@ func buildSyncAndRenewalAgents(
 ) (*controlplane.SyncAgent, *controlplane.RenewalAgent, *http.Client, error) {
 	httpClient := &http.Client{Timeout: 15 * time.Second}
 
-	var renewalAgent *controlplane.RenewalAgent
+	var renewalAgentAtomic atomic.Pointer[controlplane.RenewalAgent]
 	var onForceRotate func(context.Context)
 	if syncCfg.AutoRenew {
-		var err error
-		renewalAgent, err = buildRenewalAgent(l, c, ifce, syncCfg, httpClient)
-		if err != nil {
-			return nil, nil, nil, err
-		}
 		onForceRotate = func(context.Context) {
-			if renewalAgent != nil {
-				renewalAgent.TriggerForceRotate()
+			if ra := renewalAgentAtomic.Load(); ra != nil {
+				ra.TriggerForceRotate()
 			}
 		}
 	}
 
 	agentCfg := controlplane.DefaultSyncAgentConfig()
 	agentCfg.ControlPlaneURL = syncCfg.ControlPlaneURL
+	agentCfg.ControlPlaneURLs = syncCfg.ControlPlaneURLs
 	agentCfg.NetworkID = syncCfg.NetworkID
 	agentCfg.NodeID = syncCfg.NodeID
 	agentCfg.ControlPlanePubKey = syncCfg.ControlPlanePubKey
+	agentCfg.ControlPlanePublicKeys = syncCfg.ControlPlanePublicKeys
 	agentCfg.ConfigPath = syncCfg.ConfigPath
 	agentCfg.StateDir = syncCfg.StateDir
 	agentCfg.BinaryVersion = buildVersion
+	agentCfg.AutoUpdateBinary = syncCfg.AutoUpdateBinary
+	agentCfg.BinaryPath = syncCfg.BinaryPath
 	agentCfg.PollInterval = syncCfg.PollInterval
 	agentCfg.RollbackTimeout = syncCfg.RollbackTimeout
 	agentCfg.AutoApply = syncCfg.AutoApply
@@ -1247,16 +1431,46 @@ func buildSyncAndRenewalAgents(
 		}
 	}
 	agentCfg.ReferencedAssets = func() []string {
-		return collectReferencedRouteSetAssets(ifce)
+		return collectReferencedRouteSetAssetsWithMeshDNS(ifce, meshDNS)
 	}
 	agentCfg.OnAssetsUpdated = func() {
 		if ctrl != nil {
 			ctrl.ReloadRouteSets()
 		}
 	}
+	agentCfg.ApplyRuntimePolicy = func(policy *controlplane.RuntimePolicy) error {
+		if ifce != nil && ifce.vpnPanel != nil {
+			return ifce.vpnPanel.ApplyRuntimePolicy(policy)
+		}
+		return nil
+	}
+	agentCfg.RuntimeTelemetry = func() controlplane.SyncRuntimeTelemetry {
+		if ifce == nil || ifce.vpnPanel == nil {
+			return controlplane.SyncRuntimeTelemetry{}
+		}
+		rev, enabled, activeExit, defaultAction, killswitch := ifce.vpnPanel.RuntimeTelemetry()
+		return controlplane.SyncRuntimeTelemetry{
+			PolicyRev:     rev,
+			VPNEnabled:    &enabled,
+			ActiveExit:    activeExit,
+			DefaultAction: defaultAction,
+			Killswitch:    &killswitch,
+		}
+	}
 	agentCfg.Validator = newNebulaConfigValidator(buildVersion)
 	agentCfg.HotApply = buildSyncHotApplyWithTrigger(l, c, ifce, meshDNS, triggerAssets)
-	agentCfg.ConnectivityProbe = buildSyncConnectivityProbe(httpClient, syncCfg.ControlPlaneURL, syncCfg.NodeID)
+	fallbackProbeURL := syncCfg.ControlPlaneURL
+	if fallbackProbeURL == "" && len(syncCfg.ControlPlaneURLs) > 0 {
+		fallbackProbeURL = syncCfg.ControlPlaneURLs[0]
+	}
+	agentCfg.ConnectivityProbe = buildSyncConnectivityProbeWithActiveURL(httpClient, func() string {
+		if sa := syncAgentAtomic.Load(); sa != nil {
+			if active := sa.ActiveControlPlaneURL(); active != "" {
+				return active
+			}
+		}
+		return fallbackProbeURL
+	}, syncCfg.NodeID)
 	agentCfg.OnRestartRequired = func(_ context.Context, cfgPath, reason string) error {
 		if l != nil {
 			l.Warn("SyncAgent requires process restart to apply structural change", "config", cfgPath, "reason", reason)
@@ -1286,6 +1500,19 @@ func buildSyncAndRenewalAgents(
 		return nil, nil, nil, fmt.Errorf("create sync_agent: %w", err)
 	}
 	syncAgentAtomic.Store(syncAgent)
+
+	var renewalAgent *controlplane.RenewalAgent
+	if syncCfg.AutoRenew {
+		renewSyncCfg := syncCfg
+		if activeURL := syncAgent.ActiveControlPlaneURL(); activeURL != "" {
+			renewSyncCfg.ControlPlaneURL = activeURL
+		}
+		renewalAgent, err = buildRenewalAgent(l, c, ifce, renewSyncCfg, httpClient)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		renewalAgentAtomic.Store(renewalAgent)
+	}
 	if ifce != nil && ifce.exitClient != nil {
 		ifce.exitClient.SetOnConfigReloaded(triggerAssets)
 	}
@@ -1352,8 +1579,30 @@ func buildRenewalAgent(
 		if err != nil {
 			return nil, fmt.Errorf("decode dh_public_key signature: %w", err)
 		}
-		if err := controlplane.VerifySignedDHPublicKey(syncCfg.ControlPlanePubKey, dhPub, sig); err != nil {
-			return nil, err
+		var verified bool
+		var verifyErr error
+		if len(syncCfg.ControlPlanePubKey) > 0 {
+			if err := controlplane.VerifySignedDHPublicKey(syncCfg.ControlPlanePubKey, dhPub, sig); err == nil {
+				verified = true
+			} else {
+				verifyErr = err
+			}
+		}
+		if !verified {
+			for _, pub := range syncCfg.ControlPlanePublicKeys {
+				if err := controlplane.VerifySignedDHPublicKey(pub, dhPub, sig); err == nil {
+					verified = true
+					break
+				} else {
+					verifyErr = err
+				}
+			}
+		}
+		if !verified {
+			if verifyErr == nil {
+				verifyErr = controlplane.ErrInvalidSignature
+			}
+			return nil, verifyErr
 		}
 		dhMu.Lock()
 		cachedDH = slices.Clone(dhPub)
@@ -1623,8 +1872,13 @@ func currentNodeCertNotAfter(ifce *Interface) time.Time {
 }
 
 func buildSyncConnectivityProbe(httpClient *http.Client, baseURL, nodeID string) controlplane.ConnectivityProbeFunc {
-	probeURL := fmt.Sprintf("%s/api/cp/sync/bundle?node_id=%s&current_rev=18446744073709551615", baseURL, url.QueryEscape(nodeID))
+	return buildSyncConnectivityProbeWithActiveURL(httpClient, func() string { return baseURL }, nodeID)
+}
+
+func buildSyncConnectivityProbeWithActiveURL(httpClient *http.Client, baseURLFn func() string, nodeID string) controlplane.ConnectivityProbeFunc {
 	return func(ctx context.Context) error {
+		baseURL := strings.TrimRight(strings.TrimSpace(baseURLFn()), "/")
+		probeURL := fmt.Sprintf("%s/api/cp/sync/bundle?node_id=%s&current_rev=18446744073709551615", baseURL, url.QueryEscape(nodeID))
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
 		if err != nil {
 			return err
@@ -1733,9 +1987,12 @@ func buildSyncHotApplyWithTrigger(l *slog.Logger, c *config.C, ifce *Interface, 
 			routes := make([]MeshDomainRoute, 0, len(bundle.Hot.DomainRoutes))
 			for i, dr := range bundle.Hot.DomainRoutes {
 				mr := MeshDomainRoute{
-					Pattern:   dr.Pattern,
-					ExitGroup: dr.ExitGroup,
-					Action:    dr.Action,
+					Pattern:         dr.Pattern,
+					PatternsFile:    dr.PatternsFile,
+					AssetID:         dr.DomainSet,
+					MatchSubdomains: dr.MatchSubdomains,
+					ExitGroup:       dr.ExitGroup,
+					Action:          dr.Action,
 				}
 				if strings.TrimSpace(dr.ExitIP) != "" {
 					ip, err := netip.ParseAddr(strings.TrimSpace(dr.ExitIP))
@@ -1870,27 +2127,39 @@ func buildSyncHotApplyWithTrigger(l *slog.Logger, c *config.C, ifce *Interface, 
 }
 
 func collectReferencedRouteSetAssets(ifce *Interface) []string {
-	if ifce == nil {
-		return nil
-	}
+	return collectReferencedRouteSetAssetsWithMeshDNS(ifce, nil)
+}
+
+func collectReferencedRouteSetAssetsWithMeshDNS(ifce *Interface, meshDNS *MeshDNS) []string {
 	seen := make(map[string]struct{})
-	if ifce.exitClient != nil {
-		if st := ifce.exitClient.Status(time.Now()); st != nil {
-			for _, rs := range st.RouteSets {
-				if asset := strings.TrimSpace(rs.Asset); asset != "" {
-					seen[asset] = struct{}{}
+	if ifce != nil {
+		if ifce.exitClient != nil {
+			if st := ifce.exitClient.Status(time.Now()); st != nil {
+				for _, rs := range st.RouteSets {
+					if asset := strings.TrimSpace(rs.Asset); asset != "" {
+						seen[asset] = struct{}{}
+					}
+				}
+			}
+		}
+		if ifce.proxyRouter != nil {
+			if pol := ifce.proxyRouter.policy.Load(); pol != nil {
+				for _, rs := range pol.routeSets {
+					if asset := strings.TrimSpace(rs.Asset); asset != "" {
+						seen[asset] = struct{}{}
+					}
 				}
 			}
 		}
 	}
-	if ifce.proxyRouter != nil {
-		if pol := ifce.proxyRouter.policy.Load(); pol != nil {
-			for _, rs := range pol.routeSets {
-				if asset := strings.TrimSpace(rs.Asset); asset != "" {
-					seen[asset] = struct{}{}
-				}
+	if meshDNS != nil {
+		meshDNS.mu.RLock()
+		for _, r := range meshDNS.routeTemplates {
+			if asset := strings.TrimSpace(r.AssetID); asset != "" {
+				seen[asset] = struct{}{}
 			}
 		}
+		meshDNS.mu.RUnlock()
 	}
 	if len(seen) == 0 {
 		return nil

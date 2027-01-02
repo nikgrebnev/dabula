@@ -3713,6 +3713,10 @@ func (ec *exitClient) buildCompiledRouteSets(
 	}
 	compiled := make([]compiledRouteSet, 0, len(routeSetCfgs))
 	for _, rs := range routeSetCfgs {
+		if rs.Type == "domain" {
+			// Domain-only route sets are consumed by MeshDNS and ignored by IP-only exit_client.
+			continue
+		}
 		crs := compiledRouteSet{
 			name:       rs.Name,
 			action:     rs.Action,
@@ -3739,6 +3743,8 @@ func (ec *exitClient) buildCompiledRouteSets(
 			switch rs.Type {
 			case "cidr":
 				h, err = reg.OpenCIDR(path, rs.WatchInterval, rs.Bounds)
+			case "mixed":
+				h, err = reg.OpenMixedCIDR(path, rs.WatchInterval, rs.Bounds)
 			case "mmdb":
 				h, err = reg.OpenMMDB(path, rs.WatchInterval, rs.Countries, routetable.MMDBOptions{})
 			}
@@ -4689,9 +4695,9 @@ func validateRouteSet(rs ExitRouteSetConfig, exitGroups map[string][]netip.Addr,
 	}
 	rs.Type = strings.TrimSpace(rs.Type)
 	switch rs.Type {
-	case "cidr", "mmdb":
+	case "cidr", "mmdb", "mixed", "domain":
 	default:
-		return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: type %q must be \"cidr\" or \"mmdb\"", rs.Name, rs.Type)
+		return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: type %q must be \"cidr\", \"mmdb\", \"mixed\", or \"domain\"", rs.Name, rs.Type)
 	}
 	rs.Path = strings.TrimSpace(rs.Path)
 	rs.Asset = strings.TrimSpace(rs.Asset)
@@ -4700,8 +4706,8 @@ func validateRouteSet(rs ExitRouteSetConfig, exitGroups map[string][]netip.Addr,
 	}
 
 	if len(rs.Countries) > 0 {
-		if rs.Type == "cidr" {
-			return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: countries is not allowed for type \"cidr\"", rs.Name)
+		if rs.Type != "mmdb" {
+			return ExitRouteSetConfig{}, fmt.Errorf("route_set %q: countries is not allowed for type %q", rs.Name, rs.Type)
 		}
 		seenC := make(map[string]struct{}, len(rs.Countries))
 		countries := make([]string, 0, len(rs.Countries))

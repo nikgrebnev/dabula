@@ -312,7 +312,7 @@ exit_client:
 			},
 			{
 				name:    "invalid route_set type",
-				yaml:    "exit_client:\n  route_sets:\n    - name: r1\n      type: domain\n      asset: a\n      action: direct\n",
+				yaml:    "exit_client:\n  route_sets:\n    - name: r1\n      type: bogus\n      asset: a\n      action: direct\n",
 				wantErr: "type",
 			},
 			{

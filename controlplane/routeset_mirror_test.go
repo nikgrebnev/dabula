@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -841,4 +842,70 @@ func TestServerRouteSetEndpointsAndCleanShutdown(t *testing.T) {
 
 	require.NoError(t, srvLive.Close())
 	require.NoError(t, <-errCh)
+}
+
+func TestRouteSetContent_DomainAndMixedValidation(t *testing.T) {
+	// Valid domain route set with # comments, blank lines, wildcards, and CRLF.
+	domainSpec := RouteSetSourceSpec{
+		Type:         "domain",
+		MustMatch:    []string{"cdn.discord.com", "whatsapp.net"},
+		MustNotMatch: []string{"example.org"},
+	}
+	validDomains := []byte("# discord + whatsapp\r\n\r\n*.discord.com # inline comment\r\n.whatsapp.net\r\ntelegram.org\r\n")
+	require.NoError(t, validateRouteSetContent(domainSpec, validDomains))
+
+	// Invalid domain route sets rejected.
+	require.Error(t, validateRouteSetContent(RouteSetSourceSpec{Type: "domain"}, []byte("# only comments\n\n")))
+	require.Error(t, validateRouteSetContent(RouteSetSourceSpec{Type: "domain"}, []byte("not a valid domain!!\n")))
+	require.Error(t, validateRouteSetContent(RouteSetSourceSpec{Type: "domain"}, []byte("https://discord.com/app\n")))
+	require.Error(t, validateRouteSetContent(RouteSetSourceSpec{Type: "domain"}, []byte("192.0.2.1\n")))
+
+	// Valid mixed route set (CIDRs + IPs + domains, like awg-manager lists).
+	mixedSpec := RouteSetSourceSpec{
+		Type:         "mixed",
+		MustMatch:    []string{"149.154.160.10", "web.telegram.org"},
+		MustNotMatch: []string{"1.1.1.1", "google.com"},
+	}
+	validMixed := []byte("# telegram.txt\n149.154.160.0/20\n91.108.4.1\n*.telegram.org\nt.me\n")
+	require.NoError(t, validateRouteSetContent(mixedSpec, validMixed))
+
+	// Invalid mixed route sets rejected.
+	require.Error(t, validateRouteSetContent(RouteSetSourceSpec{Type: "mixed"}, []byte("0.0.0.0/0\n")))
+	require.Error(t, validateRouteSetContent(RouteSetSourceSpec{Type: "mixed"}, []byte("149.154.160.0/20\ngarbage!!entry\n")))
+	require.Error(t, validateRouteSetContent(RouteSetSourceSpec{Type: "mixed"}, []byte("\n# empty\n")))
+}
+
+func TestRouteSetMirror_ApplyReplicaStateRejectsOlderThanPersistedRev(t *testing.T) {
+	pub, priv, err := GenerateSigningKeyPair()
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	store := NewStore(t.TempDir())
+	mirror, err := NewRouteSetMirror(RouteSetMirrorConfig{
+		Store:             store,
+		Dir:               dir,
+		TrustedPublicKeys: []ed25519.PublicKey{pub},
+		MirrorMode:        true,
+	})
+	require.NoError(t, err)
+
+	mirror.mu.Lock()
+	mirror.persistedRev = 5
+	mirror.manifestPayload = nil
+	mirror.mu.Unlock()
+
+	now := time.Now().UTC()
+	stalePayload := RouteSetManifestPayload{
+		NetworkID:   "example-mesh",
+		ManifestRev: 4,
+		GeneratedAt: now,
+		ExpiresAt:   now.Add(time.Hour),
+		Assets:      []RouteSetManifestAsset{},
+	}
+	signed, err := SignRouteSetManifest(stalePayload, priv)
+	require.NoError(t, err)
+
+	err = mirror.ApplyReplicaState(signed, []ed25519.PublicKey{pub}, "example-mesh", now, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "older than current 5")
 }

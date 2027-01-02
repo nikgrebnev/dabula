@@ -38,10 +38,11 @@ const (
 	winWFPWeightDHCP          uint8 = 12
 	winWFPWeightBypass        uint8 = 11
 	winWFPWeightNebulaPeers   uint8 = 10
-	winWFPWeightViaStatic     uint8 = 9
-	winWFPWeightDirectDynamic uint8 = 8
-	winWFPWeightDirectNets    uint8 = 7
-	winWFPWeightViaNets       uint8 = 6
+	winWFPWeightDirectDNS     uint8 = 9
+	winWFPWeightViaStatic     uint8 = 8
+	winWFPWeightDirectDynamic uint8 = 7
+	winWFPWeightDirectNets    uint8 = 6
+	winWFPWeightViaNets       uint8 = 5
 	winWFPWeightCatchAll      uint8 = 1
 )
 
@@ -69,18 +70,21 @@ const (
 	winWFPRuleInterface
 	winWFPRuleDHCPv4
 	winWFPRuleRemotePrefixes
+	winWFPRuleDirectDNS
 )
 
 // winWFPRule is a single platform-neutral WFP filter descriptor planned by
 // buildWindowsWFPFilterSpec and realized into FWPM_FILTER0 by the Windows backend.
 type winWFPRule struct {
-	Name     string
-	Layer    winWFPLayer
-	Action   winWFPAction
-	Weight   uint8
-	Kind     winWFPRuleKind
-	IfLUID   uint64
-	Prefixes []netip.Prefix
+	Name       string
+	Layer      winWFPLayer
+	Action     winWFPAction
+	Weight     uint8
+	Kind       winWFPRuleKind
+	IfLUID     uint64
+	Protocol   uint8
+	RemotePort uint16
+	Prefixes   []netip.Prefix
 }
 
 // winWFPFilterSpec holds the complete, deterministic WFP filter plan for one Apply.
@@ -148,26 +152,26 @@ type winOwnedRoute struct {
 }
 
 type windowsPersistedState struct {
-	OrigGW             string                   `json:"origGW,omitempty"`
-	OrigIface          string                   `json:"origIface,omitempty"`
-	OrigService        string                   `json:"origService,omitempty"`
-	OrigLUID           uint64                   `json:"origLUID,omitempty"`
-	SavedDNS           []string                 `json:"savedDNS,omitempty"`
-	SavedDNSEmpty      bool                     `json:"savedDNSEmpty,omitempty"`
-	DNSModified        bool                     `json:"dnsModified,omitempty"`
-	DNSLUID            uint64                   `json:"dnsLUID,omitempty"`
-	TunDNSModified     bool                     `json:"tunDNSModified,omitempty"`
-	TunDNSLUID         uint64                   `json:"tunDNSLUID,omitempty"`
-	AppliedDNS         []string                 `json:"appliedDNS,omitempty"`
-	UnderlayRoutes     []string                 `json:"underlayRoutes,omitempty"`
-	UnderlayRouteMap   map[string]winOwnedRoute `json:"underlayRouteMap,omitempty"`
-	TunnelRoutes       []string                 `json:"tunnelRoutes,omitempty"`
-	DefaultRoutes      bool                     `json:"defaultRoutes,omitempty"`
-	TunDev             string                   `json:"tunDev,omitempty"`
-	TunLUID            uint64                   `json:"tunLUID,omitempty"`
-	WFPActive          bool                     `json:"wfpActive,omitempty"`
-	KillswitchOn       bool                     `json:"killswitchOn,omitempty"`
-	IPv6Blocked        bool                     `json:"ipv6Blocked,omitempty"`
+	OrigGW           string                   `json:"origGW,omitempty"`
+	OrigIface        string                   `json:"origIface,omitempty"`
+	OrigService      string                   `json:"origService,omitempty"`
+	OrigLUID         uint64                   `json:"origLUID,omitempty"`
+	SavedDNS         []string                 `json:"savedDNS,omitempty"`
+	SavedDNSEmpty    bool                     `json:"savedDNSEmpty,omitempty"`
+	DNSModified      bool                     `json:"dnsModified,omitempty"`
+	DNSLUID          uint64                   `json:"dnsLUID,omitempty"`
+	TunDNSModified   bool                     `json:"tunDNSModified,omitempty"`
+	TunDNSLUID       uint64                   `json:"tunDNSLUID,omitempty"`
+	AppliedDNS       []string                 `json:"appliedDNS,omitempty"`
+	UnderlayRoutes   []string                 `json:"underlayRoutes,omitempty"`
+	UnderlayRouteMap map[string]winOwnedRoute `json:"underlayRouteMap,omitempty"`
+	TunnelRoutes     []string                 `json:"tunnelRoutes,omitempty"`
+	DefaultRoutes    bool                     `json:"defaultRoutes,omitempty"`
+	TunDev           string                   `json:"tunDev,omitempty"`
+	TunLUID          uint64                   `json:"tunLUID,omitempty"`
+	WFPActive        bool                     `json:"wfpActive,omitempty"`
+	KillswitchOn     bool                     `json:"killswitchOn,omitempty"`
+	IPv6Blocked      bool                     `json:"ipv6Blocked,omitempty"`
 }
 
 func (s windowsPersistedState) clone() windowsPersistedState {
@@ -199,18 +203,21 @@ type windowsVpnOSDriver struct {
 	stateDir string
 	backend  windowsOSBackend
 
-	mu                sync.Mutex
-	active            bool
-	hasLastApplied    bool
-	lastAppliedReq    vpnOSApplyRequest
-	lastAppliedPolicy vpnOSRoutePolicy
-	state             windowsPersistedState
-	lastError         string
+	mu                   sync.Mutex
+	active               bool
+	hasLastApplied       bool
+	hasLastDirectDynamic bool
+	lastDirectDynamic    []netip.Prefix
+	lastAppliedReq       vpnOSApplyRequest
+	lastAppliedPolicy    vpnOSRoutePolicy
+	state                windowsPersistedState
+	lastError            string
 }
 
 var (
-	_ vpnOSDriver            = (*windowsVpnOSDriver)(nil)
-	_ vpnOSRoutePolicyDriver = (*windowsVpnOSDriver)(nil)
+	_ vpnOSDriver              = (*windowsVpnOSDriver)(nil)
+	_ vpnOSRoutePolicyDriver   = (*windowsVpnOSDriver)(nil)
+	_ vpnOSDirectDynamicSyncer = (*windowsVpnOSDriver)(nil)
 )
 
 func newWindowsVpnOSDriverWithBackend(l *slog.Logger, stateDir string, backend windowsOSBackend) *windowsVpnOSDriver {
@@ -540,6 +547,53 @@ func (d *windowsVpnOSDriver) applyWFPLocked(req vpnOSApplyRequest, policy vpnOSR
 	d.state.WFPActive = true
 	d.state.KillswitchOn = req.Killswitch
 	d.state.IPv6Blocked = req.BlockIPv6
+	if req.Killswitch {
+		directDyn := normalizePrefixes(policy.DirectDynamicNets, netip.Addr{}, !req.BlockIPv6)
+		d.hasLastDirectDynamic = len(directDyn) > 0
+		d.lastDirectDynamic = slices.Clone(directDyn)
+	} else {
+		d.hasLastDirectDynamic = false
+		d.lastDirectDynamic = nil
+	}
+	return nil
+}
+
+// SyncDirectDynamic atomically updates WFP filters for dynamic direct prefixes
+// using the cached applied request and policy without touching routes or DNS.
+func (d *windowsVpnOSDriver) SyncDirectDynamic(prefixes []netip.Prefix) error {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if !d.active || !d.state.KillswitchOn || !d.hasLastApplied {
+		return nil
+	}
+	includeV6 := !d.state.IPv6Blocked
+	norm := normalizePrefixes(prefixes, netip.Addr{}, includeV6)
+	if err := rejectZeroPrefixes("direct_dynamic", norm); err != nil {
+		return err
+	}
+	if slices.Equal(d.lastDirectDynamic, norm) && (len(norm) > 0 || !d.hasLastDirectDynamic) {
+		return nil
+	}
+
+	origGW, err := netip.ParseAddr(d.state.OrigGW)
+	if err != nil || !origGW.Is4() {
+		return fmt.Errorf("invalid saved physical gateway %q", d.state.OrigGW)
+	}
+
+	updatedPolicy := d.lastAppliedPolicy.clone()
+	updatedPolicy.DirectDynamicNets = slices.Clone(norm)
+
+	if err := d.applyWFPLocked(d.lastAppliedReq, updatedPolicy, origGW, d.state.TunLUID); err != nil {
+		d.lastError = err.Error()
+		return err
+	}
+
+	d.lastAppliedPolicy = updatedPolicy
+	d.lastError = ""
 	return nil
 }
 
@@ -549,6 +603,8 @@ func (d *windowsVpnOSDriver) disableWFPLocked() error {
 		return fmt.Errorf("remove Windows WFP filters: %w", err)
 	}
 	_ = os.Remove(d.pfTokenPath())
+	d.hasLastDirectDynamic = false
+	d.lastDirectDynamic = nil
 	d.state.WFPActive = false
 	d.state.KillswitchOn = false
 	d.state.IPv6Blocked = false
@@ -1111,16 +1167,19 @@ func buildWindowsWFPFilterSpec(req vpnOSApplyRequest, policy vpnOSRoutePolicy, o
 	// 6. Weight 10: Permit nebula_peers (MUST be above via_static_nets and via_nets), outbound + inbound.
 	appendPrefixWFPRules(&spec.Rules, "Permit nebula_peers", peers, winWFPActionPermit, winWFPWeightNebulaPeers, includeV6, true)
 
-	// 7. Weight 9: Block via_static_nets (outbound only; TUN already permitted at weight 13).
+	// 6b. Weight 9: Permit UDP/TCP port 53 to mesh_dns direct_upstreams over physical NIC (outbound only).
+	appendDirectDNSWFPRules(&spec.Rules, req.DirectDNSUpstreams, winWFPWeightDirectDNS, includeV6)
+
+	// 7. Weight 8: Block via_static_nets (outbound only; TUN already permitted at weight 13).
 	appendPrefixWFPRules(&spec.Rules, "Block via_static_nets", viaStatic, winWFPActionBlock, winWFPWeightViaStatic, includeV6, false)
 
-	// 8. Weight 8: Permit direct_dynamic (outbound only, NEVER inbound).
+	// 8. Weight 7: Permit direct_dynamic (outbound only, NEVER inbound).
 	appendPrefixWFPRules(&spec.Rules, "Permit direct_dynamic", directDyn, winWFPActionPermit, winWFPWeightDirectDynamic, includeV6, false)
 
-	// 9. Weight 7: Permit direct_nets (outbound only, NEVER inbound).
+	// 9. Weight 6: Permit direct_nets (outbound only, NEVER inbound).
 	appendPrefixWFPRules(&spec.Rules, "Permit direct_nets", directNets, winWFPActionPermit, winWFPWeightDirectNets, includeV6, false)
 
-	// 10. Weight 6: Block via_nets (outbound only).
+	// 10. Weight 5: Block via_nets (outbound only).
 	appendPrefixWFPRules(&spec.Rules, "Block via_nets", viaNets, winWFPActionBlock, winWFPWeightViaNets, includeV6, false)
 
 	// 11. Weight 1: Fail-closed catch-all outbound block.
@@ -1186,6 +1245,53 @@ func appendPrefixWFPRules(dst *[]winWFPRule, label string, prefixes []netip.Pref
 	}
 	if len(v6) > 0 {
 		addChunks("v6", winWFPLayerConnectV6, winWFPLayerRecvAcceptV6, v6)
+	}
+}
+
+func appendDirectDNSWFPRules(dst *[]winWFPRule, upstreams []netip.Addr, weight uint8, includeV6 bool) {
+	v4Addrs, v6Addrs := normalizePFDirectDNSUpstreams(upstreams, includeV6)
+	addFamily := func(family string, layer winWFPLayer, addrs []netip.Addr) {
+		if len(addrs) == 0 {
+			return
+		}
+		pfxs := make([]netip.Prefix, len(addrs))
+		for i, ip := range addrs {
+			pfxs[i] = netip.PrefixFrom(ip, ip.BitLen())
+		}
+		for start := 0; start < len(pfxs); start += winMaxWFPChunkSize {
+			end := min(start+winMaxWFPChunkSize, len(pfxs))
+			chunk := slices.Clone(pfxs[start:end])
+			suffix := ""
+			if len(pfxs) > winMaxWFPChunkSize {
+				suffix = fmt.Sprintf(" #%d", start/winMaxWFPChunkSize+1)
+			}
+			*dst = append(*dst,
+				winWFPRule{
+					Name:       fmt.Sprintf("Permit direct_dns udp out %s%s", family, suffix),
+					Layer:      layer,
+					Action:     winWFPActionPermit,
+					Weight:     weight,
+					Kind:       winWFPRuleDirectDNS,
+					Protocol:   17,
+					RemotePort: 53,
+					Prefixes:   chunk,
+				},
+				winWFPRule{
+					Name:       fmt.Sprintf("Permit direct_dns tcp out %s%s", family, suffix),
+					Layer:      layer,
+					Action:     winWFPActionPermit,
+					Weight:     weight,
+					Kind:       winWFPRuleDirectDNS,
+					Protocol:   6,
+					RemotePort: 53,
+					Prefixes:   chunk,
+				},
+			)
+		}
+	}
+	addFamily("v4", winWFPLayerConnectV4, v4Addrs)
+	if includeV6 {
+		addFamily("v6", winWFPLayerConnectV6, v6Addrs)
 	}
 }
 

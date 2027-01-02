@@ -56,6 +56,8 @@ type RouteSetMirrorConfig struct {
 	Store                  *Store
 	Dir                    string
 	SigningKey             ed25519.PrivateKey
+	TrustedPublicKeys      []ed25519.PublicKey
+	MirrorMode             bool
 	CredsPath              string
 	Now                    func() time.Time
 	ManifestTTL            time.Duration
@@ -130,6 +132,8 @@ type RouteSetMirror struct {
 	manifestPath   string
 	signingKey     ed25519.PrivateKey
 	pubKey         ed25519.PublicKey
+	trustedKeys    []ed25519.PublicKey
+	mirrorMode     bool
 	credsPath      string
 	now            func() time.Time
 	manifestTTL    time.Duration
@@ -173,12 +177,26 @@ func NewRouteSetMirror(cfg RouteSetMirrorConfig) (*RouteSetMirror, error) {
 	if dir == "" {
 		dir = filepath.Join(filepath.Dir(cfg.Store.TopologyPath()), "route_sets_mirror")
 	}
-	if len(cfg.SigningKey) != ed25519.PrivateKeySize {
-		return nil, ErrInvalidPrivateKey
+	var pubKey ed25519.PublicKey
+	if !cfg.MirrorMode {
+		if len(cfg.SigningKey) != ed25519.PrivateKeySize {
+			return nil, ErrInvalidPrivateKey
+		}
+		var ok bool
+		pubKey, ok = cfg.SigningKey.Public().(ed25519.PublicKey)
+		if !ok || len(pubKey) != ed25519.PublicKeySize {
+			return nil, ErrInvalidPublicKey
+		}
 	}
-	pubKey, ok := cfg.SigningKey.Public().(ed25519.PublicKey)
-	if !ok || len(pubKey) != ed25519.PublicKeySize {
-		return nil, ErrInvalidPublicKey
+	var trustedKeys []ed25519.PublicKey
+	for _, k := range cfg.TrustedPublicKeys {
+		if len(k) != ed25519.PublicKeySize {
+			return nil, ErrInvalidPublicKey
+		}
+		trustedKeys = append(trustedKeys, append(ed25519.PublicKey(nil), k...))
+	}
+	if len(pubKey) == ed25519.PublicKeySize && len(trustedKeys) == 0 {
+		trustedKeys = []ed25519.PublicKey{append(ed25519.PublicKey(nil), pubKey...)}
 	}
 
 	nowFn := cfg.Now
@@ -236,6 +254,8 @@ func NewRouteSetMirror(cfg RouteSetMirrorConfig) (*RouteSetMirror, error) {
 		manifestPath:        filepath.Join(dir, routeSetManifestFileName),
 		signingKey:          append(ed25519.PrivateKey(nil), cfg.SigningKey...),
 		pubKey:              append(ed25519.PublicKey(nil), pubKey...),
+		trustedKeys:         trustedKeys,
+		mirrorMode:          cfg.MirrorMode,
 		credsPath:           credsPath,
 		now:                 nowFn,
 		manifestTTL:         manifestTTL,
@@ -281,8 +301,15 @@ func (m *RouteSetMirror) loadPersistedState() error {
 	if err := json.Unmarshal(rawManifest, &signed); err != nil {
 		return nil
 	}
-	payload, _, err := VerifyRouteSetManifest(&signed, m.pubKey, "", m.now().UTC(), true)
-	if err != nil {
+	var payload *RouteSetManifestPayload
+	for _, k := range m.trustedKeys {
+		p, _, vErr := VerifyRouteSetManifest(&signed, k, "", m.now().UTC(), true)
+		if vErr == nil {
+			payload = p
+			break
+		}
+	}
+	if payload == nil {
 		return nil
 	}
 	if payload.ManifestRev > m.persistedRev {
@@ -314,7 +341,11 @@ func (m *RouteSetMirror) loadPersistedState() error {
 }
 
 // Start starts the background refresh and half-life re-signing loop.
+// In MirrorMode, RouteSetMirror is updated via ApplyReplicaState rather than external polling.
 func (m *RouteSetMirror) Start(ctx context.Context) {
+	if m.mirrorMode {
+		return
+	}
 	m.loopMu.Lock()
 	if m.started {
 		m.loopMu.Unlock()
@@ -395,6 +426,9 @@ func (m *RouteSetMirror) runLoop(ctx context.Context, doneCh chan struct{}) {
 // EnsureEmptyManifestIfUnpublished publishes a valid signed empty manifest when
 // the stored topology has zero route_set_sources and no manifest is loaded yet.
 func (m *RouteSetMirror) EnsureEmptyManifestIfUnpublished() error {
+	if m.mirrorMode || len(m.signingKey) != ed25519.PrivateKeySize {
+		return nil
+	}
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
 
@@ -925,6 +959,202 @@ func (m *RouteSetMirror) OpenAssetGz(name string) (io.ReadCloser, int64, string,
 	}
 	etag := `"` + asset.meta.SHA256Gz + `"`
 	return f, info.Size(), etag, true
+}
+
+// SignedManifest returns a copy of the current SignedRouteSetManifest if published.
+func (m *RouteSetMirror) SignedManifest() (*SignedRouteSetManifest, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.manifest == nil {
+		return nil, false
+	}
+	cp := &SignedRouteSetManifest{
+		Payload:   append(json.RawMessage(nil), m.manifest.Payload...),
+		Signature: m.manifest.Signature,
+	}
+	return cp, true
+}
+
+// HasAsset reports whether name is cached with matching raw and gzipped SHA-256 digests.
+func (m *RouteSetMirror) HasAsset(name, sha256Hex, sha256GzHex string) bool {
+	if !IsValidRouteSetAssetName(name) {
+		return false
+	}
+	m.mu.RLock()
+	asset, ok := m.assets[name]
+	m.mu.RUnlock()
+	if !ok || asset == nil || asset.meta.SHA256 != sha256Hex || asset.meta.SHA256Gz != sha256GzHex {
+		return false
+	}
+	sum, size, err := hashAndSizeFile(asset.gzPath)
+	return err == nil && sum == sha256GzHex && size == asset.meta.GzBytes
+}
+
+// ApplyReplicaState verifies and installs a primary-signed manifest and its gzipped assets on a mirror.
+func (m *RouteSetMirror) ApplyReplicaState(
+	signed *SignedRouteSetManifest,
+	trustedKeys []ed25519.PublicKey,
+	expectedNetworkID string,
+	now time.Time,
+	downloadedGz map[string][]byte,
+) error {
+	if signed == nil {
+		return nil
+	}
+	var payload *RouteSetManifestPayload
+	var verifyErr error
+	for _, k := range trustedKeys {
+		if len(k) != ed25519.PublicKeySize {
+			continue
+		}
+		p, _, err := VerifyRouteSetManifest(signed, k, expectedNetworkID, now, false)
+		if err == nil {
+			payload = p
+			break
+		}
+		verifyErr = err
+	}
+	if payload == nil {
+		if verifyErr != nil {
+			return verifyErr
+		}
+		return ErrInvalidSignature
+	}
+
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+
+	m.mu.RLock()
+	curPayload := m.manifestPayload
+	prevAssets := make(map[string]*cachedRouteSetAsset, len(m.assets))
+	for k, v := range m.assets {
+		prevAssets[k] = v
+	}
+	m.mu.RUnlock()
+
+	if (curPayload != nil && payload.ManifestRev < curPayload.ManifestRev) || payload.ManifestRev < m.persistedRev {
+		minRev := m.persistedRev
+		if curPayload != nil && curPayload.ManifestRev > minRev {
+			minRev = curPayload.ManifestRev
+		}
+		return fmt.Errorf("replicated manifest rev %d is older than current %d", payload.ManifestRev, minRev)
+	}
+
+	nextAssets := make(map[string]*cachedRouteSetAsset, len(payload.Assets))
+	nextStates := make(map[string]*RouteSetSourceStatus, len(payload.Assets))
+
+	for _, asset := range payload.Assets {
+		if prev, ok := prevAssets[asset.Name]; ok && prev != nil &&
+			prev.meta.SHA256 == asset.SHA256 && prev.meta.SHA256Gz == asset.SHA256Gz {
+			if gzSum, gzSize, err := hashAndSizeFile(prev.gzPath); err == nil && gzSum == asset.SHA256Gz && gzSize == asset.GzBytes {
+				cp := *prev
+				cp.lastRefreshAt = now
+				nextAssets[asset.Name] = &cp
+				nextStates[asset.Name] = &RouteSetSourceStatus{
+					Name:          asset.Name,
+					Type:          asset.Type,
+					SHA256:        asset.SHA256,
+					SHA256Gz:      asset.SHA256Gz,
+					SizeBytes:     asset.SizeBytes,
+					GzBytes:       asset.GzBytes,
+					LastRefreshAt: now,
+					LastSuccessAt: now,
+					HasAsset:      true,
+				}
+				continue
+			}
+		}
+
+		gzBytes, ok := downloadedGz[asset.Name]
+		if !ok {
+			return fmt.Errorf("missing replicated route set asset %q", asset.Name)
+		}
+		if int64(len(gzBytes)) != asset.GzBytes {
+			return fmt.Errorf("replicated route set %q gz size %d != manifest %d", asset.Name, len(gzBytes), asset.GzBytes)
+		}
+		gzSum := sha256.Sum256(gzBytes)
+		if hex.EncodeToString(gzSum[:]) != asset.SHA256Gz {
+			return fmt.Errorf("replicated route set %q gz sha256 mismatch", asset.Name)
+		}
+		rawBytes, err := extractRouteSetPayload(gzBytes, "gz", asset.Type, "", m.maxExtracted)
+		if err != nil {
+			return fmt.Errorf("decompress replicated route set %q: %w", asset.Name, err)
+		}
+		if int64(len(rawBytes)) != asset.SizeBytes {
+			return fmt.Errorf("replicated route set %q raw size %d != manifest %d", asset.Name, len(rawBytes), asset.SizeBytes)
+		}
+		rawSum := sha256.Sum256(rawBytes)
+		if hex.EncodeToString(rawSum[:]) != asset.SHA256 {
+			return fmt.Errorf("replicated route set %q raw sha256 mismatch", asset.Name)
+		}
+
+		rawPath := m.assetRawPath(asset.Name, asset.SHA256)
+		gzPath := m.assetGzPath(asset.Name, asset.SHA256Gz)
+		if err := atomicWriteFile(rawPath, rawBytes, 0600); err != nil {
+			return fmt.Errorf("write replicated raw asset %q: %w", asset.Name, err)
+		}
+		if err := atomicWriteFile(gzPath, gzBytes, 0600); err != nil {
+			return fmt.Errorf("write replicated gz asset %q: %w", asset.Name, err)
+		}
+
+		nextAssets[asset.Name] = &cachedRouteSetAsset{
+			meta:          asset,
+			gzPath:        gzPath,
+			rawPath:       rawPath,
+			lastRefreshAt: now,
+			lastSuccessAt: now,
+		}
+		nextStates[asset.Name] = &RouteSetSourceStatus{
+			Name:          asset.Name,
+			Type:          asset.Type,
+			SHA256:        asset.SHA256,
+			SHA256Gz:      asset.SHA256Gz,
+			SizeBytes:     asset.SizeBytes,
+			GzBytes:       asset.GzBytes,
+			LastRefreshAt: now,
+			LastSuccessAt: now,
+			HasAsset:      true,
+		}
+	}
+
+	revBytes, err := json.Marshal(routeSetManifestRevState{ManifestRev: payload.ManifestRev})
+	if err != nil {
+		return fmt.Errorf("marshal manifest_rev: %w", err)
+	}
+	if err := atomicWriteFile(m.revPath, revBytes, 0600); err != nil {
+		return fmt.Errorf("persist manifest_rev: %w", err)
+	}
+	manifestBytes, err := json.Marshal(signed)
+	if err != nil {
+		return fmt.Errorf("marshal signed route set manifest: %w", err)
+	}
+	if err := atomicWriteFile(m.manifestPath, manifestBytes, 0600); err != nil {
+		return fmt.Errorf("persist route set manifest: %w", err)
+	}
+	etag := computeETag(manifestBytes)
+
+	m.mu.Lock()
+	m.persistedRev = payload.ManifestRev
+	m.networkID = payload.NetworkID
+	m.manifest = &SignedRouteSetManifest{
+		Payload:   append(json.RawMessage(nil), signed.Payload...),
+		Signature: signed.Signature,
+	}
+	m.manifestPayload = payload
+	m.manifestBytes = manifestBytes
+	m.manifestETag = etag
+	m.needsInitialPublish = false
+	m.lastRefreshAt = now
+	m.lastError = ""
+	m.assets = nextAssets
+	m.sourceStates = nextStates
+	if len(trustedKeys) > 0 {
+		m.trustedKeys = append([]ed25519.PublicKey(nil), trustedKeys...)
+	}
+	m.mu.Unlock()
+
+	m.pruneRemovedAssetFiles()
+	return nil
 }
 
 func loadRouteSetCreds(credsPath string) (map[string]string, error) {
@@ -1499,9 +1729,270 @@ func validateRouteSetContent(spec RouteSetSourceSpec, raw []byte) error {
 		}
 		return nil
 
+	case "domain":
+		patterns, err := parseDomainRouteSetLines(raw, spec.MinPrefixes, spec.MaxPrefixes)
+		if err != nil {
+			return fmt.Errorf("domain sanity check failed: %w", err)
+		}
+		if err := verifyDomainCanaries(patterns, spec.MustMatch, true); err != nil {
+			return err
+		}
+		if err := verifyDomainCanaries(patterns, spec.MustNotMatch, false); err != nil {
+			return err
+		}
+		return nil
+
+	case "mixed":
+		prefixes, patterns, err := parseMixedRouteSetLines(raw, spec.MinPrefixes, spec.MaxPrefixes)
+		if err != nil {
+			return fmt.Errorf("mixed route set sanity check failed: %w", err)
+		}
+		if err := verifyMixedCanaries(prefixes, patterns, spec.MustMatch, true); err != nil {
+			return err
+		}
+		if err := verifyMixedCanaries(prefixes, patterns, spec.MustNotMatch, false); err != nil {
+			return err
+		}
+		return nil
+
 	default:
 		return fmt.Errorf("unsupported route set type %q", spec.Type)
 	}
+}
+
+func parseDomainRouteSetLines(raw []byte, minEntries, maxEntries int) ([]string, error) {
+	lines := strings.Split(string(raw), "\n")
+	patterns := make([]string, 0, len(lines))
+	for i, line := range lines {
+		if i == 0 {
+			line = strings.TrimPrefix(line, "\xef\xbb\xbf")
+		}
+		line = strings.ReplaceAll(line, "\r", "")
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		norm, err := validateRouteSetDomainPattern(line)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: %w", i+1, err)
+		}
+		patterns = append(patterns, norm)
+	}
+	if len(patterns) == 0 {
+		return nil, errors.New("domain route set contains no domain entries")
+	}
+	if minEntries > 0 && len(patterns) < minEntries {
+		return nil, fmt.Errorf("domain entry count %d < min_prefixes %d", len(patterns), minEntries)
+	}
+	if maxEntries > 0 && len(patterns) > maxEntries {
+		return nil, fmt.Errorf("domain entry count %d > max_prefixes %d", len(patterns), maxEntries)
+	}
+	return patterns, nil
+}
+
+func parseMixedRouteSetLines(raw []byte, minEntries, maxEntries int) ([]netip.Prefix, []string, error) {
+	lines := strings.Split(string(raw), "\n")
+	var prefixes []netip.Prefix
+	var patterns []string
+	total := 0
+	for i, line := range lines {
+		if i == 0 {
+			line = strings.TrimPrefix(line, "\xef\xbb\xbf")
+		}
+		line = strings.ReplaceAll(line, "\r", "")
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if p, ok, cidrErr := tryParseRouteSetCIDROrIP(line); ok {
+			if cidrErr != nil {
+				return nil, nil, fmt.Errorf("line %d: %w", i+1, cidrErr)
+			}
+			prefixes = append(prefixes, p)
+			total++
+			continue
+		}
+		norm, domErr := validateRouteSetDomainPattern(line)
+		if domErr != nil {
+			return nil, nil, fmt.Errorf("line %d: entry %q is neither a valid CIDR/IP nor a valid domain pattern (%v)", i+1, line, domErr)
+		}
+		patterns = append(patterns, norm)
+		total++
+	}
+	if total == 0 {
+		return nil, nil, errors.New("mixed route set contains no entries")
+	}
+	if minEntries > 0 && total < minEntries {
+		return nil, nil, fmt.Errorf("mixed route set entry count %d < min_prefixes %d", total, minEntries)
+	}
+	if maxEntries > 0 && total > maxEntries {
+		return nil, nil, fmt.Errorf("mixed route set entry count %d > max_prefixes %d", total, maxEntries)
+	}
+	return prefixes, patterns, nil
+}
+
+func tryParseRouteSetCIDROrIP(line string) (netip.Prefix, bool, error) {
+	if strings.Contains(line, "/") {
+		p, err := netip.ParsePrefix(line)
+		if err != nil {
+			return netip.Prefix{}, true, fmt.Errorf("invalid CIDR %q: %w", line, err)
+		}
+		if p.Addr().Zone() != "" {
+			return netip.Prefix{}, true, fmt.Errorf("CIDR %q must not contain zone ID", line)
+		}
+		if p.Bits() == 0 {
+			return netip.Prefix{}, true, fmt.Errorf("default route %q is not allowed", line)
+		}
+		if p.Addr().Is4() && p.Bits() < 8 {
+			return netip.Prefix{}, true, fmt.Errorf("IPv4 prefix %q broader than /8 is not allowed", line)
+		}
+		if p.Addr().Is6() && p.Bits() < 16 {
+			return netip.Prefix{}, true, fmt.Errorf("IPv6 prefix %q broader than /16 is not allowed", line)
+		}
+		return p.Masked(), true, nil
+	}
+	if ip, err := netip.ParseAddr(line); err == nil {
+		if ip.Zone() != "" {
+			return netip.Prefix{}, true, fmt.Errorf("IP %q must not contain zone ID", line)
+		}
+		if ip.Is4() {
+			return netip.PrefixFrom(ip, 32), true, nil
+		}
+		return netip.PrefixFrom(ip, 128), true, nil
+	}
+	return netip.Prefix{}, false, nil
+}
+
+func validateRouteSetDomainPattern(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 255 {
+		return "", fmt.Errorf("invalid domain pattern %q", raw)
+	}
+	if strings.ContainsAny(s, " \t\r\n/\\:@?&=!$,;()[]{}<>\"'`~|+*") && !strings.HasPrefix(s, "*.") {
+		return "", fmt.Errorf("invalid domain pattern %q", raw)
+	}
+	wildcard := false
+	trimmed := s
+	if strings.HasPrefix(trimmed, "*.") {
+		wildcard = true
+		trimmed = strings.TrimPrefix(trimmed, "*.")
+	} else if strings.HasPrefix(trimmed, ".") {
+		wildcard = true
+		trimmed = strings.TrimPrefix(trimmed, ".")
+	}
+	trimmed = strings.TrimSuffix(trimmed, ".")
+	if trimmed == "" || len(trimmed) > 253 || strings.Contains(trimmed, "*") {
+		return "", fmt.Errorf("invalid domain pattern %q", raw)
+	}
+	if strings.HasPrefix(trimmed, ".") || strings.Contains(trimmed, "..") {
+		return "", fmt.Errorf("invalid domain pattern %q: empty label", raw)
+	}
+	labels := strings.Split(trimmed, ".")
+	if len(labels) < 2 {
+		return "", fmt.Errorf("invalid domain pattern %q: must include at least two labels", raw)
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return "", fmt.Errorf("invalid domain pattern %q: invalid label length", raw)
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return "", fmt.Errorf("invalid domain pattern %q: label cannot start or end with '-'", raw)
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+			if !ok {
+				return "", fmt.Errorf("invalid domain pattern %q: invalid character %q", raw, c)
+			}
+		}
+	}
+	// Reject bare IPv4-like strings (all-numeric TLD) as domain patterns.
+	lastLabel := labels[len(labels)-1]
+	allDigits := true
+	for i := 0; i < len(lastLabel); i++ {
+		if lastLabel[i] < '0' || lastLabel[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return "", fmt.Errorf("invalid domain pattern %q: numeric TLD", raw)
+	}
+	norm := strings.ToLower(trimmed)
+	if wildcard {
+		return "*." + norm, nil
+	}
+	return norm, nil
+}
+
+func domainPatternMatches(pattern, host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if strings.HasPrefix(pattern, "*.") {
+		base := strings.TrimPrefix(pattern, "*.")
+		return host == base || strings.HasSuffix(host, "."+base)
+	}
+	return host == pattern || strings.HasSuffix(host, "."+pattern)
+}
+
+func verifyDomainCanaries(patterns, exprs []string, expectMatch bool) error {
+	for _, expr := range exprs {
+		host := strings.TrimSpace(expr)
+		if host == "" {
+			return errors.New("empty domain canary")
+		}
+		matched := false
+		for _, p := range patterns {
+			if domainPatternMatches(p, host) {
+				matched = true
+				break
+			}
+		}
+		if expectMatch && !matched {
+			return fmt.Errorf("domain must_match canary %q not covered", expr)
+		}
+		if !expectMatch && matched {
+			return fmt.Errorf("domain must_not_match canary %q covered unexpectedly", expr)
+		}
+	}
+	return nil
+}
+
+func verifyMixedCanaries(prefixes []netip.Prefix, patterns, exprs []string, expectMatch bool) error {
+	for _, expr := range exprs {
+		s := strings.TrimSpace(expr)
+		if s == "" {
+			return errors.New("empty mixed route set canary")
+		}
+		matched := false
+		if ip, err := netip.ParseAddr(s); err == nil {
+			for _, p := range prefixes {
+				if p.Contains(ip) {
+					matched = true
+					break
+				}
+			}
+		} else {
+			for _, p := range patterns {
+				if domainPatternMatches(p, s) {
+					matched = true
+					break
+				}
+			}
+		}
+		if expectMatch && !matched {
+			return fmt.Errorf("mixed must_match canary %q not covered", expr)
+		}
+		if !expectMatch && matched {
+			return fmt.Errorf("mixed must_not_match canary %q covered unexpectedly", expr)
+		}
+	}
+	return nil
 }
 
 func verifyMMDBCanaries(

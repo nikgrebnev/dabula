@@ -26,14 +26,21 @@ const (
 
 // NodeStatusReport holds live telemetry reported by a mesh node via sync endpoints.
 type NodeStatusReport struct {
-	NodeID         string    `json:"node_id"`
-	Rev            uint64    `json:"rev"`
-	BinaryVersion  string    `json:"binary_version,omitempty"`
-	CertNotAfter   time.Time `json:"cert_not_after,omitzero"`
-	LastSeen       time.Time `json:"last_seen"`
-	LastAckAt      time.Time `json:"last_ack_at,omitzero"`
-	RollbackReason string    `json:"rollback_reason,omitempty"`
-	ForceRotate    bool      `json:"force_rotate"`
+	NodeID               string    `json:"node_id"`
+	Rev                  uint64    `json:"rev"`
+	BinaryVersion        string    `json:"binary_version,omitempty"`
+	BinaryUpdateStatus   string    `json:"binary_update_status,omitempty"`
+	BinaryRollbackReason string    `json:"binary_rollback_reason,omitempty"`
+	PolicyRev            uint64    `json:"policy_rev,omitempty"`
+	VPNEnabled           *bool     `json:"vpn_enabled,omitempty"`
+	ActiveExit           string    `json:"active_exit,omitempty"`
+	DefaultAction        string    `json:"default_action,omitempty"`
+	Killswitch           *bool     `json:"killswitch,omitempty"`
+	CertNotAfter         time.Time `json:"cert_not_after,omitzero"`
+	LastSeen             time.Time `json:"last_seen"`
+	LastAckAt            time.Time `json:"last_ack_at,omitzero"`
+	RollbackReason       string    `json:"rollback_reason,omitempty"`
+	ForceRotate          bool      `json:"force_rotate"`
 }
 
 // IsOnline reports whether the node was seen within the online freshness window.
@@ -52,23 +59,30 @@ type fleetEntry struct {
 
 // FleetNodeStatus merges declarative Topology node metadata with live NodeStatusReport telemetry.
 type FleetNodeStatus struct {
-	NodeID         string    `json:"node_id"`
-	Name           string    `json:"name"`
-	VPNIP          string    `json:"vpn_ip"`
-	Role           string    `json:"role,omitempty"`
-	DC             string    `json:"dc,omitempty"`
-	Active         bool      `json:"active"`
-	Offline        bool      `json:"offline"`
-	Revoked        bool      `json:"revoked"`
-	Online         bool      `json:"online"`
-	Rev            uint64    `json:"rev"`
-	TargetRev      uint64    `json:"target_rev"`
-	BinaryVersion  string    `json:"binary_version,omitempty"`
-	CertNotAfter   time.Time `json:"cert_not_after,omitzero"`
-	LastSeen       time.Time `json:"last_seen,omitzero"`
-	LastAckAt      time.Time `json:"last_ack_at,omitzero"`
-	RollbackReason string    `json:"rollback_reason,omitempty"`
-	ForceRotate    bool      `json:"force_rotate"`
+	NodeID               string    `json:"node_id"`
+	Name                 string    `json:"name"`
+	VPNIP                string    `json:"vpn_ip"`
+	Role                 string    `json:"role,omitempty"`
+	DC                   string    `json:"dc,omitempty"`
+	Active               bool      `json:"active"`
+	Offline              bool      `json:"offline"`
+	Revoked              bool      `json:"revoked"`
+	Online               bool      `json:"online"`
+	Rev                  uint64    `json:"rev"`
+	TargetRev            uint64    `json:"target_rev"`
+	BinaryVersion        string    `json:"binary_version,omitempty"`
+	BinaryUpdateStatus   string    `json:"binary_update_status,omitempty"`
+	BinaryRollbackReason string    `json:"binary_rollback_reason,omitempty"`
+	PolicyRev            uint64    `json:"policy_rev,omitempty"`
+	VPNEnabled           *bool     `json:"vpn_enabled,omitempty"`
+	ActiveExit           string    `json:"active_exit,omitempty"`
+	DefaultAction        string    `json:"default_action,omitempty"`
+	Killswitch           *bool     `json:"killswitch,omitempty"`
+	CertNotAfter         time.Time `json:"cert_not_after,omitzero"`
+	LastSeen             time.Time `json:"last_seen,omitzero"`
+	LastAckAt            time.Time `json:"last_ack_at,omitzero"`
+	RollbackReason       string    `json:"rollback_reason,omitempty"`
+	ForceRotate          bool      `json:"force_rotate"`
 }
 
 type topologySubmitRequest struct {
@@ -79,17 +93,28 @@ type topologySubmitRequest struct {
 
 // SyncAckRequest is sent by mesh nodes after applying (or rolling back) a SignedConfigBundle.
 type SyncAckRequest struct {
-	NodeID         string    `json:"node_id"`
-	Rev            uint64    `json:"rev"`
-	BinaryVersion  string    `json:"binary_version,omitempty"`
-	CertNotAfter   time.Time `json:"cert_not_after,omitzero"`
-	RollbackReason string    `json:"rollback_reason,omitempty"`
+	NodeID               string    `json:"node_id"`
+	Rev                  uint64    `json:"rev"`
+	BinaryVersion        string    `json:"binary_version,omitempty"`
+	BinaryUpdateStatus   string    `json:"binary_update_status,omitempty"`
+	BinaryRollbackReason string    `json:"binary_rollback_reason,omitempty"`
+	PolicyRev            uint64    `json:"policy_rev,omitempty"`
+	VPNEnabled           *bool     `json:"vpn_enabled,omitempty"`
+	ActiveExit           string    `json:"active_exit,omitempty"`
+	DefaultAction        string    `json:"default_action,omitempty"`
+	Killswitch           *bool     `json:"killswitch,omitempty"`
+	CertNotAfter         time.Time `json:"cert_not_after,omitzero"`
+	RollbackReason       string    `json:"rollback_reason,omitempty"`
 }
 
 func (s *Server) handleGetTopology(w http.ResponseWriter, r *http.Request) {
 	topo, rawBytes, err := s.store.LoadWithRaw()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if s.isMirror() {
+				writeJSONError(w, http.StatusServiceUnavailable, "mirror bootstrapping: waiting for initial snapshot")
+				return
+			}
 			writeJSONError(w, http.StatusNotFound, "topology not initialized")
 			return
 		}
@@ -97,11 +122,20 @@ func (s *Server) handleGetTopology(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var pubKeyEnc string
+	if len(s.pubKey) > 0 {
+		pubKeyEnc = EncodePublicKey(s.pubKey)
+	} else if s.replica != nil {
+		if keys := s.replica.effectiveTrustedKeys(topo); len(keys) > 0 {
+			pubKeyEnc = EncodePublicKey(keys[0])
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"rev":        topo.Rev,
 		"topology":   topo,
 		"raw_yaml":   string(rawBytes),
-		"public_key": EncodePublicKey(s.pubKey),
+		"public_key": pubKeyEnc,
 	})
 }
 
@@ -166,6 +200,10 @@ func (s *Server) handleValidateTopology(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handlePutTopology(w http.ResponseWriter, r *http.Request) {
+	if s.isMirror() {
+		writeJSONError(w, http.StatusConflict, "control plane is in mirror mode; write to primary")
+		return
+	}
 	var req topologySubmitRequest
 	if status, err := decodeJSONBounded(w, r, maxTopologyBodyBytes, &req); err != nil {
 		writeJSONError(w, status, err.Error())
@@ -247,9 +285,7 @@ func (s *Server) handlePutTopology(w http.ResponseWriter, r *http.Request) {
 	}
 	diff.ToRev = savedRev
 	s.pruneFleet(candidate)
-	if s.routeSetMirror != nil {
-		s.routeSetMirror.NotifyTopologyChanged()
-	}
+	s.afterPrimaryTopologyWrite(savedRev)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"rev":            savedRev,
@@ -314,6 +350,10 @@ func (s *Server) handleGetHistoryRevision(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
+	if s.isMirror() {
+		writeJSONError(w, http.StatusConflict, "control plane is in mirror mode; write to primary")
+		return
+	}
 	targetRev, err := parseUintPathParam(r.PathValue("rev"))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid revision number")
@@ -376,9 +416,7 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.pruneFleet(rolled)
-	if s.routeSetMirror != nil {
-		s.routeSetMirror.NotifyTopologyChanged()
-	}
+	s.afterPrimaryTopologyWrite(rolled.Rev)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"rev":            rolled.Rev,
@@ -398,6 +436,10 @@ func (s *Server) handleCompileNode(w http.ResponseWriter, r *http.Request) {
 	topo, err := s.store.Load()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if s.isMirror() {
+				writeJSONError(w, http.StatusServiceUnavailable, "mirror bootstrapping: waiting for initial snapshot")
+				return
+			}
 			writeJSONError(w, http.StatusNotFound, "topology not initialized")
 			return
 		}
@@ -412,7 +454,7 @@ func (s *Server) handleCompileNode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	co := s.compileOpts
-	if node.IsActive() {
+	if node.IsActive() && len(s.signingKey) > 0 {
 		co.SigningKey = s.signingKey
 	} else {
 		co.SigningKey = nil
@@ -426,12 +468,18 @@ func (s *Server) handleCompileNode(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("compile node %q: %v", nodeID, err))
 		return
 	}
+	bundle := compiled.Bundle
+	if node.IsActive() && s.isMirror() && s.replica != nil {
+		if cached, ok := s.replica.cachedBundle(nodeID, topo.Rev); ok {
+			bundle = cached
+		}
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"node_id": compiled.NodeID,
 		"rev":     compiled.Rev,
 		"yaml":    compiled.NebulaYAML,
-		"bundle":  compiled.Bundle,
+		"bundle":  bundle,
 		"meta":    compiled.Meta,
 	})
 }
@@ -493,6 +541,13 @@ func (s *Server) handleGetFleet(w http.ResponseWriter, r *http.Request) {
 			item.Online = rep.IsOnline(now)
 			item.Rev = rep.Rev
 			item.BinaryVersion = rep.BinaryVersion
+			item.BinaryUpdateStatus = rep.BinaryUpdateStatus
+			item.BinaryRollbackReason = rep.BinaryRollbackReason
+			item.PolicyRev = rep.PolicyRev
+			item.VPNEnabled = cloneBoolPtr(rep.VPNEnabled)
+			item.ActiveExit = rep.ActiveExit
+			item.DefaultAction = rep.DefaultAction
+			item.Killswitch = cloneBoolPtr(rep.Killswitch)
 			item.CertNotAfter = rep.CertNotAfter
 			item.LastSeen = rep.LastSeen
 			item.LastAckAt = rep.LastAckAt
@@ -509,6 +564,10 @@ func (s *Server) handleGetFleet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleForceRotate(w http.ResponseWriter, r *http.Request) {
+	if s.isMirror() {
+		writeJSONError(w, http.StatusConflict, "control plane is in mirror mode; write to primary")
+		return
+	}
 	nodeID := strings.TrimSpace(r.PathValue("id"))
 	if nodeID == "" {
 		writeJSONError(w, http.StatusBadRequest, "node id is required")
@@ -576,6 +635,10 @@ func (s *Server) handleSyncBundle(w http.ResponseWriter, r *http.Request) {
 	topo, err := s.store.Load()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if s.isMirror() {
+				writeJSONError(w, http.StatusServiceUnavailable, "mirror bootstrapping: waiting for initial snapshot")
+				return
+			}
 			writeJSONError(w, http.StatusNotFound, "topology not initialized")
 			return
 		}
@@ -610,6 +673,20 @@ func (s *Server) handleSyncBundle(w http.ResponseWriter, r *http.Request) {
 	if hasCurrentRev && topo.Rev > 0 && currentRev >= topo.Rev {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	if s.isMirror() {
+		if s.replica == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "mirror snapshot unavailable")
+			return
+		}
+		bundle, ok := s.replica.cachedBundle(nodeID, topo.Rev)
+		if !ok {
+			writeJSONError(w, http.StatusServiceUnavailable, "mirror bundle not yet synced")
+			return
+		}
+		writeJSON(w, http.StatusOK, bundle)
 		return
 	}
 
@@ -659,11 +736,19 @@ func (s *Server) handleSyncAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.BinaryVersion = truncateUTF8(strings.TrimSpace(req.BinaryVersion), maxBinaryVersionBytes)
+	req.BinaryUpdateStatus = truncateUTF8(strings.TrimSpace(req.BinaryUpdateStatus), maxBinaryVersionBytes)
+	req.BinaryRollbackReason = truncateUTF8(strings.TrimSpace(req.BinaryRollbackReason), maxRollbackReasonBytes)
+	req.ActiveExit = truncateUTF8(strings.TrimSpace(req.ActiveExit), maxBinaryVersionBytes)
+	req.DefaultAction = truncateUTF8(strings.TrimSpace(req.DefaultAction), maxBinaryVersionBytes)
 	req.RollbackReason = truncateUTF8(strings.TrimSpace(req.RollbackReason), maxRollbackReasonBytes)
 
 	topo, err := s.store.Load()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if s.isMirror() {
+				writeJSONError(w, http.StatusServiceUnavailable, "mirror bootstrapping: waiting for initial snapshot")
+				return
+			}
 			writeJSONError(w, http.StatusNotFound, "topology not initialized")
 			return
 		}
@@ -696,6 +781,19 @@ func (s *Server) handleSyncAck(w http.ResponseWriter, r *http.Request) {
 	if req.BinaryVersion != "" {
 		entry.report.BinaryVersion = req.BinaryVersion
 	}
+	entry.report.BinaryUpdateStatus = req.BinaryUpdateStatus
+	entry.report.BinaryRollbackReason = req.BinaryRollbackReason
+	if req.PolicyRev > 0 {
+		entry.report.PolicyRev = req.PolicyRev
+	}
+	if req.VPNEnabled != nil {
+		entry.report.VPNEnabled = cloneBoolPtr(req.VPNEnabled)
+	}
+	entry.report.ActiveExit = req.ActiveExit
+	entry.report.DefaultAction = req.DefaultAction
+	if req.Killswitch != nil {
+		entry.report.Killswitch = cloneBoolPtr(req.Killswitch)
+	}
 	if !req.CertNotAfter.IsZero() {
 		entry.report.CertNotAfter = req.CertNotAfter.UTC()
 	}
@@ -714,7 +812,12 @@ func (s *Server) handleSyncAck(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	forceRotate := entry.report.ForceRotate
+	reportCopy := cloneNodeStatusReport(entry.report)
 	s.fleetMu.Unlock()
+
+	if s.replica != nil {
+		s.replica.ForwardFleetReport(reportCopy)
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
@@ -732,6 +835,10 @@ func (s *Server) handleGetRouteSetsStatus(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleRefreshRouteSets(w http.ResponseWriter, r *http.Request) {
+	if s.isMirror() {
+		writeJSONError(w, http.StatusConflict, "control plane is in mirror mode; write to primary")
+		return
+	}
 	if s.routeSetMirror == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "route set mirror unavailable")
 		return
@@ -745,6 +852,10 @@ func (s *Server) handleRefreshRouteSets(w http.ResponseWriter, r *http.Request) 
 			"status": status,
 		})
 		return
+	}
+	if s.replica != nil {
+		_ = s.replica.rebuildPrimarySnapshot(nil, nil)
+		s.replica.NotifyPeers(0)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
@@ -871,6 +982,10 @@ func (s *Server) authenticateMeshSyncNode(w http.ResponseWriter, r *http.Request
 	topo, err := s.store.Load()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if s.isMirror() {
+				writeJSONError(w, http.StatusServiceUnavailable, "mirror bootstrapping: waiting for initial snapshot")
+				return nil, nil, false
+			}
 			writeJSONError(w, http.StatusNotFound, "topology not initialized")
 			return nil, nil, false
 		}
@@ -1143,4 +1258,463 @@ func decodeJSONBounded(w http.ResponseWriter, r *http.Request, maxBytes int64, d
 		return http.StatusBadRequest, errors.New("unexpected trailing data after JSON body")
 	}
 	return http.StatusOK, nil
+}
+
+func cloneNodeStatusReport(r NodeStatusReport) NodeStatusReport {
+	cp := r
+	cp.VPNEnabled = cloneBoolPtr(r.VPNEnabled)
+	cp.Killswitch = cloneBoolPtr(r.Killswitch)
+	return cp
+}
+
+func (s *Server) afterPrimaryTopologyWrite(rev uint64) {
+	if s.routeSetMirror != nil {
+		s.routeSetMirror.NotifyTopologyChanged()
+	}
+	if s.replica != nil && !s.isMirror() {
+		_ = s.replica.rebuildPrimarySnapshot(nil, nil)
+		s.replica.NotifyPeers(rev)
+	}
+}
+
+func (s *Server) handlePutNodeRuntime(w http.ResponseWriter, r *http.Request) {
+	if s.isMirror() {
+		writeJSONError(w, http.StatusConflict, "control plane is in mirror mode; write to primary")
+		return
+	}
+	nodeID := strings.TrimSpace(r.PathValue("id"))
+	if nodeID == "" {
+		writeJSONError(w, http.StatusBadRequest, "node id is required")
+		return
+	}
+
+	var rp RuntimePolicy
+	if status, err := decodeJSONBounded(w, r, maxSmallBodyBytes, &rp); err != nil {
+		writeJSONError(w, status, err.Error())
+		return
+	}
+
+	s.topoMu.Lock()
+	defer s.topoMu.Unlock()
+
+	topo, err := s.store.Load()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeJSONError(w, http.StatusNotFound, "topology not initialized")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("load topology: %v", err))
+		return
+	}
+
+	nodeIdx := -1
+	for i := range topo.Nodes {
+		if topo.Nodes[i].ID == nodeID {
+			nodeIdx = i
+			break
+		}
+	}
+	if nodeIdx < 0 {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q not found", nodeID))
+		return
+	}
+
+	expectedRev := topo.Rev
+	var existingPolicyRev uint64
+	if topo.Nodes[nodeIdx].RuntimePolicy != nil {
+		existingPolicyRev = topo.Nodes[nodeIdx].RuntimePolicy.PolicyRev
+	}
+	if rp.PolicyRev == 0 || rp.PolicyRev <= existingPolicyRev {
+		base := existingPolicyRev
+		if topo.Rev > base {
+			base = topo.Rev
+		}
+		rp.PolicyRev = base + 1
+	}
+
+	topo.Nodes[nodeIdx].RuntimePolicy = &rp
+	topo.Rev = 0
+
+	savedRev, err := s.store.SaveIfRev(topo, &expectedRev)
+	if err != nil {
+		if errors.Is(err, ErrRevConflict) {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if errors.Is(err, ErrValidation) {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("save node runtime policy: %v", err))
+		return
+	}
+
+	s.afterPrimaryTopologyWrite(savedRev)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"node_id":        nodeID,
+		"rev":            savedRev,
+		"policy_rev":     rp.PolicyRev,
+		"runtime_policy": rp,
+	})
+}
+
+func (s *Server) handlePutProfileRuntime(w http.ResponseWriter, r *http.Request) {
+	if s.isMirror() {
+		writeJSONError(w, http.StatusConflict, "control plane is in mirror mode; write to primary")
+		return
+	}
+	profName := strings.TrimSpace(r.PathValue("name"))
+	if profName == "" {
+		writeJSONError(w, http.StatusBadRequest, "profile name is required")
+		return
+	}
+
+	var rp RuntimePolicy
+	if status, err := decodeJSONBounded(w, r, maxSmallBodyBytes, &rp); err != nil {
+		writeJSONError(w, status, err.Error())
+		return
+	}
+
+	s.topoMu.Lock()
+	defer s.topoMu.Unlock()
+
+	topo, err := s.store.Load()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeJSONError(w, http.StatusNotFound, "topology not initialized")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("load topology: %v", err))
+		return
+	}
+
+	prof, ok := topo.Profiles[profName]
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("profile %q not found", profName))
+		return
+	}
+
+	expectedRev := topo.Rev
+	var existingPolicyRev uint64
+	if prof.RuntimePolicy != nil {
+		existingPolicyRev = prof.RuntimePolicy.PolicyRev
+	}
+	if rp.PolicyRev == 0 || rp.PolicyRev <= existingPolicyRev {
+		base := existingPolicyRev
+		if topo.Rev > base {
+			base = topo.Rev
+		}
+		rp.PolicyRev = base + 1
+	}
+
+	prof.RuntimePolicy = &rp
+	topo.Profiles[profName] = prof
+	topo.Rev = 0
+
+	savedRev, err := s.store.SaveIfRev(topo, &expectedRev)
+	if err != nil {
+		if errors.Is(err, ErrRevConflict) {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if errors.Is(err, ErrValidation) {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("save profile runtime policy: %v", err))
+		return
+	}
+
+	s.afterPrimaryTopologyWrite(savedRev)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"profile":        profName,
+		"rev":            savedRev,
+		"policy_rev":     rp.PolicyRev,
+		"runtime_policy": rp,
+	})
+}
+
+func (s *Server) handleSyncBin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if hasPercentEncodedPath(r) {
+		writeJSONError(w, http.StatusBadRequest, "invalid binary path")
+		return
+	}
+	if _, _, ok := s.authenticateMeshSyncNode(w, r); !ok {
+		return
+	}
+	if s.binaryMirror == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "binary mirror unavailable")
+		return
+	}
+	rel := strings.TrimPrefix(r.URL.Path, "/api/cp/sync/bin/")
+	s.binaryMirror.ServeRelativePath(w, r, rel)
+}
+
+func (s *Server) handleGetReleases(w http.ResponseWriter, r *http.Request) {
+	if s.binaryMirror == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "binary mirror unavailable")
+		return
+	}
+	st := s.binaryMirror.Status()
+	var topoReleases map[string]BinaryReleaseSpec
+	if topo, err := s.store.Load(); err == nil && len(topo.Network.BinaryReleases) > 0 {
+		topoReleases = topo.Network.BinaryReleases
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":             st.Version,
+		"releases_dir":        st.ReleasesDir,
+		"upstream_configured": st.UpstreamConfigured,
+		"sha256sums":          st.SHA256SUMS,
+		"targets":             st.Targets,
+		"topology_releases":   topoReleases,
+	})
+}
+
+type releaseSyncRequest struct {
+	Version string   `json:"version,omitempty"`
+	Targets []string `json:"targets,omitempty"`
+}
+
+func (s *Server) handleSyncReleases(w http.ResponseWriter, r *http.Request) {
+	if s.isMirror() {
+		writeJSONError(w, http.StatusConflict, "control plane is in mirror mode; write to primary")
+		return
+	}
+	if s.binaryMirror == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "binary mirror unavailable")
+		return
+	}
+
+	var req releaseSyncRequest
+	if r.Body != nil {
+		if status, err := decodeJSONBounded(w, r, maxSmallBodyBytes, &req); err != nil {
+			if err.Error() != "request body is empty" {
+				writeJSONError(w, status, err.Error())
+				return
+			}
+		}
+	}
+
+	st, err := s.binaryMirror.SyncRelease(r.Context(), req.Version, req.Targets)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, sanitizeURLError(err).Error())
+		return
+	}
+	if s.replica != nil {
+		_ = s.replica.rebuildPrimarySnapshot(nil, nil)
+		s.replica.NotifyPeers(0)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                  true,
+		"version":             st.Version,
+		"releases_dir":        st.ReleasesDir,
+		"upstream_configured": st.UpstreamConfigured,
+		"sha256sums":          st.SHA256SUMS,
+		"targets":             st.Targets,
+	})
+}
+
+func (s *Server) handleReplicaSnapshot(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !s.authenticateReplicaPeer(w, r) {
+		return
+	}
+	if s.isMirror() {
+		writeJSONError(w, http.StatusConflict, "control plane is in mirror mode; pull from primary")
+		return
+	}
+	if s.replica == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "replica manager unavailable")
+		return
+	}
+
+	snap, err := s.replica.currentPrimarySnapshot()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeJSONError(w, http.StatusNotFound, "topology not initialized")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("build replica snapshot: %v", err))
+		return
+	}
+
+	var hasSinceRev bool
+	var sinceRev uint64
+	if raw := strings.TrimSpace(r.URL.Query().Get("since_rev")); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid since_rev")
+			return
+		}
+		sinceRev = v
+		hasSinceRev = true
+	}
+
+	var snapManifestRev uint64
+	if snap.RouteSetManifest != nil {
+		var p RouteSetManifestPayload
+		if json.Unmarshal(snap.RouteSetManifest.Payload, &p) == nil {
+			snapManifestRev = p.ManifestRev
+		}
+	}
+	snapBinSHA := sha256HexString(snap.BinarySHA256SUMS)
+
+	if hasSinceRev && snap.Rev > 0 && snap.Rev <= sinceRev {
+		manifestUpdated := false
+		if rawM := strings.TrimSpace(r.URL.Query().Get("since_manifest_rev")); rawM != "" {
+			if sinceM, err := strconv.ParseUint(rawM, 10, 64); err == nil && snapManifestRev > sinceM {
+				manifestUpdated = true
+			}
+		}
+		binUpdated := false
+		if rawB := strings.TrimSpace(r.URL.Query().Get("since_bin_sha")); r.URL.Query().Has("since_bin_sha") && snapBinSHA != "" && rawB != snapBinSHA {
+			binUpdated = true
+		}
+		if !manifestUpdated && !binUpdated {
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleReplicaNotify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !s.authenticateReplicaPeer(w, r) {
+		return
+	}
+	if s.replica != nil && s.isMirror() {
+		s.replica.TriggerSync()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleReplicaFleet(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !s.authenticateReplicaPeer(w, r) {
+		return
+	}
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		return
+	}
+
+	var report NodeStatusReport
+	if status, err := decodeJSONBounded(w, r, maxSmallBodyBytes, &report); err != nil {
+		writeJSONError(w, status, err.Error())
+		return
+	}
+	report.NodeID = strings.TrimSpace(report.NodeID)
+	if report.NodeID == "" {
+		writeJSONError(w, http.StatusBadRequest, "node_id is required")
+		return
+	}
+	report.BinaryVersion = truncateUTF8(strings.TrimSpace(report.BinaryVersion), maxBinaryVersionBytes)
+	report.BinaryUpdateStatus = truncateUTF8(strings.TrimSpace(report.BinaryUpdateStatus), maxBinaryVersionBytes)
+	report.BinaryRollbackReason = truncateUTF8(strings.TrimSpace(report.BinaryRollbackReason), maxRollbackReasonBytes)
+	report.ActiveExit = truncateUTF8(strings.TrimSpace(report.ActiveExit), maxBinaryVersionBytes)
+	report.DefaultAction = truncateUTF8(strings.TrimSpace(report.DefaultAction), maxBinaryVersionBytes)
+	report.RollbackReason = truncateUTF8(strings.TrimSpace(report.RollbackReason), maxRollbackReasonBytes)
+	if report.LastSeen.IsZero() {
+		report.LastSeen = s.now().UTC()
+	}
+
+	s.fleetMu.Lock()
+	entry, ok := s.fleet[report.NodeID]
+	if !ok {
+		entry = &fleetEntry{report: cloneNodeStatusReport(report)}
+		s.fleet[report.NodeID] = entry
+	} else if !report.LastSeen.Before(entry.report.LastSeen) {
+		prevForceRotate := entry.report.ForceRotate
+		prevBaseline := entry.forceRotateBaseline
+		prevObserved := entry.forceRotateBaselineObserved
+		entry.report = cloneNodeStatusReport(report)
+		if prevForceRotate && !entry.report.ForceRotate {
+			entry.report.ForceRotate = true
+		}
+		entry.forceRotateBaseline = prevBaseline
+		entry.forceRotateBaselineObserved = prevObserved
+	}
+	s.fleetMu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleReplicaRouteSetFile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if hasPercentEncodedPath(r) {
+		writeJSONError(w, http.StatusBadRequest, "invalid route set asset path")
+		return
+	}
+	name := strings.TrimPrefix(r.URL.Path, "/api/cp/replica/route-sets/files/")
+	if !IsValidRouteSetAssetName(name) {
+		writeJSONError(w, http.StatusBadRequest, "invalid route set asset name")
+		return
+	}
+	if !s.authenticateReplicaPeer(w, r) {
+		return
+	}
+	if s.routeSetMirror == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "route set mirror unavailable")
+		return
+	}
+	rc, size, etag, ok := s.routeSetMirror.OpenAssetGz(name)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "route set asset not found")
+		return
+	}
+	defer rc.Close()
+
+	w.Header().Del("Content-Encoding")
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, rc)
+}
+
+func (s *Server) handleReplicaBin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if hasPercentEncodedPath(r) {
+		writeJSONError(w, http.StatusBadRequest, "invalid binary path")
+		return
+	}
+	if !s.authenticateReplicaPeer(w, r) {
+		return
+	}
+	if s.binaryMirror == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "binary mirror unavailable")
+		return
+	}
+	rel := strings.TrimPrefix(r.URL.Path, "/api/cp/replica/bin/")
+	s.binaryMirror.ServeRelativePath(w, r, rel)
 }

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/controlplane"
 	"github.com/slackhq/nebula/logging"
 	"github.com/slackhq/nebula/overlay"
 )
@@ -156,6 +157,8 @@ type vpnPanelState struct {
 	ManageDNS          bool                  `json:"manageDNS"`
 	DNSServers         []string              `json:"dnsServers"`
 	BypassCIDRs        []string              `json:"bypassCIDRs"`
+	PolicyRev          uint64                `json:"policyRev,omitempty"`
+	RoutingProfile     string                `json:"routingProfile,omitempty"`
 	SplitRoutes        []ExitSplitRoute      `json:"splitRoutes"`
 	DirectPeers        []vpnPanelPeerView    `json:"directPeers"`
 	RelayedPeers       []vpnPanelPeerView    `json:"relayedPeers"`
@@ -184,6 +187,8 @@ type vpnPanelUpdateRequest struct {
 // Always-On mode can restore VPN routing and PF killswitch across restarts with
 // zero traffic leak.
 type vpnPanelDesiredState struct {
+	BasePolicyRev  uint64           `json:"basePolicyRev,omitempty"`
+	RoutingProfile string           `json:"routingProfile,omitempty"`
 	AlwaysOn       bool             `json:"alwaysOn"`
 	DefaultEnabled bool             `json:"defaultEnabled"`
 	DefaultAction  string           `json:"defaultAction,omitempty"`
@@ -279,6 +284,8 @@ type vpnPanel struct {
 
 	mu                sync.Mutex
 	cfg               vpnPanelConfig
+	basePolicyRev     uint64
+	routingProfile    string
 	alwaysOn          bool
 	killswitch        bool
 	blockIPv6         bool
@@ -347,7 +354,8 @@ func (p *vpnPanel) reloadConfig(c *config.C, r *config.Reload) {
 	dnsChanged := c.HasChanged("vpn_panel.dns")
 	bypassChanged := c.HasChanged("vpn_panel.bypass_cidrs")
 	alwaysOnChanged := c.HasChanged("vpn_panel.always_on")
-	if !dnsChanged && !bypassChanged && !alwaysOnChanged {
+	meshDNSChanged := c.HasChanged("mesh_dns")
+	if !dnsChanged && !bypassChanged && !alwaysOnChanged && !meshDNSChanged {
 		return
 	}
 	var (
@@ -383,7 +391,15 @@ func (p *vpnPanel) reloadConfig(c *config.C, r *config.Reload) {
 			return
 		}
 	}
+
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	if dnsChanged {
 		p.dnsServers = dns
 	}
@@ -393,9 +409,40 @@ func (p *vpnPanel) reloadConfig(c *config.C, r *config.Reload) {
 	if alwaysOnChanged {
 		p.alwaysOn = alwaysOn
 	}
+	wasOSActive := p.osActive || p.pendingNetReapply
+	ks, v6, mdns := p.killswitch, p.blockIPv6, p.manageDNS
+	curDNS, curBypass := slices.Clone(p.dnsServers), slices.Clone(p.bypassCIDRs)
 	dnsCount, bypassCount, curAlwaysOn := len(p.dnsServers), len(p.bypassCIDRs), p.alwaysOn
 	p.mu.Unlock()
-	p.l.Info("Reloaded vpn_panel defaults", "alwaysOn", curAlwaysOn, "dnsCount", dnsCount, "bypassCount", bypassCount)
+
+	ec := p.exitClient()
+	var snap ExitClientSnapshot
+	if ec != nil {
+		snap = ec.Snapshot(time.Now())
+		ec.SetPinnedViaIPs(desiredPinnedDNSIPs(snap.DefaultAction, mdns, curDNS))
+		snap = ec.Snapshot(time.Now())
+	}
+	applyReq := p.buildOSApplyRequest(snap, ks, v6, mdns, curDNS, curBypass)
+	if p.c == nil && c != nil {
+		applyReq.DirectDNSUpstreams = collectMeshDNSDirectUpstreamIPs(c)
+	}
+	if wasOSActive || !applyReq.isEmpty() {
+		policy := p.buildOSRoutePolicy(ec, snap, v6, mdns, curDNS)
+		if err := p.applyOSWithPolicy(applyReq, policy); err != nil {
+			p.mu.Lock()
+			p.pendingNetReapply = true
+			p.mu.Unlock()
+			if errors.Is(err, errNoPhysicalGateway) {
+				p.l.Info("Physical default gateway temporarily unavailable during config reload; deferring OS refresh until gateway appears", "error", err)
+			} else {
+				p.l.Warn("Failed to refresh vpn_panel OS routes/PF after config reload", "error", err)
+			}
+		} else if ec != nil {
+			p.lastAppliedExitGen = snap.Gen
+		}
+	}
+
+	p.l.Info("Reloaded vpn_panel defaults", "alwaysOn", curAlwaysOn, "dnsCount", dnsCount, "bypassCount", bypassCount, "meshDNSChanged", meshDNSChanged)
 }
 
 func (p *vpnPanel) Start() {
@@ -1303,7 +1350,7 @@ func (p *vpnPanel) applyVpnUpdateLocked(ec *exitClient, req vpnPanelUpdateReques
 	p.mu.Unlock()
 
 	if err := p.persistDesiredStateLocked(ec); err != nil {
-		if nextAlwaysOn {
+		if nextAlwaysOn || prevAlwaysOn {
 			p.mu.Lock()
 			p.alwaysOn = prevAlwaysOn
 			p.killswitch = prevKS
@@ -1330,6 +1377,264 @@ func (p *vpnPanel) applyVpnUpdateLocked(ec *exitClient, req vpnPanelUpdateReques
 		p.l.Warn("Failed to persist vpn_panel desired state", "error", err)
 	}
 	return http.StatusOK, nil
+}
+
+func normalizeRuntimePolicyField(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "default_action", "defaultaction":
+		return "default_action"
+	case "exits":
+		return "exits"
+	case "blocked_exits", "blockedexits":
+		return "blocked_exits"
+	case "dns_servers", "dnsservers":
+		return "dns_servers"
+	case "bypass_cidrs", "bypasscidrs":
+		return "bypass_cidrs"
+	case "always_on", "alwayson", "always_on_default":
+		return "always_on"
+	case "killswitch", "killswitch_default":
+		return "killswitch"
+	case "block_ipv6", "blockipv6", "block_ipv6_default":
+		return "block_ipv6"
+	case "manage_dns", "managedns", "manage_dns_default":
+		return "manage_dns"
+	case "routing_profile", "routingprofile":
+		return "routing_profile"
+	default:
+		return ""
+	}
+}
+
+// ApplyRuntimePolicy reconciles a versioned control-plane RuntimePolicy with
+// local user state in desired.json and applies OS/PF/DNS changes live without
+// restarting the daemon.
+func (p *vpnPanel) ApplyRuntimePolicy(policy *controlplane.RuntimePolicy) error {
+	if p == nil || policy == nil {
+		return nil
+	}
+	ec := p.exitClient()
+	if ec == nil {
+		return errors.New("exit_client is unavailable")
+	}
+
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	curBaseRev := p.basePolicyRev
+	if policy.PolicyRev > 0 && policy.PolicyRev <= curBaseRev && !policy.ForceApply {
+		p.mu.Unlock()
+		return nil
+	}
+	prevAlwaysOnInitial := p.alwaysOn
+	nextAlwaysOn := p.alwaysOn
+	nextKS := p.killswitch
+	nextV6 := p.blockIPv6
+	nextManageDNS := p.manageDNS
+	nextDNS := slices.Clone(p.dnsServers)
+	nextBypass := slices.Clone(p.bypassCIDRs)
+	nextRoutingProfile := p.routingProfile
+	prevManageDNSInitial := p.manageDNS
+	prevDNSInitial := slices.Clone(p.dnsServers)
+	prevPendingNetReapply := p.pendingNetReapply
+	p.mu.Unlock()
+
+	enforced := make(map[string]bool, len(policy.EnforcedFields))
+	for _, raw := range policy.EnforcedFields {
+		if norm := normalizeRuntimePolicyField(raw); norm != "" {
+			enforced[norm] = true
+		}
+	}
+
+	prevSnap := ec.Snapshot(time.Now())
+	prevDefaultAction := strings.TrimSpace(prevSnap.DefaultAction)
+
+	var ecUpdate ExitClientUpdate
+	if act := strings.TrimSpace(policy.DefaultAction); act != "" &&
+		(enforced["default_action"] || policy.ForceApply || curBaseRev == 0 || (prevAlwaysOnInitial && prevDefaultAction != "off")) {
+		ecUpdate.DefaultAction = &act
+	}
+	if len(policy.Exits) > 0 || enforced["exits"] || (policy.ForceApply && policy.Exits != nil) {
+		exits := make([]netip.Addr, 0, len(policy.Exits))
+		for i, raw := range policy.Exits {
+			ip, err := netip.ParseAddr(strings.TrimSpace(raw))
+			if err != nil {
+				return fmt.Errorf("runtime_policy.exits[%d] %q: %w", i, raw, err)
+			}
+			exits = append(exits, ip.Unmap())
+		}
+		ecUpdate.Exits = &exits
+	}
+	if len(policy.BlockedExits) > 0 || enforced["blocked_exits"] || (policy.ForceApply && policy.BlockedExits != nil) {
+		blocked := make([]netip.Addr, 0, len(policy.BlockedExits))
+		for i, raw := range policy.BlockedExits {
+			ip, err := netip.ParseAddr(strings.TrimSpace(raw))
+			if err != nil {
+				return fmt.Errorf("runtime_policy.blocked_exits[%d] %q: %w", i, raw, err)
+			}
+			blocked = append(blocked, ip.Unmap())
+		}
+		ecUpdate.BlockedExits = &blocked
+	}
+	if len(policy.DNSServers) > 0 || enforced["dns_servers"] || (policy.ForceApply && policy.DNSServers != nil) {
+		parsedDNS, err := parseDNSAddrStrings("runtime_policy.dns_servers", policy.DNSServers)
+		if err != nil {
+			return err
+		}
+		nextDNS = parsedDNS
+	}
+	if len(policy.BypassCIDRs) > 0 || enforced["bypass_cidrs"] || (policy.ForceApply && policy.BypassCIDRs != nil) {
+		parsedBypass, err := parseBypassPrefixStrings("runtime_policy.bypass_cidrs", policy.BypassCIDRs)
+		if err != nil {
+			return err
+		}
+		nextBypass = parsedBypass
+	}
+	if rp := strings.TrimSpace(policy.RoutingProfile); rp != "" || enforced["routing_profile"] {
+		nextRoutingProfile = rp
+	}
+
+	if policy.AlwaysOnDefault != nil && (enforced["always_on"] || policy.ForceApply || curBaseRev == 0) {
+		nextAlwaysOn = *policy.AlwaysOnDefault
+	}
+	if policy.KillswitchDefault != nil && (enforced["killswitch"] || policy.ForceApply || curBaseRev == 0) {
+		nextKS = *policy.KillswitchDefault
+	}
+	if policy.BlockIPv6Default != nil && (enforced["block_ipv6"] || policy.ForceApply || curBaseRev == 0) {
+		nextV6 = *policy.BlockIPv6Default
+	}
+	if policy.ManageDNSDefault != nil && (enforced["manage_dns"] || policy.ForceApply || curBaseRev == 0) {
+		nextManageDNS = *policy.ManageDNSDefault
+	}
+
+	if policy.ForceApply {
+		auto := netip.Addr{}
+		ecUpdate.ManualExit = &auto
+		ecUpdate.ActiveExit = &auto
+	}
+
+	if _, err := ec.configureWithGen(ecUpdate); err != nil {
+		return err
+	}
+	newSnap := ec.Snapshot(time.Now())
+	if newSnap.DefaultAction == "exit" && !newSnap.ActiveExit.IsValid() {
+		if rolledGen, rbErr := ec.configureWithGen(rollbackUpdateFromSnapshot(prevSnap)); rbErr == nil {
+			p.lastAppliedExitGen = rolledGen
+		}
+		return errors.New("cannot enable VPN without at least one exit node")
+	}
+	if newSnap.DefaultAction == "direct" && exitClientDirectMode(ec) == "" {
+		if rolledGen, rbErr := ec.configureWithGen(rollbackUpdateFromSnapshot(prevSnap)); rbErr == nil {
+			p.lastAppliedExitGen = rolledGen
+		}
+		return errors.New("cannot set default_action to \"direct\" without exit_client.direct_mode configured")
+	}
+	if newSnap.DefaultAction == "direct" && nextManageDNS && len(newSnap.Exits) == 0 {
+		if rolledGen, rbErr := ec.configureWithGen(rollbackUpdateFromSnapshot(prevSnap)); rbErr == nil {
+			p.lastAppliedExitGen = rolledGen
+		}
+		return errors.New("cannot enable manage_dns under default_action \"direct\" without at least one exit node")
+	}
+
+	prevPinnedDNS := desiredPinnedDNSIPs(prevSnap.DefaultAction, prevManageDNSInitial, prevDNSInitial)
+	ec.SetPinnedViaIPs(desiredPinnedDNSIPs(newSnap.DefaultAction, nextManageDNS, nextDNS))
+	newSnap = ec.Snapshot(time.Now())
+
+	applyReq := p.buildOSApplyRequest(newSnap, nextKS, nextV6, nextManageDNS, nextDNS, nextBypass)
+	osPolicy := p.buildOSRoutePolicy(ec, newSnap, nextV6, nextManageDNS, nextDNS)
+	if err := p.applyOSWithPolicy(applyReq, osPolicy); err != nil {
+		p.mu.Lock()
+		if !errors.Is(err, errNoPhysicalGateway) || !p.osActive {
+			p.pendingNetReapply = prevPendingNetReapply
+		}
+		p.mu.Unlock()
+		ec.SetPinnedViaIPs(prevPinnedDNS)
+		if rolledGen, rbErr := ec.configureWithGen(rollbackUpdateFromSnapshot(prevSnap)); rbErr == nil {
+			p.lastAppliedExitGen = rolledGen
+		}
+		return fmt.Errorf("OS apply failed (rolled back): %w", err)
+	}
+	p.lastAppliedExitGen = newSnap.Gen
+
+	p.mu.Lock()
+	prevAlwaysOn := p.alwaysOn
+	prevKS := p.killswitch
+	prevV6 := p.blockIPv6
+	prevManageDNS := p.manageDNS
+	prevDNS := p.dnsServers
+	prevBypass := p.bypassCIDRs
+	prevBaseRev := p.basePolicyRev
+	prevRoutingProfile := p.routingProfile
+	p.alwaysOn = nextAlwaysOn
+	p.killswitch = nextKS
+	p.blockIPv6 = nextV6
+	p.manageDNS = nextManageDNS
+	p.dnsServers = nextDNS
+	p.bypassCIDRs = nextBypass
+	p.routingProfile = nextRoutingProfile
+	if policy.PolicyRev > 0 {
+		p.basePolicyRev = policy.PolicyRev
+	}
+	p.mu.Unlock()
+
+	if err := p.persistDesiredStateLocked(ec); err != nil {
+		if nextAlwaysOn || prevAlwaysOn {
+			p.mu.Lock()
+			p.alwaysOn = prevAlwaysOn
+			p.killswitch = prevKS
+			p.blockIPv6 = prevV6
+			p.manageDNS = prevManageDNS
+			p.dnsServers = prevDNS
+			p.bypassCIDRs = prevBypass
+			p.basePolicyRev = prevBaseRev
+			p.routingProfile = prevRoutingProfile
+			p.mu.Unlock()
+			ec.SetPinnedViaIPs(prevPinnedDNS)
+			if rolledGen, rbErr := ec.configureWithGen(rollbackUpdateFromSnapshot(prevSnap)); rbErr == nil {
+				p.lastAppliedExitGen = rolledGen
+			}
+			rbPolicy := p.buildOSRoutePolicy(ec, prevSnap, prevV6, prevManageDNS, prevDNS)
+			if osErr := p.applyOSWithPolicy(p.buildOSApplyRequest(prevSnap, prevKS, prevV6, prevManageDNS, prevDNS, prevBypass), rbPolicy); osErr != nil {
+				p.mu.Lock()
+				if !errors.Is(osErr, errNoPhysicalGateway) || !p.osActive {
+					p.pendingNetReapply = prevPendingNetReapply
+				}
+				p.mu.Unlock()
+			}
+			return fmt.Errorf("failed to persist Always-On desired state: %w", err)
+		}
+		p.l.Warn("Failed to persist vpn_panel desired state after RuntimePolicy apply", "error", err)
+	}
+
+	st := p.buildState(time.Now())
+	p.logStateMutation("apply_runtime_policy", st)
+	return nil
+}
+
+// RuntimeTelemetry returns compact live policy/VPN telemetry for control-plane sync acks.
+func (p *vpnPanel) RuntimeTelemetry() (policyRev uint64, vpnEnabled bool, activeExit string, defaultAction string, killswitch bool) {
+	if p == nil {
+		return 0, false, "", "", false
+	}
+	p.mu.Lock()
+	policyRev = p.basePolicyRev
+	killswitch = p.killswitch
+	p.mu.Unlock()
+
+	if ec := p.exitClient(); ec != nil {
+		snap := ec.Snapshot(time.Now())
+		defaultAction = snap.DefaultAction
+		vpnEnabled = isDefaultActionActive(snap.DefaultAction) || snap.DefaultEnabled
+		if snap.ActiveExit.IsValid() {
+			activeExit = snap.ActiveExit.String()
+		}
+	}
+	return policyRev, vpnEnabled, activeExit, defaultAction, killswitch
 }
 
 func (p *vpnPanel) serveSelectExit(w http.ResponseWriter, r *http.Request) {
@@ -2385,6 +2690,7 @@ func (p *vpnPanel) buildState(now time.Time) vpnPanelState {
 	alwaysOn, ks, v6, mdns := p.alwaysOn, p.killswitch, p.blockIPv6, p.manageDNS
 	dnsStrs := addrsToStrings(p.dnsServers)
 	bypassCopy := slices.Clone(p.bypassCIDRs)
+	policyRev, routingProfile := p.basePolicyRev, p.routingProfile
 	p.mu.Unlock()
 
 	var snap ExitClientSnapshot
@@ -2415,6 +2721,8 @@ func (p *vpnPanel) buildState(now time.Time) vpnPanelState {
 		ManageDNS:          mdns,
 		DNSServers:         dnsStrs,
 		BypassCIDRs:        prefixesToStrings(bypassCopy),
+		PolicyRev:          policyRev,
+		RoutingProfile:     routingProfile,
 		SplitRoutes:        nonNilSplitRoutes(snap.SplitRoutes),
 		DirectPeers:        directPeers,
 		RelayedPeers:       relayedPeers,
@@ -2741,6 +3049,12 @@ func rollbackUpdateFromSnapshot(s ExitClientSnapshot) ExitClientUpdate {
 	}
 	explicit := s.DefaultActionExplicit
 	exits := slices.Clone(s.Exits)
+	configBlocked := make([]netip.Addr, 0, len(s.ConfigBlockedExits))
+	for _, raw := range s.ConfigBlockedExits {
+		if ip, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil && ip.IsValid() {
+			configBlocked = append(configBlocked, ip.Unmap())
+		}
+	}
 	localBlocked := make([]netip.Addr, 0, len(s.LocalBlockedExits))
 	for _, raw := range s.LocalBlockedExits {
 		if ip, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil && ip.IsValid() {
@@ -2766,6 +3080,7 @@ func rollbackUpdateFromSnapshot(s ExitClientSnapshot) ExitClientUpdate {
 		DefaultAction:         &act,
 		defaultActionExplicit: &explicit,
 		Exits:                 &exits,
+		BlockedExits:          &configBlocked,
 		LocalBlockedExits:     &localBlocked,
 		ActiveExit:            &active,
 		ManualExit:            &manual,
@@ -3046,14 +3361,16 @@ func (p *vpnPanel) persistDesiredStateLocked(ec *exitClient) error {
 	p.mu.Lock()
 	stateDir := p.cfg.StateDir
 	ds := vpnPanelDesiredState{
-		AlwaysOn:    p.alwaysOn,
-		Killswitch:  p.killswitch,
-		BlockIPv6:   p.blockIPv6,
-		ManageDNS:   p.manageDNS,
-		DNSServers:  addrsToStrings(p.dnsServers),
-		BypassCIDRs: prefixesToStrings(p.bypassCIDRs),
-		Exits:       []string{},
-		SplitRoutes: []ExitSplitRoute{},
+		BasePolicyRev:  p.basePolicyRev,
+		RoutingProfile: p.routingProfile,
+		AlwaysOn:       p.alwaysOn,
+		Killswitch:     p.killswitch,
+		BlockIPv6:      p.blockIPv6,
+		ManageDNS:      p.manageDNS,
+		DNSServers:     addrsToStrings(p.dnsServers),
+		BypassCIDRs:    prefixesToStrings(p.bypassCIDRs),
+		Exits:          []string{},
+		SplitRoutes:    []ExitSplitRoute{},
 	}
 	p.mu.Unlock()
 
@@ -3095,6 +3412,12 @@ func (p *vpnPanel) restoreDesiredOrRecover() {
 			return
 		}
 		p.l.Warn("Failed to read vpn_panel desired state", "stateDir", stateDir, "error", err)
+	}
+	if found {
+		p.mu.Lock()
+		p.basePolicyRev = ds.BasePolicyRev
+		p.routingProfile = ds.RoutingProfile
+		p.mu.Unlock()
 	}
 	if found && isActiveAlwaysOnDesired(ds) {
 		p.applyDesiredStateLocked(ds)
@@ -3157,6 +3480,8 @@ func (p *vpnPanel) applyDesiredStateLocked(ds vpnPanelDesiredState) {
 	}
 
 	p.mu.Lock()
+	p.basePolicyRev = ds.BasePolicyRev
+	p.routingProfile = ds.RoutingProfile
 	p.alwaysOn = ds.AlwaysOn
 	p.killswitch = ds.Killswitch
 	p.blockIPv6 = ds.BlockIPv6

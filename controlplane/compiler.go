@@ -77,6 +77,7 @@ type resolvedNode struct {
 
 	Role                    string
 	Platform                string
+	BinaryChannel           string
 	DC                      string
 	Groups                  []string
 	CertSubnets             []string
@@ -126,6 +127,7 @@ type resolvedNode struct {
 	StatusPort              int
 	Stats                   *StatsSpec
 	Logging                 *LoggingSpec
+	RuntimePolicy           *RuntimePolicy
 	RawOverrides            map[string]any
 }
 
@@ -474,6 +476,7 @@ func resolveNode(topo *Topology, node *NodeSpec) (*resolvedNode, error) {
 		Node:           node,
 		PKILayout:      topo.Defaults.PKILayout,
 		PKIDir:         topo.Defaults.PKIDir,
+		BinaryChannel:  topo.Defaults.BinaryChannel,
 		CertFilePrefix: "node",
 		TunDev:         topo.Defaults.TunDev,
 		UseRelays:      true,
@@ -507,6 +510,7 @@ func resolveNode(topo *Topology, node *NodeSpec) (*resolvedNode, error) {
 	rn.Stats = mergeStatsSpec(nil, topo.Defaults.Stats)
 	rn.Logging = mergeLoggingSpec(nil, topo.Defaults.Logging)
 	rn.MeshDNS = mergeMeshDNSSpec(nil, topo.Defaults.MeshDNS)
+	rn.RuntimePolicy = mergeRuntimePolicy(nil, topo.Defaults.RuntimePolicy)
 	if len(topo.Defaults.RawOverrides) > 0 {
 		rn.RawOverrides = deepCloneMap(topo.Defaults.RawOverrides)
 	}
@@ -532,6 +536,9 @@ func applyProfile(rn *resolvedNode, p *NodeProfile) {
 	}
 	if p.Platform != "" {
 		rn.Platform = p.Platform
+	}
+	if p.BinaryChannel != "" {
+		rn.BinaryChannel = p.BinaryChannel
 	}
 	if p.DC != "" {
 		rn.DC = p.DC
@@ -664,6 +671,9 @@ func applyProfile(rn *resolvedNode, p *NodeProfile) {
 	}
 	rn.Stats = mergeStatsSpec(rn.Stats, p.Stats)
 	rn.Logging = mergeLoggingSpec(rn.Logging, p.Logging)
+	if p.RuntimePolicy != nil {
+		rn.RuntimePolicy = mergeRuntimePolicy(rn.RuntimePolicy, p.RuntimePolicy)
+	}
 	if len(p.RawOverrides) > 0 {
 		if rn.RawOverrides == nil {
 			rn.RawOverrides = make(map[string]any)
@@ -678,6 +688,9 @@ func applyNodeOverrides(rn *resolvedNode, n *NodeSpec) {
 	}
 	if n.Platform != "" {
 		rn.Platform = n.Platform
+	}
+	if n.BinaryChannel != "" {
+		rn.BinaryChannel = n.BinaryChannel
 	}
 	if n.DC != "" {
 		rn.DC = n.DC
@@ -810,6 +823,9 @@ func applyNodeOverrides(rn *resolvedNode, n *NodeSpec) {
 	}
 	rn.Stats = mergeStatsSpec(rn.Stats, n.Stats)
 	rn.Logging = mergeLoggingSpec(rn.Logging, n.Logging)
+	if n.RuntimePolicy != nil {
+		rn.RuntimePolicy = mergeRuntimePolicy(rn.RuntimePolicy, n.RuntimePolicy)
+	}
 	if len(n.RawOverrides) > 0 {
 		if rn.RawOverrides == nil {
 			rn.RawOverrides = make(map[string]any)
@@ -2297,8 +2313,18 @@ func buildMeshDNSSection(topo *Topology, md *MeshDNSSpec, selfIP string) map[str
 	if len(topo.DomainRoutes) > 0 {
 		routes := make([]map[string]any, 0, len(topo.DomainRoutes))
 		for _, dr := range topo.DomainRoutes {
-			rm := map[string]any{
-				"pattern": dr.Pattern,
+			rm := make(map[string]any)
+			if dr.Pattern != "" {
+				rm["pattern"] = dr.Pattern
+			}
+			if dr.DomainSet != "" {
+				rm["domain_set"] = dr.DomainSet
+			}
+			if dr.PatternsFile != "" {
+				rm["patterns_file"] = dr.PatternsFile
+			}
+			if dr.MatchSubdomains {
+				rm["match_subdomains"] = true
 			}
 			if dr.Action != "" {
 				rm["action"] = dr.Action
@@ -2416,6 +2442,9 @@ func buildNodeBundle(
 		dnsHosts[fqdn] = canonicalIPString(active.VPNIP)
 	}
 
+	binaryTarget := compileBinaryTarget(topo, rn)
+	runtimePolicy := compileRuntimePolicy(topo, rn, selfIP)
+
 	return &SignedConfigBundle{
 		Rev:       topo.Rev,
 		NetworkID: topo.Network.Name,
@@ -2443,6 +2472,8 @@ func buildNodeBundle(
 			Timers:         mergeTimersConfig(nil, rn.Timers),
 			FullConfigYAML: fullYAML,
 		},
+		BinaryTarget:  binaryTarget,
+		RuntimePolicy: runtimePolicy,
 	}
 }
 
@@ -3468,4 +3499,119 @@ func deepMergeMap(dst, src map[string]any) {
 		}
 		dst[k] = deepCloneValue(sv)
 	}
+}
+
+func compileBinaryTarget(topo *Topology, rn *resolvedNode) *BinaryTarget {
+	if topo == nil || rn == nil || rn.BinaryChannel == "" {
+		return nil
+	}
+	rel, ok := topo.Network.BinaryReleases[rn.BinaryChannel]
+	if !ok {
+		return nil
+	}
+	plat := strings.ToLower(strings.TrimSpace(rn.Platform))
+	osName, archName, ok := strings.Cut(plat, "/")
+	if !ok || osName == "" || archName == "" {
+		return nil
+	}
+	var sha string
+	if s, found := rel.SHA256ByPlatform[plat]; found {
+		sha = s
+	} else {
+		for k, v := range rel.SHA256ByPlatform {
+			if strings.ToLower(strings.TrimSpace(k)) == plat {
+				sha = v
+				break
+			}
+		}
+	}
+	sha = strings.ToLower(strings.TrimSpace(sha))
+	ver := strings.TrimSpace(rel.Version)
+	if ver == "" || sha == "" {
+		return nil
+	}
+	return &BinaryTarget{
+		Version:        ver,
+		SHA256:         sha,
+		URL:            fmt.Sprintf("/api/cp/sync/bin/%s/%s", osName, archName),
+		AllowDowngrade: rel.AllowDowngrade,
+	}
+}
+
+func compileRuntimePolicy(topo *Topology, rn *resolvedNode, selfIP string) *RuntimePolicy {
+	if rn == nil || rn.RuntimePolicy == nil {
+		return nil
+	}
+	out := mergeRuntimePolicy(nil, rn.RuntimePolicy)
+	if out.PolicyRev == 0 && topo != nil && topo.Rev > 0 {
+		out.PolicyRev = topo.Rev
+	}
+	if len(out.Exits) > 0 && topo != nil {
+		out.Exits = resolveExitRefs(topo, out.Exits, selfIP)
+	}
+	if len(out.BlockedExits) > 0 && topo != nil {
+		out.BlockedExits = resolveExitRefs(topo, out.BlockedExits, selfIP)
+	}
+	return out
+}
+
+func mergeRuntimePolicy(base, over *RuntimePolicy) *RuntimePolicy {
+	if base == nil && over == nil {
+		return nil
+	}
+	out := &RuntimePolicy{}
+	if base != nil {
+		*out = *base
+		out.Exits = slices.Clone(base.Exits)
+		out.BlockedExits = mergeUniqueTrimmedStrings(nil, base.BlockedExits)
+		out.DNSServers = slices.Clone(base.DNSServers)
+		out.BypassCIDRs = slices.Clone(base.BypassCIDRs)
+		out.AlwaysOnDefault = cloneBoolPtr(base.AlwaysOnDefault)
+		out.KillswitchDefault = cloneBoolPtr(base.KillswitchDefault)
+		out.BlockIPv6Default = cloneBoolPtr(base.BlockIPv6Default)
+		out.ManageDNSDefault = cloneBoolPtr(base.ManageDNSDefault)
+		out.EnforcedFields = slices.Clone(base.EnforcedFields)
+	}
+	if over != nil {
+		if over.PolicyRev > 0 {
+			out.PolicyRev = over.PolicyRev
+		}
+		if over.DefaultAction != "" {
+			out.DefaultAction = strings.TrimSpace(over.DefaultAction)
+		}
+		if len(over.Exits) > 0 {
+			out.Exits = slices.Clone(over.Exits)
+		}
+		if len(over.BlockedExits) > 0 {
+			out.BlockedExits = mergeUniqueTrimmedStrings(out.BlockedExits, over.BlockedExits)
+		}
+		if len(over.DNSServers) > 0 {
+			out.DNSServers = slices.Clone(over.DNSServers)
+		}
+		if len(over.BypassCIDRs) > 0 {
+			out.BypassCIDRs = slices.Clone(over.BypassCIDRs)
+		}
+		if over.AlwaysOnDefault != nil {
+			out.AlwaysOnDefault = cloneBoolPtr(over.AlwaysOnDefault)
+		}
+		if over.KillswitchDefault != nil {
+			out.KillswitchDefault = cloneBoolPtr(over.KillswitchDefault)
+		}
+		if over.BlockIPv6Default != nil {
+			out.BlockIPv6Default = cloneBoolPtr(over.BlockIPv6Default)
+		}
+		if over.ManageDNSDefault != nil {
+			out.ManageDNSDefault = cloneBoolPtr(over.ManageDNSDefault)
+		}
+		if over.RoutingProfile != "" {
+			out.RoutingProfile = strings.TrimSpace(over.RoutingProfile)
+		}
+		if len(over.EnforcedFields) > 0 {
+			out.EnforcedFields = slices.Clone(over.EnforcedFields)
+		}
+		if over.ForceApply {
+			out.ForceApply = true
+		}
+	}
+	return out
 }

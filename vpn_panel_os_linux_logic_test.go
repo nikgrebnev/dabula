@@ -1130,3 +1130,140 @@ func TestLinuxVpnOS_Recover(t *testing.T) {
 		assert.False(t, linuxFileExists(d.statePath()))
 	})
 }
+
+func TestLinuxVpnOS_DirectDNSUpstreamsAndSyncDirectDynamic(t *testing.T) {
+	t.Run("DirectDNSUpstreams rule ordering and IPv6 filtering", func(t *testing.T) {
+		script, err := generateLinuxNFTRuleset(linuxNFTConfig{
+			TunDev:        "nebula0",
+			Killswitch:    true,
+			BlockIPv6:     false,
+			DefaultAction: "exit",
+			UnderlayGW:    netip.MustParseAddr("192.168.0.1"),
+			PeerCIDRs:     []netip.Prefix{netip.MustParsePrefix("198.51.100.10/32")},
+			ViaStaticNets: []netip.Prefix{netip.MustParsePrefix("1.1.1.1/32")},
+			DirectDNSUpstreams: []netip.Addr{
+				netip.MustParseAddr("8.8.8.8"),
+				netip.MustParseAddr("1.1.1.1"),
+				netip.MustParseAddr("127.0.0.1"),
+				netip.MustParseAddr("0.0.0.0"),
+				netip.MustParseAddr("2606:4700:4700::1111"),
+				netip.MustParseAddr("1.1.1.1"),
+			},
+		})
+		require.NoError(t, err)
+		v4Rule := `oifname != "nebula0" ip daddr { 1.1.1.1, 8.8.8.8 } meta l4proto { udp, tcp } th dport 53 meta skuid 0 accept`
+		v6Rule := `oifname != "nebula0" ip6 daddr { 2606:4700:4700::1111 } meta l4proto { udp, tcp } th dport 53 meta skuid 0 accept`
+		assert.Contains(t, script, v4Rule)
+		assert.Contains(t, script, v6Rule)
+		assert.Less(t, strings.Index(script, "@peers_v4 accept"), strings.Index(script, v4Rule))
+		assert.Less(t, strings.Index(script, v4Rule), strings.Index(script, "@via_static_v4 drop"))
+
+		// BlockIPv6=true omits IPv6 direct DNS rule.
+		scriptV4Only, err := generateLinuxNFTRuleset(linuxNFTConfig{
+			TunDev:             "nebula0",
+			Killswitch:         true,
+			BlockIPv6:          true,
+			DefaultAction:      "direct",
+			UnderlayGW:         netip.MustParseAddr("192.168.0.1"),
+			DirectDNSUpstreams: []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("2606:4700:4700::1111")},
+		})
+		require.NoError(t, err)
+		assert.Contains(t, scriptV4Only, `oifname != "nebula0" ip daddr { 1.1.1.1 } meta l4proto { udp, tcp } th dport 53 meta skuid 0 accept`)
+		assert.NotContains(t, scriptV4Only, "2606:4700:4700::1111")
+	})
+
+	t.Run("SyncDirectDynamic add, no-op skip, remove conntrack, empty flush, /0 reject, error retry", func(t *testing.T) {
+		b := newMockLinuxOSBackend()
+		d := newTestLinuxDriver(t, b)
+
+		// Inactive driver is a no-op.
+		require.NoError(t, d.SyncDirectDynamic([]netip.Prefix{netip.MustParsePrefix("203.0.113.5/32")}))
+		assert.Empty(t, b.nftScripts)
+
+		req := vpnOSApplyRequest{
+			TunDev:             "nebula0",
+			DefaultViaTunnel:   true,
+			Killswitch:         true,
+			ManageDNS:          true,
+			DNSServers:         []netip.Addr{netip.MustParseAddr("10.0.0.1")},
+			DirectDNSUpstreams: []netip.Addr{netip.MustParseAddr("1.1.1.1")},
+		}
+		pol := vpnOSRoutePolicy{
+			DefaultAction: "exit",
+		}
+		require.NoError(t, d.ApplyWithPolicy(req, pol))
+		require.Len(t, b.nftScripts, 1)
+		assert.Contains(t, b.lastNFTScript, `oifname != "nebula0" ip daddr { 1.1.1.1 } meta l4proto { udp, tcp } th dport 53 meta skuid 0 accept`)
+
+		// Empty sync when already empty is a no-op.
+		require.NoError(t, d.SyncDirectDynamic(nil))
+		assert.Len(t, b.nftScripts, 1)
+
+		// /0 prefix is rejected without touching nft.
+		require.Error(t, d.SyncDirectDynamic([]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}))
+		assert.Len(t, b.nftScripts, 1)
+
+		// Add dynamic prefixes (with unmasked/dup/v6 while BlockIPv6=false).
+		b.conntrackFlushes = 0
+		b.conntrackDeleted = nil
+		b.ops = nil
+		require.NoError(t, d.SyncDirectDynamic([]netip.Prefix{
+			netip.MustParsePrefix("203.0.113.9/24"),
+			netip.MustParsePrefix("203.0.113.0/24"),
+			netip.MustParsePrefix("198.51.100.7/32"),
+		}))
+		require.Len(t, b.nftScripts, 2)
+		assert.Contains(t, b.lastNFTScript, "set direct_dyn_v4")
+		assert.Contains(t, b.lastNFTScript, "203.0.113.0/24")
+		assert.Contains(t, b.lastNFTScript, "198.51.100.7")
+		assert.Contains(t, b.lastNFTScript, `oifname != "nebula0" ip daddr { 1.1.1.1 }`)
+		assert.Equal(t, []string{"ApplyNFT"}, b.ops, "SyncDirectDynamic must not touch routes or DNS")
+		assert.Equal(t, 0, b.conntrackFlushes)
+
+		// Identical normalized set is skipped as no-op.
+		require.NoError(t, d.SyncDirectDynamic([]netip.Prefix{
+			netip.MustParsePrefix("198.51.100.7/32"),
+			netip.MustParsePrefix("203.0.113.42/24"),
+		}))
+		assert.Len(t, b.nftScripts, 2)
+
+		// Remove 198.51.100.7/32 -> targeted conntrack delete.
+		require.NoError(t, d.SyncDirectDynamic([]netip.Prefix{
+			netip.MustParsePrefix("203.0.113.0/24"),
+		}))
+		require.Len(t, b.nftScripts, 3)
+		assert.NotContains(t, b.lastNFTScript, "198.51.100.7")
+		assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("198.51.100.7/32")}, b.conntrackDeleted)
+
+		// Error during ApplyNFT must NOT advance lastDirectDynamic; retry must run and succeed.
+		b.conntrackDeleted = nil
+		b.applyNFTErr = errors.New("nft failed")
+		err := d.SyncDirectDynamic([]netip.Prefix{
+			netip.MustParsePrefix("203.0.113.0/24"),
+			netip.MustParsePrefix("192.0.2.55/32"),
+		})
+		require.Error(t, err)
+		assert.Len(t, b.nftScripts, 3)
+
+		b.applyNFTErr = nil
+		require.NoError(t, d.SyncDirectDynamic([]netip.Prefix{
+			netip.MustParsePrefix("203.0.113.0/24"),
+			netip.MustParsePrefix("192.0.2.55/32"),
+		}))
+		require.Len(t, b.nftScripts, 4)
+		assert.Contains(t, b.lastNFTScript, "192.0.2.55")
+
+		// Empty flush removes direct_dyn_v4 and kills remaining dynamic conntrack states; second flush is a no-op.
+		b.conntrackDeleted = nil
+		require.NoError(t, d.SyncDirectDynamic(nil))
+		require.Len(t, b.nftScripts, 5)
+		assert.NotContains(t, b.lastNFTScript, "set direct_dyn_v4")
+		assert.Equal(t, []netip.Prefix{
+			netip.MustParsePrefix("192.0.2.55/32"),
+			netip.MustParsePrefix("203.0.113.0/24"),
+		}, b.conntrackDeleted)
+
+		require.NoError(t, d.SyncDirectDynamic(nil))
+		assert.Len(t, b.nftScripts, 5)
+	})
+}

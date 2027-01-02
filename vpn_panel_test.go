@@ -20,6 +20,7 @@ import (
 	"unicode"
 
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/controlplane"
 	"github.com/slackhq/nebula/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1872,4 +1873,409 @@ mesh_dns:
 	require.Len(t, drv.applyCalls, 3)
 	assert.True(t, drv.applyCalls[2].ManageDNS)
 	assert.Equal(t, []string{"127.0.0.1"}, drv.Status().AppliedDNS)
+}
+
+type mockPolicyVpnOSDriver struct {
+	*mockVpnOSDriver
+	policyMu    sync.Mutex
+	policyCalls []vpnOSRoutePolicy
+}
+
+func (m *mockPolicyVpnOSDriver) ApplyWithPolicy(req vpnOSApplyRequest, policy vpnOSRoutePolicy) error {
+	if err := m.Apply(req); err != nil {
+		return err
+	}
+	m.policyMu.Lock()
+	m.policyCalls = append(m.policyCalls, policy.clone())
+	m.policyMu.Unlock()
+	return nil
+}
+
+func TestVpnPanel_ApplyRuntimePolicy_IdempotencyAndRevBump(t *testing.T) {
+	drv := newMockVpnOSDriver()
+	p, _ := newTestVpnPanel(t, drv)
+	p.Start()
+	defer func() { _ = p.Close() }()
+
+	require.NoError(t, p.ApplyRuntimePolicy(nil))
+
+	err := p.ApplyRuntimePolicy(&controlplane.RuntimePolicy{
+		PolicyRev:         5,
+		DefaultAction:     "exit",
+		Exits:             []string{"10.42.0.10", "10.42.0.11"},
+		DNSServers:        []string{"9.9.9.9"},
+		BypassCIDRs:       []string{"10.55.0.0/16"},
+		AlwaysOnDefault:   ptrBool(true),
+		KillswitchDefault: ptrBool(true),
+		BlockIPv6Default:  ptrBool(true),
+		ManageDNSDefault:  ptrBool(true),
+		RoutingProfile:    "corp-exit",
+	})
+	require.NoError(t, err)
+
+	drv.mu.Lock()
+	require.Len(t, drv.applyCalls, 1)
+	drv.mu.Unlock()
+
+	rev, vpnEnabled, activeExit, defAction, ks := p.RuntimeTelemetry()
+	assert.Equal(t, uint64(5), rev)
+	assert.True(t, vpnEnabled)
+	assert.Equal(t, "10.42.0.10", activeExit)
+	assert.Equal(t, "exit", defAction)
+	assert.True(t, ks)
+
+	h := p.handler()
+	req := httptest.NewRequest(http.MethodGet, "http://"+p.BoundAddr()+"/api/state", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var stateResp vpnPanelState
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &stateResp))
+	assert.Equal(t, uint64(5), stateResp.PolicyRev)
+	assert.Equal(t, "corp-exit", stateResp.RoutingProfile)
+
+	ds, found, err := loadVpnPanelDesiredState(p.cfg.StateDir)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, uint64(5), ds.BasePolicyRev)
+	assert.Equal(t, "corp-exit", ds.RoutingProfile)
+
+	require.NoError(t, p.ApplyRuntimePolicy(&controlplane.RuntimePolicy{
+		PolicyRev:      5,
+		RoutingProfile: "ignored-same-rev",
+	}))
+	require.NoError(t, p.ApplyRuntimePolicy(&controlplane.RuntimePolicy{
+		PolicyRev:      4,
+		RoutingProfile: "ignored-older-rev",
+	}))
+	drv.mu.Lock()
+	assert.Len(t, drv.applyCalls, 1)
+	drv.mu.Unlock()
+	assert.Equal(t, "corp-exit", p.State().RoutingProfile)
+
+	require.NoError(t, p.ApplyRuntimePolicy(&controlplane.RuntimePolicy{
+		PolicyRev:      5,
+		RoutingProfile: "forced-profile",
+		ForceApply:     true,
+	}))
+	drv.mu.Lock()
+	assert.Len(t, drv.applyCalls, 2)
+	drv.mu.Unlock()
+	assert.Equal(t, "forced-profile", p.State().RoutingProfile)
+}
+
+func TestVpnPanel_ApplyRuntimePolicy_PreserveUserPauseVsEnforce(t *testing.T) {
+	drv := newMockVpnOSDriver()
+	p, _ := newTestVpnPanel(t, drv)
+	p.Start()
+	defer func() { _ = p.Close() }()
+
+	require.NoError(t, p.ApplyRuntimePolicy(&controlplane.RuntimePolicy{
+		PolicyRev:         1,
+		DefaultAction:     "exit",
+		Exits:             []string{"10.42.0.10"},
+		AlwaysOnDefault:   ptrBool(true),
+		KillswitchDefault: ptrBool(true),
+		BlockIPv6Default:  ptrBool(true),
+		ManageDNSDefault:  ptrBool(true),
+		RoutingProfile:    "default",
+	}))
+	assert.True(t, p.State().AlwaysOn)
+	assert.True(t, p.State().Killswitch)
+
+	_, err := p.DisableVpn(false)
+	require.NoError(t, err)
+	assert.False(t, p.State().AlwaysOn)
+	assert.False(t, p.State().Killswitch)
+	assert.Equal(t, "drop", p.State().ExitClient.DefaultAction)
+
+	require.NoError(t, p.ApplyRuntimePolicy(&controlplane.RuntimePolicy{
+		PolicyRev:         2,
+		DefaultAction:     "exit",
+		Exits:             []string{"10.42.0.10", "10.42.0.11"},
+		BypassCIDRs:       []string{"10.77.0.0/16"},
+		AlwaysOnDefault:   ptrBool(true),
+		KillswitchDefault: ptrBool(true),
+		BlockIPv6Default:  ptrBool(true),
+		ManageDNSDefault:  ptrBool(true),
+		RoutingProfile:    "travel",
+	}))
+	st := p.State()
+	assert.False(t, st.AlwaysOn, "non-enforced policy rev bump must preserve user's alwaysOn=false")
+	assert.False(t, st.Killswitch, "non-enforced policy rev bump must preserve user's killswitch=false")
+	assert.False(t, st.BlockIPv6)
+	assert.False(t, st.ManageDNS)
+	assert.Equal(t, "drop", st.ExitClient.DefaultAction, "non-enforced policy rev bump must preserve user's paused default_action")
+	assert.Equal(t, []string{"10.42.0.10", "10.42.0.11"}, st.ExitClient.Exits)
+	assert.Equal(t, []string{"10.77.0.0/16"}, st.BypassCIDRs)
+	assert.Equal(t, uint64(2), st.PolicyRev)
+	assert.Equal(t, "travel", st.RoutingProfile)
+
+	require.NoError(t, p.ApplyRuntimePolicy(&controlplane.RuntimePolicy{
+		PolicyRev:         3,
+		DefaultAction:     "exit",
+		AlwaysOnDefault:   ptrBool(true),
+		KillswitchDefault: ptrBool(true),
+		EnforcedFields:    []string{"ALWAYS_ON", "killswitch", "default_action"},
+	}))
+	st = p.State()
+	assert.True(t, st.AlwaysOn)
+	assert.True(t, st.Killswitch)
+	assert.False(t, st.BlockIPv6, "unenforced block_ipv6 remains user value")
+	assert.False(t, st.ManageDNS, "unenforced manage_dns remains user value")
+	assert.Equal(t, "exit", st.ExitClient.DefaultAction)
+
+	require.NoError(t, p.ApplyRuntimePolicy(&controlplane.RuntimePolicy{
+		PolicyRev:        4,
+		BlockIPv6Default: ptrBool(true),
+		ManageDNSDefault: ptrBool(true),
+		ForceApply:       true,
+	}))
+	st = p.State()
+	assert.True(t, st.BlockIPv6)
+	assert.True(t, st.ManageDNS)
+}
+
+func TestVpnPanel_ApplyRuntimePolicy_StaleDesiredAndManualExit(t *testing.T) {
+	drv := newMockVpnOSDriver()
+	p, _ := newTestVpnPanel(t, drv)
+
+	require.NoError(t, saveVpnPanelDesiredState(p.cfg.StateDir, vpnPanelDesiredState{
+		BasePolicyRev:  1,
+		RoutingProfile: "legacy",
+		AlwaysOn:       true,
+		DefaultEnabled: true,
+		DefaultAction:  "exit",
+		Exits:          []string{"10.42.0.10", "10.42.0.11"},
+		DNSServers:     []string{"1.1.1.1"},
+		BypassCIDRs:    []string{"192.168.0.0/24"},
+		SplitRoutes:    []ExitSplitRoute{},
+	}))
+
+	p.Start()
+	defer func() { _ = p.Close() }()
+
+	rev, vpnEnabled, _, _, _ := p.RuntimeTelemetry()
+	assert.Equal(t, uint64(1), rev)
+	assert.True(t, vpnEnabled)
+
+	_, err := p.SelectExit(netip.MustParseAddr("10.42.0.11"))
+	require.NoError(t, err)
+	assert.Equal(t, "10.42.0.11", p.State().ExitClient.ManualExit)
+
+	require.NoError(t, p.ApplyRuntimePolicy(&controlplane.RuntimePolicy{
+		PolicyRev:      2,
+		Exits:          []string{"10.42.0.10", "10.42.0.11"},
+		DNSServers:     []string{"8.8.8.8"},
+		BypassCIDRs:    []string{"10.200.0.0/16"},
+		RoutingProfile: "prod-v2",
+	}))
+	st := p.State()
+	assert.Equal(t, uint64(2), st.PolicyRev)
+	assert.Equal(t, "prod-v2", st.RoutingProfile)
+	assert.Equal(t, []string{"8.8.8.8"}, st.DNSServers)
+	assert.Equal(t, []string{"10.200.0.0/16"}, st.BypassCIDRs)
+	assert.Equal(t, "10.42.0.11", st.ExitClient.ManualExit)
+	assert.Equal(t, "10.42.0.11", st.ExitClient.ActiveExit)
+
+	ds, found, err := loadVpnPanelDesiredState(p.cfg.StateDir)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, uint64(2), ds.BasePolicyRev)
+	assert.Equal(t, "prod-v2", ds.RoutingProfile)
+	assert.Equal(t, []string{"10.200.0.0/16"}, ds.BypassCIDRs)
+
+	require.NoError(t, p.ApplyRuntimePolicy(&controlplane.RuntimePolicy{
+		PolicyRev:    3,
+		BlockedExits: []string{"10.42.0.11"},
+	}))
+	st = p.State()
+	assert.Empty(t, st.ExitClient.ManualExit)
+	assert.Equal(t, "10.42.0.10", st.ExitClient.ActiveExit)
+
+	_, err = p.SelectExit(netip.MustParseAddr("10.42.0.10"))
+	require.NoError(t, err)
+	require.Equal(t, "10.42.0.10", p.State().ExitClient.ManualExit)
+	require.NoError(t, p.ApplyRuntimePolicy(&controlplane.RuntimePolicy{
+		PolicyRev: 4,
+		Exits:     []string{"10.42.0.12"},
+	}))
+	st = p.State()
+	assert.Empty(t, st.ExitClient.ManualExit)
+	assert.Equal(t, "10.42.0.12", st.ExitClient.ActiveExit)
+
+	_, err = p.SelectExit(netip.MustParseAddr("10.42.0.12"))
+	require.NoError(t, err)
+	require.Equal(t, "10.42.0.12", p.State().ExitClient.ManualExit)
+	require.NoError(t, p.ApplyRuntimePolicy(&controlplane.RuntimePolicy{
+		PolicyRev:  5,
+		Exits:      []string{"10.42.0.10", "10.42.0.12"},
+		ForceApply: true,
+	}))
+	st = p.State()
+	assert.Empty(t, st.ExitClient.ManualExit)
+	assert.Equal(t, "10.42.0.10", st.ExitClient.ActiveExit)
+}
+
+func TestVpnPanel_ReloadConfigRefreshesOSAndPF(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString(`
+vpn_panel:
+  enabled: true
+  always_on: true
+  listen: 127.0.0.1:0
+  dns:
+    - 1.1.1.1
+  bypass_cidrs:
+    - 192.168.0.0/24
+mesh_dns:
+  enabled: true
+  direct_upstreams:
+    - 9.9.9.9:53
+`))
+
+	exit1 := netip.MustParseAddr("10.42.0.10")
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultEnabled: true,
+			Exits:          []netip.Addr{exit1},
+		},
+		Logger: l,
+	})
+	require.NoError(t, err)
+	defer func() { _ = ec.Close() }()
+
+	dynPfx := netip.MustParsePrefix("198.51.100.77/32")
+	ec.UpsertDynamicSplitRoutes([]DynamicSplitRouteEntry{
+		{Prefix: dynPfx, Route: ExitSplitRoute{CIDR: dynPfx, Direct: true}, TTL: 60 * time.Second, Domain: "example.com"},
+	})
+
+	ctrl := &Control{
+		f: &Interface{
+			exitClient:    ec,
+			myVpnAddrs:    []netip.Addr{netip.MustParseAddr("10.42.0.99")},
+			myVpnNetworks: []netip.Prefix{netip.MustParsePrefix("10.42.0.0/24")},
+			l:             l,
+		},
+		l: l,
+	}
+	cfg, err := parseVpnPanelConfig(c)
+	require.NoError(t, err)
+	cfg.StateDir = t.TempDir()
+
+	drv := &mockPolicyVpnOSDriver{mockVpnOSDriver: newMockVpnOSDriver()}
+	p, err := newVpnPanelFromConfig(context.Background(), l, c, ctrl, cfg, drv)
+	require.NoError(t, err)
+	p.Start()
+	defer func() { _ = p.Close() }()
+
+	_, err = p.ApplyUpdate(vpnPanelUpdateRequest{
+		DefaultEnabled: ptrBool(true),
+		AlwaysOn:       ptrBool(true),
+		Killswitch:     ptrBool(true),
+		ManageDNS:      ptrBool(true),
+	})
+	require.NoError(t, err)
+
+	drv.mu.Lock()
+	initialApplyCount := len(drv.applyCalls)
+	drv.mu.Unlock()
+	require.GreaterOrEqual(t, initialApplyCount, 1)
+
+	res := c.ReloadConfigString(`
+vpn_panel:
+  enabled: true
+  always_on: true
+  listen: 127.0.0.1:0
+  dns:
+    - 8.8.4.4
+  bypass_cidrs:
+    - 10.88.0.0/16
+mesh_dns:
+  enabled: true
+  direct_upstreams:
+    - 77.88.8.8:53
+`)
+	require.NoError(t, res.Err)
+	require.False(t, res.Failed)
+
+	drv.mu.Lock()
+	require.Len(t, drv.applyCalls, initialApplyCount+1)
+	lastReq := drv.applyCalls[len(drv.applyCalls)-1]
+	drv.mu.Unlock()
+
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("8.8.4.4")}, lastReq.DNSServers)
+	assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("10.88.0.0/16")}, lastReq.BypassCIDRs)
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("77.88.8.8")}, lastReq.DirectDNSUpstreams)
+
+	drv.policyMu.Lock()
+	require.NotEmpty(t, drv.policyCalls)
+	lastPolicy := drv.policyCalls[len(drv.policyCalls)-1]
+	drv.policyMu.Unlock()
+	assert.Contains(t, lastPolicy.DirectDynamicNets, dynPfx)
+
+	res = c.ReloadConfigString(`
+vpn_panel:
+  enabled: true
+  always_on: true
+  listen: 127.0.0.1:0
+  dns:
+    - 8.8.4.4
+  bypass_cidrs:
+    - 10.88.0.0/16
+mesh_dns:
+  enabled: true
+  direct_upstreams:
+    - 1.0.0.1:53
+`)
+	require.NoError(t, res.Err)
+	require.False(t, res.Failed)
+
+	drv.mu.Lock()
+	require.Len(t, drv.applyCalls, initialApplyCount+2)
+	lastReq = drv.applyCalls[len(drv.applyCalls)-1]
+	drv.mu.Unlock()
+	assert.Equal(t, []netip.Addr{netip.MustParseAddr("1.0.0.1")}, lastReq.DirectDNSUpstreams)
+}
+
+func TestVpnPanel_ApplyRuntimePolicy_RollbackDisableAlwaysOnOnPersistFailure(t *testing.T) {
+	drv := newMockVpnOSDriver()
+	p, _ := newTestVpnPanel(t, drv)
+	p.Start()
+	defer func() { _ = p.Close() }()
+
+	require.NoError(t, p.ApplyRuntimePolicy(&controlplane.RuntimePolicy{
+		PolicyRev:         1,
+		DefaultAction:     "exit",
+		Exits:             []string{"10.42.0.10"},
+		AlwaysOnDefault:   ptrBool(true),
+		KillswitchDefault: ptrBool(true),
+	}))
+	assert.True(t, p.State().AlwaysOn)
+
+	// Point StateDir at a regular file so persistDesiredStateLocked fails when disabling AlwaysOn.
+	badStateDir := filepath.Join(t.TempDir(), "not-a-dir")
+	require.NoError(t, os.WriteFile(badStateDir, []byte("x"), 0o600))
+	p.mu.Lock()
+	origStateDir := p.cfg.StateDir
+	p.cfg.StateDir = badStateDir
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.cfg.StateDir = origStateDir
+		p.mu.Unlock()
+	}()
+
+	err := p.ApplyRuntimePolicy(&controlplane.RuntimePolicy{
+		PolicyRev:         2,
+		DefaultAction:     "drop",
+		AlwaysOnDefault:   ptrBool(false),
+		KillswitchDefault: ptrBool(false),
+		EnforcedFields:    []string{"always_on", "killswitch", "default_action"},
+	})
+	require.Error(t, err)
+	assert.True(t, p.State().AlwaysOn, "prevAlwaysOn must roll back to true when persistDesiredStateLocked fails")
+	assert.True(t, p.State().Killswitch)
+	assert.Equal(t, "exit", p.State().ExitClient.DefaultAction)
 }

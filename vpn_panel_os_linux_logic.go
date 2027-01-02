@@ -89,18 +89,19 @@ type linuxOSBackend interface {
 // linuxNFTConfig carries the pure inputs needed to render an atomic nftables
 // ruleset for table inet nebula_vpn_panel.
 type linuxNFTConfig struct {
-	TunDev            string
-	Killswitch        bool
-	BlockIPv6         bool
-	DefaultAction     string
-	PendingSync       bool
-	UnderlayGW        netip.Addr
-	BypassCIDRs       []netip.Prefix
-	PeerCIDRs         []netip.Prefix
-	DirectNets        []netip.Prefix
-	ViaStaticNets     []netip.Prefix
-	ViaNets           []netip.Prefix
-	DirectDynamicNets []netip.Prefix
+	TunDev             string
+	Killswitch         bool
+	BlockIPv6          bool
+	DefaultAction      string
+	PendingSync        bool
+	UnderlayGW         netip.Addr
+	BypassCIDRs        []netip.Prefix
+	PeerCIDRs          []netip.Prefix
+	DirectNets         []netip.Prefix
+	ViaStaticNets      []netip.Prefix
+	ViaNets            []netip.Prefix
+	DirectDynamicNets  []netip.Prefix
+	DirectDNSUpstreams []netip.Addr
 }
 
 type linuxPersistedState struct {
@@ -161,11 +162,13 @@ type linuxVpnOSDriver struct {
 	state             linuxPersistedState
 	lastError         string
 
-	hasLastNFTPolicy  bool
-	lastDefaultAction string
-	lastPendingSync   bool
-	lastDirectAllowed *bart.Lite
-	lastViaBlocked    *bart.Lite
+	hasLastNFTPolicy     bool
+	hasLastDirectDynamic bool
+	lastDirectDynamic    []netip.Prefix
+	lastDefaultAction    string
+	lastPendingSync      bool
+	lastDirectAllowed    *bart.Lite
+	lastViaBlocked       *bart.Lite
 }
 
 func newLinuxVpnOSDriverWithBackend(l *slog.Logger, stateDir string, backend linuxOSBackend) *linuxVpnOSDriver {
@@ -183,8 +186,9 @@ func newLinuxVpnOSDriverWithBackend(l *slog.Logger, stateDir string, backend lin
 }
 
 var (
-	_ vpnOSDriver            = (*linuxVpnOSDriver)(nil)
-	_ vpnOSRoutePolicyDriver = (*linuxVpnOSDriver)(nil)
+	_ vpnOSDriver              = (*linuxVpnOSDriver)(nil)
+	_ vpnOSRoutePolicyDriver   = (*linuxVpnOSDriver)(nil)
+	_ vpnOSDirectDynamicSyncer = (*linuxVpnOSDriver)(nil)
 )
 
 func (d *linuxVpnOSDriver) Capabilities() vpnOSCapabilities {
@@ -196,8 +200,12 @@ func (d *linuxVpnOSDriver) Capabilities() vpnOSCapabilities {
 	}
 }
 
-func (d *linuxVpnOSDriver) statePath() string   { return filepath.Join(d.stateDir, linuxVpnPanelStateName) }
-func (d *linuxVpnOSDriver) pfTokenPath() string { return filepath.Join(d.stateDir, linuxVpnPanelPFTokenName) }
+func (d *linuxVpnOSDriver) statePath() string {
+	return filepath.Join(d.stateDir, linuxVpnPanelStateName)
+}
+func (d *linuxVpnOSDriver) pfTokenPath() string {
+	return filepath.Join(d.stateDir, linuxVpnPanelPFTokenName)
+}
 func (d *linuxVpnOSDriver) resolvBackupPath() string {
 	return filepath.Join(d.stateDir, linuxVpnPanelResolvBackupName)
 }
@@ -468,18 +476,19 @@ func (d *linuxVpnOSDriver) applyFirewallLocked(req vpnOSApplyRequest, policy vpn
 	pendingSync := policy.PendingSync || policy.DirectSuppressed
 
 	nftCfg := linuxNFTConfig{
-		TunDev:            req.TunDev,
-		Killswitch:        req.Killswitch,
-		BlockIPv6:         req.BlockIPv6,
-		DefaultAction:     policy.DefaultAction,
-		PendingSync:       pendingSync,
-		UnderlayGW:        origGW,
-		BypassCIDRs:       bypassAll,
-		PeerCIDRs:         req.UnderlayPeers,
-		DirectNets:        directNets,
-		ViaStaticNets:     viaStaticNets,
-		ViaNets:           viaNets,
-		DirectDynamicNets: directDynamic,
+		TunDev:             req.TunDev,
+		Killswitch:         req.Killswitch,
+		BlockIPv6:          req.BlockIPv6,
+		DefaultAction:      policy.DefaultAction,
+		PendingSync:        pendingSync,
+		UnderlayGW:         origGW,
+		BypassCIDRs:        bypassAll,
+		PeerCIDRs:          req.UnderlayPeers,
+		DirectNets:         directNets,
+		ViaStaticNets:      viaStaticNets,
+		ViaNets:            viaNets,
+		DirectDynamicNets:  directDynamic,
+		DirectDNSUpstreams: slices.Clone(req.DirectDNSUpstreams),
 	}
 
 	script, err := generateLinuxNFTRuleset(nftCfg)
@@ -533,6 +542,13 @@ func (d *linuxVpnOSDriver) applyFirewallLocked(req vpnOSApplyRequest, policy vpn
 	}
 
 	d.hasLastNFTPolicy = req.Killswitch
+	if req.Killswitch {
+		d.hasLastDirectDynamic = len(directDynamic) > 0
+		d.lastDirectDynamic = slices.Clone(directDynamic)
+	} else {
+		d.hasLastDirectDynamic = false
+		d.lastDirectDynamic = nil
+	}
 	d.lastDefaultAction = policy.DefaultAction
 	d.lastPendingSync = pendingSync
 	d.lastDirectAllowed = newDirectAllowed
@@ -541,6 +557,46 @@ func (d *linuxVpnOSDriver) applyFirewallLocked(req vpnOSApplyRequest, policy vpn
 	d.state.NFTActive = true
 	d.state.KillswitchOn = req.Killswitch
 	d.state.IPv6Blocked = req.BlockIPv6
+	return nil
+}
+
+// SyncDirectDynamic synchronously reconciles the dynamic direct nftables set
+// using the cached applied request and policy without touching routes or DNS.
+func (d *linuxVpnOSDriver) SyncDirectDynamic(prefixes []netip.Prefix) error {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if !d.active || !d.state.KillswitchOn || !d.hasLastApplied {
+		return nil
+	}
+	includeV6 := !d.state.IPv6Blocked
+	norm := normalizePrefixes(prefixes, netip.Addr{}, includeV6)
+	if err := rejectZeroPrefixes("direct_dynamic", norm); err != nil {
+		return err
+	}
+	if slices.Equal(d.lastDirectDynamic, norm) && (len(norm) > 0 || !d.hasLastDirectDynamic) {
+		return nil
+	}
+
+	origGW, err := netip.ParseAddr(d.state.OrigGW)
+	if err != nil || !origGW.Is4() {
+		return fmt.Errorf("invalid saved physical gateway %q", d.state.OrigGW)
+	}
+
+	updatedPolicy := d.lastAppliedPolicy.clone()
+	updatedPolicy.DirectDynamicNets = slices.Clone(norm)
+	hadToken := linuxReadPFToken(d.pfTokenPath()) != ""
+
+	if err := d.applyFirewallLocked(d.lastAppliedReq, updatedPolicy, origGW, hadToken); err != nil {
+		d.lastError = err.Error()
+		return err
+	}
+
+	d.lastAppliedPolicy = updatedPolicy
+	d.lastError = ""
 	return nil
 }
 
@@ -570,6 +626,8 @@ func (d *linuxVpnOSDriver) disableFirewallLocked() error {
 	}
 	_ = os.Remove(d.pfTokenPath())
 	d.hasLastNFTPolicy = false
+	d.hasLastDirectDynamic = false
+	d.lastDirectDynamic = nil
 	d.lastDefaultAction = ""
 	d.lastPendingSync = false
 	d.lastDirectAllowed = nil
@@ -1107,6 +1165,15 @@ func generateLinuxNFTRuleset(cfg linuxNFTConfig) (string, error) {
 	}
 	if !cfg.BlockIPv6 && len(peersV6) > 0 {
 		b.WriteString("\t\tip6 daddr @peers_v6 accept\n")
+	}
+
+	// 6b. Root-only DNS pass for mesh_dns direct_upstreams over physical NIC.
+	directDNSv4, directDNSv6 := normalizePFDirectDNSUpstreams(cfg.DirectDNSUpstreams, !cfg.BlockIPv6)
+	if len(directDNSv4) > 0 {
+		fmt.Fprintf(&b, "\t\toifname != %q ip daddr { %s } meta l4proto { udp, tcp } th dport 53 meta skuid 0 accept\n", cfg.TunDev, joinAddrStrings(directDNSv4))
+	}
+	if !cfg.BlockIPv6 && len(directDNSv6) > 0 {
+		fmt.Fprintf(&b, "\t\toifname != %q ip6 daddr { %s } meta l4proto { udp, tcp } th dport 53 meta skuid 0 accept\n", cfg.TunDev, joinAddrStrings(directDNSv6))
 	}
 
 	// 7. Layer 3 static via prefixes + pinned DNS servers (block physical leak).

@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -1047,3 +1049,331 @@ func splitLinesTrimTrailing(s string) []string {
 
 func boolPtr(b bool) *bool { return &b }
 func intPtr(i int) *int    { return &i }
+
+func TestStage3A_ControlPlaneMirrorAndAdminTokenFileConfig(t *testing.T) {
+	dir := t.TempDir()
+	pub, _, err := controlplane.GenerateSigningKeyPair()
+	require.NoError(t, err)
+	pubB64 := controlplane.EncodePublicKey(pub)
+
+	tokenFile := filepath.Join(dir, "admin.token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("  secret-from-file\n"), 0o600))
+
+	topoPath := filepath.Join(dir, "topology.yaml")
+	releasesDir := filepath.Join(dir, "releases")
+	require.NoError(t, os.MkdirAll(releasesDir, 0o700))
+
+	yamlCfg := "" +
+		"control_plane:\n" +
+		"  enabled: true\n" +
+		"  listen: \"127.0.0.1:0\"\n" +
+		"  topology_path: \"" + filepath.ToSlash(topoPath) + "\"\n" +
+		"  signing_key_path: \"\"\n" +
+		"  admin_token_file: \"" + filepath.ToSlash(tokenFile) + "\"\n" +
+		"  role: mirror\n" +
+		"  primary_url: \"http://10.100.0.1:4299/\"\n" +
+		"  peers:\n" +
+		"    - \"http://10.100.0.2:4299/\"\n" +
+		"  trusted_public_keys:\n" +
+		"    - \"" + pubB64 + "\"\n" +
+		"  replica_poll_interval: 25s\n" +
+		"  releases_dir: \"" + filepath.ToSlash(releasesDir) + "\"\n"
+
+	c := config.NewC(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.NoError(t, c.LoadString(yamlCfg))
+
+	cpCfg, err := parseControlPlaneRuntimeConfig(c)
+	require.NoError(t, err)
+	assert.True(t, cpCfg.Enabled)
+	assert.Equal(t, "mirror", cpCfg.Role)
+	assert.Equal(t, "secret-from-file", cpCfg.AdminToken)
+	assert.Equal(t, "http://10.100.0.1:4299", cpCfg.PrimaryURL)
+	assert.Equal(t, []string{"http://10.100.0.2:4299"}, cpCfg.Peers)
+	assert.Equal(t, 25*time.Second, cpCfg.ReplicaPollInterval)
+	require.Len(t, cpCfg.TrustedPublicKeys, 1)
+	assert.Equal(t, pub, cpCfg.TrustedPublicKeys[0])
+
+	srv, err := buildControlPlaneServer(cpCfg, "v3.0.0-test")
+	require.NoError(t, err)
+	require.NotNil(t, srv)
+	require.NoError(t, srv.Close())
+
+	// Bootstrap listen is rejected in mirror mode.
+	cpCfg.BootstrapListen = "127.0.0.1:0"
+	_, err = buildControlPlaneServer(cpCfg, "v3.0.0-test")
+	require.Error(t, err)
+}
+
+func TestStage3A_SyncAgentMultiURLBinaryUpdateAndTelemetry(t *testing.T) {
+	dir := t.TempDir()
+	pub1, priv1, err := controlplane.GenerateSigningKeyPair()
+	require.NoError(t, err)
+	pub2, _, err := controlplane.GenerateSigningKeyPair()
+	require.NoError(t, err)
+
+	fakeBin := filepath.Join(dir, "nebula-bin")
+	require.NoError(t, os.WriteFile(fakeBin, []byte("bin"), 0o755))
+
+	yamlCfg := "" +
+		"sync_agent:\n" +
+		"  enabled: true\n" +
+		"  control_plane_urls:\n" +
+		"    - \"http://10.100.0.1:4299/\"\n" +
+		"    - \"http://10.100.0.2:4299\"\n" +
+		"  control_plane_public_keys:\n" +
+		"    - \"" + controlplane.EncodePublicKey(pub1) + "\"\n" +
+		"    - \"" + controlplane.EncodePublicKey(pub2) + "\"\n" +
+		"  network_id: \"net-3a\"\n" +
+		"  node_id: \"desk-3a\"\n" +
+		"  state_dir: \"" + filepath.ToSlash(dir) + "\"\n" +
+		"  auto_update_binary: true\n" +
+		"  binary_path: \"" + filepath.ToSlash(fakeBin) + "\"\n" +
+		"  auto_renew: true\n"
+
+	c := config.NewC(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.NoError(t, c.LoadString(yamlCfg))
+
+	syncCfg, err := parseSyncAgentRuntimeConfig(c)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"http://10.100.0.1:4299", "http://10.100.0.2:4299"}, syncCfg.ControlPlaneURLs)
+	require.Len(t, syncCfg.ControlPlanePublicKeys, 2)
+	assert.True(t, syncCfg.AutoUpdateBinary)
+	assert.Equal(t, fakeBin, syncCfg.BinaryPath)
+
+	panel, ec := newTestVpnPanel(t, newMockVpnOSDriver())
+	exitIP := netip.MustParseAddr("10.42.0.2")
+	require.NoError(t, ec.Configure(ExitClientUpdate{
+		Exits: &[]netip.Addr{exitIP},
+	}))
+	ifce := &Interface{exitClient: ec, vpnPanel: panel}
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	var ackMu json.RawMessage
+	_ = ackMu
+	var gotAck controlplane.SyncAckRequest
+	var gotBundleReq int
+	cpSrv := http.NewServeMux()
+	cpSrv.HandleFunc("/api/cp/sync/bundle", func(w http.ResponseWriter, r *http.Request) {
+		gotBundleReq++
+		b := &controlplane.SignedConfigBundle{
+			Rev:       1,
+			NetworkID: "net-3a",
+			NodeID:    "desk-3a",
+			IssuedAt:  time.Now().UTC(),
+			Hot: controlplane.HotConfigPatch{
+				Exits: []string{exitIP.String()},
+			},
+			RuntimePolicy: &controlplane.RuntimePolicy{
+				PolicyRev:     7,
+				DefaultAction: "exit",
+				ForceApply:    true,
+			},
+		}
+		require.NoError(t, b.Sign(priv1))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(b)
+	})
+	cpSrv.HandleFunc("/api/cp/sync/ack", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotAck)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "current_rev": gotAck.Rev})
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	httpSrv := &http.Server{Handler: cpSrv}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer func() { _ = httpSrv.Close() }()
+
+	syncCfg.ControlPlaneURLs = []string{"http://" + ln.Addr().String()}
+	agent, renewAgent, httpClient, err := buildSyncAndRenewalAgents(discard, c, ifce, nil, syncCfg, "v3.0.0", &Control{})
+	require.NoError(t, err)
+	require.NotNil(t, agent)
+	require.NotNil(t, renewAgent)
+	defer httpClient.CloseIdleConnections()
+
+	assert.Equal(t, "http://"+ln.Addr().String(), agent.ActiveControlPlaneURL())
+	st := agent.Status()
+	assert.Equal(t, "http://"+ln.Addr().String(), st.ActiveControlPlaneURL)
+	assert.NotEmpty(t, st.BinaryUpdateStatus)
+
+	res, err := agent.PollOnce(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, controlplane.SyncActionHotReloaded, res.Action)
+	assert.Greater(t, gotBundleReq, 0)
+	assert.Equal(t, uint64(7), gotAck.PolicyRev)
+	assert.Equal(t, "exit", gotAck.DefaultAction)
+	require.NotNil(t, gotAck.VPNEnabled)
+	assert.True(t, *gotAck.VPNEnabled)
+	require.NotNil(t, gotAck.Killswitch)
+}
+
+func TestStage3A_MixedAndDomainRouteSets(t *testing.T) {
+	dir := t.TempDir()
+	mixedPath := filepath.Join(dir, "mixed.txt")
+	require.NoError(t, os.WriteFile(mixedPath, []byte(
+		"# mixed list\n"+
+			"example.org\n"+
+			"*.corp.internal\n"+
+			"198.51.100.0/24\n"+
+			"203.0.113.10\n",
+	), 0o600))
+
+	domainPath := filepath.Join(dir, "domains.txt")
+	require.NoError(t, os.WriteFile(domainPath, []byte("only.example.com\n"), 0o600))
+
+	exit1 := netip.MustParseAddr("10.42.0.2")
+	ec, err := newExitClient(exitClientOptions{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Config: ExitClientConfig{
+			Exits: []netip.Addr{exit1},
+			RouteSets: []ExitRouteSetConfig{
+				{
+					Name:   "mixed-via",
+					Type:   "mixed",
+					Path:   mixedPath,
+					Action: "via",
+					Via:    []netip.Addr{exit1},
+				},
+				{
+					Name:   "domain-only",
+					Type:   "domain",
+					Path:   domainPath,
+					Action: "direct",
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	defer func() { _ = ec.Close() }()
+
+	snap := ec.Snapshot(time.Now())
+	assert.False(t, snap.PendingSync)
+
+	resCIDR := ec.RouteExplain(netip.MustParseAddr("198.51.100.42"), nil, nil, nil)
+	assert.Equal(t, "peer", resCIDR.Decision)
+	assert.Equal(t, exit1, resCIDR.Target)
+
+	resIP := ec.RouteExplain(netip.MustParseAddr("203.0.113.10"), nil, nil, nil)
+	assert.Equal(t, "peer", resIP.Decision)
+
+	resOther := ec.RouteExplain(netip.MustParseAddr("192.0.2.55"), nil, nil, nil)
+	assert.Equal(t, "no_match", resOther.Decision)
+}
+
+func TestStage3A_MeshDNSDomainSetResolverAndHotReload(t *testing.T) {
+	dir := t.TempDir()
+	pub, priv, err := controlplane.GenerateSigningKeyPair()
+	require.NoError(t, err)
+
+	blobStore, err := controlplane.NewRouteSetBlobStore(filepath.Join(dir, "blobs"))
+	require.NoError(t, err)
+	defer func() { _ = blobStore.Close() }()
+
+	putManifestBlob := func(rev uint64, content []byte) {
+		sum := sha256.Sum256(content)
+		hexSum := hex.EncodeToString(sum[:])
+		_, err := blobStore.PutBlob(hexSum, content)
+		require.NoError(t, err)
+		manifest, err := controlplane.SignRouteSetManifest(controlplane.RouteSetManifestPayload{
+			ManifestRev: rev,
+			NetworkID:   "net-dns",
+			Assets: []controlplane.RouteSetManifestAsset{
+				{Name: "ru-domains", Type: "domain", SHA256: hexSum},
+			},
+			GeneratedAt: time.Now().UTC(),
+			ExpiresAt:   time.Now().UTC().Add(time.Hour),
+		}, priv)
+		require.NoError(t, err)
+		require.NoError(t, blobStore.CommitOwnerManifest("node-1", manifest, map[string]string{"ru-domains": hexSum}))
+		_ = pub
+	}
+
+	putManifestBlob(1, []byte("initial.example.ru\n"))
+
+	yamlCfg := "" +
+		"mesh_dns:\n" +
+		"  enabled: true\n" +
+		"  listen: \"127.0.0.1:0\"\n" +
+		"  domain: \"mesh\"\n" +
+		"  domain_routes:\n" +
+		"    - domain_set: \"ru-domains\"\n" +
+		"      match_subdomains: true\n" +
+		"      action: direct\n"
+
+	c := config.NewC(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.NoError(t, c.LoadString(yamlCfg))
+
+	meshCfg, err := parseMeshDNSConfig(c)
+	require.NoError(t, err)
+	require.Len(t, meshCfg.domainRouteTemplates, 1)
+	assert.Equal(t, "ru-domains", meshCfg.domainRouteTemplates[0].AssetID)
+
+	ec, err := newExitClient(exitClientOptions{
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	require.NoError(t, err)
+	defer func() { _ = ec.Close() }()
+
+	ctrl := &Control{
+		l:                 slog.New(slog.NewTextHandler(io.Discard, nil)),
+		routeSetBlobStore: blobStore,
+		routeSetOwnerID:   "node-1",
+	}
+	err = wireControlPlaneRuntime(
+		context.Background(),
+		ctrl.l,
+		c,
+		&Interface{exitClient: ec},
+		meshCfg,
+		ControlPlaneRuntimeConfig{},
+		SyncAgentRuntimeConfig{},
+		"v3.0.0",
+		ctrl,
+	)
+	require.NoError(t, err)
+	defer ctrl.closeControlPlaneRuntime()
+
+	require.NotNil(t, ctrl.meshDNS)
+	_, ok := ctrl.meshDNS.MatchDomainRoute("initial.example.ru")
+	assert.True(t, ok)
+	_, ok = ctrl.meshDNS.MatchDomainRoute("updated.example.ru")
+	assert.False(t, ok)
+
+	// Hot reload via ReloadRouteSets() after blob store updates to rev 2.
+	putManifestBlob(2, []byte("updated.example.ru\n"))
+	ctrl.ReloadRouteSets()
+
+	_, ok = ctrl.meshDNS.MatchDomainRoute("updated.example.ru")
+	assert.True(t, ok)
+}
+
+func TestControlPlaneRuntimeConfigStateDir(t *testing.T) {
+	c := config.NewC(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	err := c.LoadString(`
+control_plane:
+  enabled: true
+  role: mirror
+  state_dir: /var/lib/dabula-mirror
+  allow_non_loopback_admin: true
+  listen: 0.0.0.0:4299
+`)
+	require.NoError(t, err)
+	cpCfg, err := parseControlPlaneRuntimeConfig(c)
+	require.NoError(t, err)
+	assert.Equal(t, "/var/lib/dabula-mirror", cpCfg.StateDir)
+	assert.Equal(t, filepath.Join("/var/lib/dabula-mirror", "topology.yaml"), cpCfg.TopologyPath)
+
+	cBoth := config.NewC(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	err = cBoth.LoadString(`
+control_plane:
+  enabled: true
+  role: mirror
+  state_dir: /var/lib/dabula-mirror
+  topology_path: /custom/topo.yaml
+`)
+	require.NoError(t, err)
+	cpBoth, err := parseControlPlaneRuntimeConfig(cBoth)
+	require.NoError(t, err)
+	assert.Equal(t, "/custom/topo.yaml", cpBoth.TopologyPath)
+}
