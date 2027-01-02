@@ -440,6 +440,7 @@ func (p *vpnPanel) Start() {
 
 	if ec != nil {
 		ec.SetOnChange(p.onExitClientChange)
+		ec.SetOnDynamicRoutesChange(p.syncDynamicDirectPF)
 		go p.onChangeLoop()
 	}
 	go func() {
@@ -494,6 +495,7 @@ func (p *vpnPanel) Close() error {
 
 	if ec := p.exitClient(); ec != nil {
 		ec.SetOnChange(nil)
+		ec.SetOnDynamicRoutesChange(nil)
 	}
 
 	close(p.stopCh)
@@ -566,7 +568,8 @@ func (p *vpnPanel) refreshOSOnExitChange() {
 		p.mu.Unlock()
 		return
 	}
-	osActive := p.osActive || p.pendingNetReapply
+	osActive := p.osActive
+	pendingNetReapply := p.pendingNetReapply
 	alwaysOn := p.alwaysOn
 	stateDir := p.cfg.StateDir
 	ks, v6, mdns := p.killswitch, p.blockIPv6, p.manageDNS
@@ -576,7 +579,7 @@ func (p *vpnPanel) refreshOSOnExitChange() {
 	snap := ec.Snapshot(time.Now())
 	p.syncDesiredActiveExitOnChangeLocked(ec, snap, stateDir, alwaysOn)
 
-	if !osActive || snap.Gen <= p.lastAppliedExitGen {
+	if !osActive || pendingNetReapply || snap.Gen <= p.lastAppliedExitGen {
 		return
 	}
 	applyReq := p.buildOSApplyRequest(snap, ks, v6, mdns, dns, bypass)
@@ -585,7 +588,11 @@ func (p *vpnPanel) refreshOSOnExitChange() {
 		p.mu.Lock()
 		p.pendingNetReapply = true
 		p.mu.Unlock()
-		p.l.Warn("Failed to refresh vpn_panel OS routes/PF after exit_client change", "error", err)
+		if errors.Is(err, errNoPhysicalGateway) {
+			p.l.Info("Physical default gateway temporarily unavailable during exit_client change; deferring OS refresh until gateway appears", "error", err)
+		} else {
+			p.l.Warn("Failed to refresh vpn_panel OS routes/PF after exit_client change", "error", err)
+		}
 		return
 	}
 	p.lastAppliedExitGen = snap.Gen
@@ -1268,7 +1275,9 @@ func (p *vpnPanel) applyVpnUpdateLocked(ec *exitClient, req vpnPanelUpdateReques
 	policy := p.buildOSRoutePolicy(ec, newSnap, nextV6, nextManageDNS, nextDNS)
 	if err := p.applyOSWithPolicy(applyReq, policy); err != nil {
 		p.mu.Lock()
-		p.pendingNetReapply = prevPendingNetReapply
+		if !errors.Is(err, errNoPhysicalGateway) || !p.osActive {
+			p.pendingNetReapply = prevPendingNetReapply
+		}
 		p.mu.Unlock()
 		ec.SetPinnedViaIPs(prevPinnedDNS)
 		if rolledGen, rbErr := ec.configureWithGen(rollbackUpdateFromSnapshot(prevSnap)); rbErr == nil {
@@ -1311,7 +1320,9 @@ func (p *vpnPanel) applyVpnUpdateLocked(ec *exitClient, req vpnPanelUpdateReques
 			rbPolicy := p.buildOSRoutePolicy(ec, prevSnap, prevV6, prevManageDNS, prevDNS)
 			if osErr := p.applyOSWithPolicy(p.buildOSApplyRequest(prevSnap, prevKS, prevV6, prevManageDNS, prevDNS, prevBypass), rbPolicy); osErr != nil {
 				p.mu.Lock()
-				p.pendingNetReapply = prevPendingNetReapply
+				if !errors.Is(osErr, errNoPhysicalGateway) || !p.osActive {
+					p.pendingNetReapply = prevPendingNetReapply
+				}
 				p.mu.Unlock()
 			}
 			return http.StatusInternalServerError, fmt.Errorf("failed to persist Always-On desired state: %w", err)
@@ -1722,7 +1733,9 @@ func (p *vpnPanel) applySplitRoutesLocked(ec *exitClient, routes []ExitSplitRout
 	policy := p.buildOSRoutePolicy(ec, newSnap, v6, mdns, dns)
 	if err := p.applyOSWithPolicy(applyReq, policy); err != nil {
 		p.mu.Lock()
-		p.pendingNetReapply = prevPendingNetReapply
+		if !errors.Is(err, errNoPhysicalGateway) || !p.osActive {
+			p.pendingNetReapply = prevPendingNetReapply
+		}
 		p.mu.Unlock()
 		if rolledGen, rbErr := ec.configureWithGen(rollbackUpdateFromSnapshot(prevSnap)); rbErr == nil {
 			p.lastAppliedExitGen = rolledGen
@@ -2147,11 +2160,53 @@ func (p *vpnPanel) servePhonesSync(w http.ResponseWriter, r *http.Request) {
 	writePanelJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func allLoopbackAddrs(addrs []netip.Addr) bool {
+	if len(addrs) == 0 {
+		return false
+	}
+	for _, ip := range addrs {
+		if !ip.IsValid() || !ip.IsLoopback() {
+			return false
+		}
+	}
+	return true
+}
+
+func isMeshDNSEnabled(c *config.C) bool {
+	if c == nil || !c.IsSet("mesh_dns") {
+		return false
+	}
+	enabled, err := parseExitNatBool(c, "mesh_dns.enabled", false)
+	return err == nil && enabled
+}
+
+func (p *vpnPanel) isMeshDNSReady() bool {
+	return p != nil && p.ctrl != nil && p.ctrl.meshDNSReady != nil && p.ctrl.meshDNSReady()
+}
+
+func (p *vpnPanel) sanitizeLoopbackDNSRequest(req vpnOSApplyRequest) vpnOSApplyRequest {
+	if !req.ManageDNS || !allLoopbackAddrs(req.DNSServers) || !isMeshDNSEnabled(p.c) {
+		return req
+	}
+	if p.isMeshDNSReady() {
+		return req
+	}
+	if p.l != nil {
+		p.l.Error("Refusing to apply loopback-only DNS to OS because mesh_dns is enabled but failed to bind; keeping existing OS DNS to prevent blackout",
+			"dnsServers", addrsToStrings(req.DNSServers),
+		)
+	}
+	req.ManageDNS = false
+	req.DNSServers = nil
+	return req
+}
+
 func (p *vpnPanel) applyOS(req vpnOSApplyRequest) error {
 	return p.applyOSWithPolicy(req, vpnOSRoutePolicy{})
 }
 
 func (p *vpnPanel) applyOSWithPolicy(req vpnOSApplyRequest, policy vpnOSRoutePolicy) error {
+	req = p.sanitizeLoopbackDNSRequest(req)
 	if p.driver == nil {
 		p.mu.Lock()
 		p.osActive = !req.isEmpty()
@@ -2198,10 +2253,103 @@ func (p *vpnPanel) applyOSWithPolicy(req vpnOSApplyRequest, policy vpnOSRoutePol
 }
 
 func desiredPinnedDNSIPs(defaultAction string, manageDNS bool, dns []netip.Addr) []netip.Addr {
-	if defaultAction == "direct" && manageDNS && len(dns) > 0 {
-		return dns
+	if defaultAction != "direct" || !manageDNS || len(dns) == 0 {
+		return nil
 	}
-	return nil
+	out := make([]netip.Addr, 0, len(dns))
+	for _, ip := range dns {
+		if !ip.IsValid() || ip.IsLoopback() {
+			continue
+		}
+		out = append(out, ip)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (p *vpnPanel) syncDynamicDirectPF() {
+	if p == nil || p.driver == nil {
+		return
+	}
+	syncer, ok := p.driver.(vpnOSDirectDynamicSyncer)
+	if !ok {
+		return
+	}
+	ec := p.exitClient()
+	if ec == nil {
+		return
+	}
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		return
+	}
+	if err := syncer.SyncDirectDynamic(ec.DynamicDirectPrefixes()); err != nil {
+		p.l.Warn("Failed to sync PF direct_dynamic table", "error", err)
+	}
+}
+
+func collectMeshDNSDirectUpstreamIPs(c *config.C) []netip.Addr {
+	if c == nil || !c.IsSet("mesh_dns") {
+		return nil
+	}
+	enabled, err := parseExitNatBool(c, "mesh_dns.enabled", false)
+	if err != nil || !enabled {
+		return nil
+	}
+	var rawUpstreams []string
+	if c.IsSet("mesh_dns.direct_upstreams") {
+		if du, duErr := c.GetStringSliceStrict("mesh_dns.direct_upstreams"); duErr == nil && len(du) > 0 {
+			rawUpstreams = du
+		}
+	}
+	if len(rawUpstreams) == 0 {
+		if c.IsSet("mesh_dns.upstreams") {
+			if u, uErr := c.GetStringSliceStrict("mesh_dns.upstreams"); uErr == nil {
+				rawUpstreams = u
+			}
+		} else {
+			rawUpstreams = defaultMeshDNSUpstreams
+		}
+	}
+	if len(rawUpstreams) == 0 {
+		return nil
+	}
+	seen := make(map[netip.Addr]struct{}, len(rawUpstreams))
+	out := make([]netip.Addr, 0, len(rawUpstreams))
+	for _, raw := range rawUpstreams {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		var ip netip.Addr
+		if ap, apErr := netip.ParseAddrPort(s); apErr == nil {
+			ip = ap.Addr()
+		} else if addr, addrErr := netip.ParseAddr(s); addrErr == nil {
+			ip = addr
+		} else {
+			continue
+		}
+		ip = ip.Unmap()
+		if !ip.IsValid() || ip.IsUnspecified() || ip.IsLoopback() || ip.Zone() != "" {
+			continue
+		}
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
+		out = append(out, ip)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.SortFunc(out, netip.Addr.Compare)
+	return out
 }
 
 func (p *vpnPanel) buildOSRoutePolicy(ec *exitClient, snap ExitClientSnapshot, v6, manageDNS bool, dns []netip.Addr) vpnOSRoutePolicy {
@@ -2218,16 +2366,17 @@ func (p *vpnPanel) buildOSApplyRequest(snap ExitClientSnapshot, ks, v6, manageDN
 		}
 	}
 	return vpnOSApplyRequest{
-		TunDev:           p.tunDevName(),
-		DefaultViaTunnel: isDefaultActionActive(snap.DefaultAction),
-		Killswitch:       ks,
-		BlockIPv6:        v6,
-		ManageDNS:        manageDNS,
-		DNSServers:       slices.Clone(dns),
-		BypassCIDRs:      slices.Clone(bypass),
-		UnderlayPeers:    collectUnderlayPrefixesWithConfig(p.ctrl, p.c, !v6),
-		SplitTunnelCIDRs: splitTunnel,
-		SplitDirectCIDRs: splitDirect,
+		TunDev:             p.tunDevName(),
+		DefaultViaTunnel:   isDefaultActionActive(snap.DefaultAction),
+		Killswitch:         ks,
+		BlockIPv6:          v6,
+		ManageDNS:          manageDNS,
+		DNSServers:         slices.Clone(dns),
+		DirectDNSUpstreams: collectMeshDNSDirectUpstreamIPs(p.c),
+		BypassCIDRs:        slices.Clone(bypass),
+		UnderlayPeers:      collectUnderlayPrefixesWithConfig(p.ctrl, p.c, !v6),
+		SplitTunnelCIDRs:   splitTunnel,
+		SplitDirectCIDRs:   splitDirect,
 	}
 }
 
@@ -3019,7 +3168,7 @@ func (p *vpnPanel) applyDesiredStateLocked(ds vpnPanelDesiredState) {
 	applyReq := p.buildOSApplyRequest(snap, ds.Killswitch, ds.BlockIPv6, ds.ManageDNS, dns, bypass)
 	policy := p.buildOSRoutePolicy(ec, snap, ds.BlockIPv6, ds.ManageDNS, dns)
 	if err := p.applyOSWithPolicy(applyReq, policy); err != nil {
-		if errors.Is(err, errNoPhysicalGateway) {
+		if !applyReq.isEmpty() {
 			p.mu.Lock()
 			p.osActive = true
 			p.pendingNetReapply = true

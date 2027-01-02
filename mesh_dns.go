@@ -7,10 +7,12 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -34,25 +36,27 @@ var defaultMeshDNSUpstreams = []string{"1.1.1.1:53", "8.8.8.8:53"}
 // When Action is "direct", resolved IPs bypass the default exit. Otherwise, DNS
 // resolution and resolved IPs are routed through ExitIP or a member of ExitGroup.
 type MeshDomainRoute struct {
-	Pattern   string     `json:"pattern"`
-	ExitGroup string     `json:"exitGroup,omitempty"`
-	ExitIP    netip.Addr `json:"exitIp,omitzero"`
-	Action    string     `json:"action,omitempty"`
+	Pattern         string     `json:"pattern"`
+	MatchSubdomains bool       `json:"matchSubdomains,omitempty"`
+	ExitGroup       string     `json:"exitGroup,omitempty"`
+	ExitIP          netip.Addr `json:"exitIp,omitzero"`
+	Action          string     `json:"action,omitempty"`
 }
 
 // MeshDNSConfig configures the local miekg/dns split-DNS resolver and domain
 // routing engine. It never modifies host /etc/resolv.conf.
 type MeshDNSConfig struct {
-	Enabled      bool                    `json:"enabled"`
-	Listen       string                  `json:"listen,omitempty"`
-	Domain       string                  `json:"domain"`
-	Upstreams    []string                `json:"upstreams"`
-	Hosts        map[string][]netip.Addr `json:"hosts,omitempty"`
-	ExitGroups   map[string][]netip.Addr `json:"exitGroups,omitempty"`
-	DomainRoutes []MeshDomainRoute       `json:"domainRoutes,omitempty"`
-	MinTTL       time.Duration           `json:"minTtl"`
-	MaxTTL       time.Duration           `json:"maxTtl"`
-	HostTTL      time.Duration           `json:"hostTtl"`
+	Enabled         bool                    `json:"enabled"`
+	Listen          string                  `json:"listen,omitempty"`
+	Domain          string                  `json:"domain"`
+	Upstreams       []string                `json:"upstreams"`
+	DirectUpstreams []string                `json:"directUpstreams,omitempty"`
+	Hosts           map[string][]netip.Addr `json:"hosts,omitempty"`
+	ExitGroups      map[string][]netip.Addr `json:"exitGroups,omitempty"`
+	DomainRoutes    []MeshDomainRoute       `json:"domainRoutes,omitempty"`
+	MinTTL          time.Duration           `json:"minTtl"`
+	MaxTTL          time.Duration           `json:"maxTtl"`
+	HostTTL         time.Duration           `json:"hostTtl"`
 }
 
 // MeshDNSOptions supplies runtime hooks and dependencies for MeshDNS.
@@ -60,6 +64,7 @@ type MeshDNSOptions struct {
 	ExitClient                  *exitClient
 	RouteUnmatchedViaActiveExit bool
 	UpstreamExchange            func(ctx context.Context, req *dns.Msg, targetExit netip.Addr, upstreams []string) (*dns.Msg, error)
+	DirectUpstreamExchange      func(ctx context.Context, req *dns.Msg, upstreams []string) (*dns.Msg, error)
 	PickExit                    func(group string, candidates []netip.Addr) netip.Addr
 	Now                         func() time.Time
 	Logger                      *slog.Logger
@@ -81,6 +86,7 @@ type MeshDNS struct {
 	exitClient                  *exitClient
 	routeUnmatchedViaActiveExit bool
 	exchangeFn                  func(ctx context.Context, req *dns.Msg, targetExit netip.Addr, upstreams []string) (*dns.Msg, error)
+	directExchangeFn            func(ctx context.Context, req *dns.Msg, upstreams []string) (*dns.Msg, error)
 	pickExitFn                  func(group string, candidates []netip.Addr) netip.Addr
 	nowFn                       func() time.Time
 
@@ -131,6 +137,7 @@ func NewMeshDNS(cfg MeshDNSConfig, opts MeshDNSOptions) (*MeshDNS, error) {
 		l:                           l,
 		exitClient:                  opts.ExitClient,
 		routeUnmatchedViaActiveExit: opts.RouteUnmatchedViaActiveExit,
+		directExchangeFn:            opts.DirectUpstreamExchange,
 		nowFn:                       nowFn,
 		cfg:                         norm,
 		compiled:                    compiled,
@@ -190,6 +197,16 @@ func parseMeshDNSConfig(c *config.C) (MeshDNSConfig, error) {
 			upstreams = []string{}
 		}
 		cfg.Upstreams = upstreams
+	}
+	if c.IsSet("mesh_dns.direct_upstreams") {
+		directUpstreams, err := c.GetStringSliceStrict("mesh_dns.direct_upstreams")
+		if err != nil {
+			return cfg, err
+		}
+		if directUpstreams == nil {
+			directUpstreams = []string{}
+		}
+		cfg.DirectUpstreams = directUpstreams
 	}
 
 	if cfg.Hosts, err = parseMeshDNSHosts(c); err != nil {
@@ -328,19 +345,39 @@ func parseMeshDNSDomainRoutes(c *config.C) ([]MeshDomainRoute, error) {
 		if !ok {
 			return nil, fmt.Errorf("mesh_dns.domain_routes[%d] must be a map, got %T", i, item)
 		}
-		var r MeshDomainRoute
-		pat, ok := rm["pattern"].(string)
-		if !ok {
-			return nil, fmt.Errorf("mesh_dns.domain_routes[%d]: pattern is required", i)
+		var base MeshDomainRoute
+		var singlePattern, patternsFile string
+		if rawPat, exists := rm["pattern"]; exists && rawPat != nil {
+			s, ok := rawPat.(string)
+			if !ok {
+				return nil, fmt.Errorf("mesh_dns.domain_routes[%d]: pattern must be a string, got %T", i, rawPat)
+			}
+			singlePattern = strings.TrimSpace(s)
 		}
-		r.Pattern = pat
+		if rawFile, exists := rm["patterns_file"]; exists && rawFile != nil {
+			s, ok := rawFile.(string)
+			if !ok {
+				return nil, fmt.Errorf("mesh_dns.domain_routes[%d]: patterns_file must be a string, got %T", i, rawFile)
+			}
+			patternsFile = strings.TrimSpace(s)
+		}
+		if singlePattern == "" && patternsFile == "" {
+			return nil, fmt.Errorf("mesh_dns.domain_routes[%d]: pattern or patterns_file is required", i)
+		}
+		if rawSub, exists := rm["match_subdomains"]; exists && rawSub != nil {
+			b, ok := rawSub.(bool)
+			if !ok {
+				return nil, fmt.Errorf("mesh_dns.domain_routes[%d]: match_subdomains must be a bool, got %T", i, rawSub)
+			}
+			base.MatchSubdomains = b
+		}
 
 		if rawGroup, exists := rm["exit_group"]; exists && rawGroup != nil {
 			s, ok := rawGroup.(string)
 			if !ok {
 				return nil, fmt.Errorf("mesh_dns.domain_routes[%d]: exit_group must be a string, got %T", i, rawGroup)
 			}
-			r.ExitGroup = strings.TrimSpace(s)
+			base.ExitGroup = strings.TrimSpace(s)
 		}
 		if rawIP, exists := rm["exit_ip"]; exists && rawIP != nil {
 			s, ok := rawIP.(string)
@@ -352,7 +389,7 @@ func parseMeshDNSDomainRoutes(c *config.C) ([]MeshDomainRoute, error) {
 				if err != nil {
 					return nil, fmt.Errorf("mesh_dns.domain_routes[%d]: invalid exit_ip %q: %w", i, s, err)
 				}
-				r.ExitIP = ip
+				base.ExitIP = ip
 			}
 		}
 		if rawAction, exists := rm["action"]; exists && rawAction != nil {
@@ -360,11 +397,47 @@ func parseMeshDNSDomainRoutes(c *config.C) ([]MeshDomainRoute, error) {
 			if !ok {
 				return nil, fmt.Errorf("mesh_dns.domain_routes[%d]: action must be a string, got %T", i, rawAction)
 			}
-			r.Action = strings.TrimSpace(s)
+			base.Action = strings.TrimSpace(s)
 		}
-		out = append(out, r)
+
+		if singlePattern != "" {
+			r := base
+			r.Pattern = singlePattern
+			out = append(out, r)
+		}
+		if patternsFile != "" {
+			filePatterns, err := readMeshDNSPatternsFile(patternsFile)
+			if err != nil {
+				return nil, fmt.Errorf("mesh_dns.domain_routes[%d]: %w", i, err)
+			}
+			for _, fp := range filePatterns {
+				r := base
+				r.Pattern = fp
+				out = append(out, r)
+			}
+		}
 	}
 	return out, nil
+}
+
+func readMeshDNSPatternsFile(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read patterns_file %q: %w", path, err)
+	}
+	var patterns []string
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := rawLine
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		patterns = append(patterns, line)
+	}
+	return patterns, nil
 }
 
 func normalizeMeshDNSConfig(in MeshDNSConfig) (MeshDNSConfig, []compiledDomainRoute, error) {
@@ -393,19 +466,20 @@ func normalizeMeshDNSConfig(in MeshDNSConfig) (MeshDNSConfig, []compiledDomainRo
 	if out.Upstreams == nil {
 		out.Upstreams = slices.Clone(defaultMeshDNSUpstreams)
 	} else {
-		normUpstreams := make([]string, 0, len(out.Upstreams))
-		for i, raw := range out.Upstreams {
-			s := strings.TrimSpace(raw)
-			ap, err := netip.ParseAddrPort(s)
-			if err != nil {
-				return MeshDNSConfig{}, nil, fmt.Errorf("mesh_dns.upstreams[%d] %q: %w", i, raw, err)
-			}
-			if !ap.Addr().IsValid() || ap.Addr().IsUnspecified() || ap.Addr().Is4In6() || ap.Port() == 0 {
-				return MeshDNSConfig{}, nil, fmt.Errorf("mesh_dns.upstreams[%d] %q: invalid upstream address", i, raw)
-			}
-			normUpstreams = append(normUpstreams, ap.String())
+		normUpstreams, err := normalizeMeshDNSUpstreams("mesh_dns.upstreams", out.Upstreams)
+		if err != nil {
+			return MeshDNSConfig{}, nil, err
 		}
 		out.Upstreams = normUpstreams
+	}
+	if out.DirectUpstreams == nil {
+		out.DirectUpstreams = slices.Clone(out.Upstreams)
+	} else {
+		normDirectUpstreams, err := normalizeMeshDNSUpstreams("mesh_dns.direct_upstreams", out.DirectUpstreams)
+		if err != nil {
+			return MeshDNSConfig{}, nil, err
+		}
+		out.DirectUpstreams = normDirectUpstreams
 	}
 
 	if out.MinTTL == 0 {
@@ -444,6 +518,22 @@ func normalizeMeshDNSConfig(in MeshDNSConfig) (MeshDNSConfig, []compiledDomainRo
 	}
 	out.DomainRoutes = normRoutes
 	return out, compiled, nil
+}
+
+func normalizeMeshDNSUpstreams(field string, rawList []string) ([]string, error) {
+	norm := make([]string, 0, len(rawList))
+	for i, raw := range rawList {
+		s := strings.TrimSpace(raw)
+		ap, err := netip.ParseAddrPort(s)
+		if err != nil {
+			return nil, fmt.Errorf("%s[%d] %q: %w", field, i, raw, err)
+		}
+		if !ap.Addr().IsValid() || ap.Addr().IsUnspecified() || ap.Addr().Is4In6() || ap.Port() == 0 {
+			return nil, fmt.Errorf("%s[%d] %q: invalid upstream address", field, i, raw)
+		}
+		norm = append(norm, ap.String())
+	}
+	return norm, nil
 }
 
 func validateAndNormalizeHostMap(in map[string][]netip.Addr) (map[string][]netip.Addr, error) {
@@ -567,6 +657,12 @@ func validateAndCompileDomainRoute(r MeshDomainRoute, exitGroups map[string][]ne
 	if err != nil {
 		return compiledDomainRoute{}, MeshDomainRoute{}, err
 	}
+	if r.MatchSubdomains && !isWildcard {
+		isWildcard = true
+		suffix = exact
+		exact = ""
+		pat = "*." + suffix
+	}
 
 	action := strings.ToLower(strings.TrimSpace(r.Action))
 	group := strings.TrimSpace(r.ExitGroup)
@@ -599,10 +695,11 @@ func validateAndCompileDomainRoute(r MeshDomainRoute, exitGroups map[string][]ne
 	}
 
 	nr := MeshDomainRoute{
-		Pattern:   pat,
-		ExitGroup: group,
-		ExitIP:    exitIP,
-		Action:    action,
+		Pattern:         pat,
+		MatchSubdomains: r.MatchSubdomains,
+		ExitGroup:       group,
+		ExitIP:          exitIP,
+		Action:          action,
 	}
 	cr := compiledDomainRoute{
 		route:      nr,
@@ -824,6 +921,7 @@ func (m *MeshDNS) HandleQuery(ctx context.Context, req *dns.Msg) *dns.Msg {
 	exitGroups := m.cfg.ExitGroups
 	compiled := m.compiled
 	upstreams := slices.Clone(m.cfg.Upstreams)
+	directUpstreams := slices.Clone(m.cfg.DirectUpstreams)
 	minTTL := m.cfg.MinTTL
 	maxTTL := m.cfg.MaxTTL
 	hostTTL := m.cfg.HostTTL
@@ -834,7 +932,7 @@ func (m *MeshDNS) HandleQuery(ctx context.Context, req *dns.Msg) *dns.Msg {
 	}
 
 	if route, matched := matchCompiledDomainRoute(compiled, qname); matched {
-		return m.handleMatchedDomainRoute(ctx, req, qname, route, hosts, exitGroups, compiled, upstreams, minTTL, maxTTL)
+		return m.handleMatchedDomainRoute(ctx, req, qname, route, hosts, exitGroups, compiled, upstreams, directUpstreams, minTTL, maxTTL)
 	}
 
 	var defaultTarget netip.Addr
@@ -939,6 +1037,7 @@ func (m *MeshDNS) handleMatchedDomainRoute(
 	exitGroups map[string][]netip.Addr,
 	compiled []compiledDomainRoute,
 	upstreams []string,
+	directUpstreams []string,
 	minTTL, maxTTL time.Duration,
 ) *dns.Msg {
 	direct := strings.EqualFold(route.Action, "direct")
@@ -960,7 +1059,20 @@ func (m *MeshDNS) handleMatchedDomainRoute(
 		}
 	}
 
-	resp := m.exchangeUpstreamReply(ctx, req, targetExit, upstreams)
+	var resp *dns.Msg
+	if direct && m.directExchangeFn != nil {
+		effUpstreams := directUpstreams
+		if len(effUpstreams) == 0 {
+			effUpstreams = upstreams
+		}
+		resp = m.exchangeDirectUpstreamReply(ctx, req, effUpstreams)
+	} else {
+		effUpstreams := upstreams
+		if direct && len(directUpstreams) > 0 {
+			effUpstreams = directUpstreams
+		}
+		resp = m.exchangeUpstreamReply(ctx, req, targetExit, effUpstreams)
+	}
 	if resp == nil || resp.Rcode != dns.RcodeSuccess || len(resp.Answer) == 0 || m.exitClient == nil {
 		return resp
 	}
@@ -1010,6 +1122,19 @@ func (m *MeshDNS) exchangeUpstreamReply(ctx context.Context, req *dns.Msg, targe
 	if err != nil || upstreamResp == nil {
 		if err != nil {
 			m.l.Debug("mesh_dns upstream exchange failed", "error", err, "targetExit", targetExit)
+		}
+		return servfailReply(req)
+	}
+	reply := upstreamResp.Copy()
+	reply.Id = req.Id
+	return reply
+}
+
+func (m *MeshDNS) exchangeDirectUpstreamReply(ctx context.Context, req *dns.Msg, upstreams []string) *dns.Msg {
+	upstreamResp, err := m.directExchangeFn(ctx, req.Copy(), upstreams)
+	if err != nil || upstreamResp == nil {
+		if err != nil {
+			m.l.Debug("mesh_dns direct upstream exchange failed", "error", err)
 		}
 		return servfailReply(req)
 	}
@@ -1153,11 +1278,27 @@ func defaultMeshDNSUpstreamExchange(ctx context.Context, req *dns.Msg, targetExi
 	if targetExit.IsValid() {
 		return nil, fmt.Errorf("mesh_dns: exit-routed DNS exchange requires an exit-aware UpstreamExchange (targetExit=%s)", targetExit)
 	}
+	return exchangeMeshDNSUpstreamsWithDialControl(ctx, req, upstreams, nil)
+}
+
+func exchangeMeshDNSUpstreamsWithDialControl(
+	ctx context.Context,
+	req *dns.Msg,
+	upstreams []string,
+	dialControl func(network, address string, c syscall.RawConn) error,
+) (*dns.Msg, error) {
 	if len(upstreams) == 0 {
 		return nil, errors.New("no upstream DNS servers configured")
 	}
-	udpClient := &dns.Client{Net: "udp", Timeout: meshDNSUpstreamTimeout}
-	tcpClient := &dns.Client{Net: "tcp", Timeout: meshDNSUpstreamTimeout}
+	var dialer *net.Dialer
+	if dialControl != nil {
+		dialer = &net.Dialer{
+			Timeout: meshDNSUpstreamTimeout,
+			Control: dialControl,
+		}
+	}
+	udpClient := &dns.Client{Net: "udp", Timeout: meshDNSUpstreamTimeout, Dialer: dialer}
+	tcpClient := &dns.Client{Net: "tcp", Timeout: meshDNSUpstreamTimeout, Dialer: dialer}
 
 	var lastErr error
 	for _, upstream := range upstreams {
@@ -1361,6 +1502,16 @@ func (m *MeshDNS) BoundAddr() string {
 	return m.boundAddr
 }
 
+// IsBound reports whether mesh_dns currently has active UDP/TCP listeners bound.
+func (m *MeshDNS) IsBound() bool {
+	if m == nil {
+		return false
+	}
+	m.srvMu.Lock()
+	defer m.srvMu.Unlock()
+	return m.started && !m.closed && m.boundAddr != ""
+}
+
 // Close shuts down the UDP/TCP DNS servers and prune goroutine. Idempotent.
 func (m *MeshDNS) Close() error {
 	if m == nil {
@@ -1386,6 +1537,7 @@ func (m *MeshDNS) snapshotConfig() MeshDNSConfig {
 	defer m.mu.RUnlock()
 	cp := m.cfg
 	cp.Upstreams = slices.Clone(m.cfg.Upstreams)
+	cp.DirectUpstreams = slices.Clone(m.cfg.DirectUpstreams)
 	if m.cfg.Hosts != nil {
 		cp.Hosts = make(map[string][]netip.Addr, len(m.cfg.Hosts))
 		for k, v := range m.cfg.Hosts {

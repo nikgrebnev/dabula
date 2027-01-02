@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1561,4 +1562,314 @@ func TestVpnPanel_ManualAndBlockedExitPersistenceAndAPI(t *testing.T) {
 			require.NoError(t, p.Close())
 		}
 	})
+}
+
+func TestVpnPanel_FailClosedRecoveryOnTransientErrors(t *testing.T) {
+	ignore := goleak.IgnoreCurrent()
+	defer goleak.VerifyNone(t, ignore)
+
+	t.Run("applyDesiredStateLocked sets osActive and pendingNetReapply on transient non-gateway error and pollPhysicalGateway recovers", func(t *testing.T) {
+		stateDir := t.TempDir()
+		require.NoError(t, saveVpnPanelDesiredState(stateDir, vpnPanelDesiredState{
+			AlwaysOn:       true,
+			DefaultEnabled: true,
+			DefaultAction:  "exit",
+			Killswitch:     true,
+		}))
+
+		drv := newMockVpnOSDriver()
+		drv.applyErr = errors.New("Network is unreachable")
+		drv.onApply = make(chan vpnOSApplyRequest, 4)
+
+		p, _ := newTestVpnPanel(t, drv)
+		p.cfg.StateDir = stateDir
+		p.netChangeDebounce = 0
+		p.gwPollInterval = 15 * time.Millisecond
+		p.Start()
+		defer func() { require.NoError(t, p.Close()) }()
+
+		select {
+		case <-drv.onApply:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for startup Always-On Apply attempt")
+		}
+
+		p.mu.Lock()
+		assert.True(t, p.osActive, "osActive must be true so pollPhysicalGateway keeps retrying")
+		assert.True(t, p.pendingNetReapply, "pendingNetReapply must be true after Always-On Apply failure")
+		p.mu.Unlock()
+
+		// Clear transient error and verify pollPhysicalGateway recovers automatically.
+		drv.mu.Lock()
+		drv.applyErr = nil
+		drv.mu.Unlock()
+
+		select {
+		case got := <-drv.onApply:
+			assert.True(t, got.DefaultViaTunnel)
+			assert.True(t, got.Killswitch)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for pollPhysicalGateway recovery after transient startup error")
+		}
+
+		require.Eventually(t, func() bool {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			return p.osActive && !p.pendingNetReapply
+		}, 2*time.Second, 15*time.Millisecond)
+	})
+
+	t.Run("refreshOSOnExitChange skips redundant Apply when pendingNetReapply is already true", func(t *testing.T) {
+		drv := newMockVpnOSDriver()
+		p, ec := newTestVpnPanel(t, drv)
+		defer func() { _ = p.Close() }()
+
+		// Activate VPN + killswitch via applyVpnUpdateLocked so p.osActive, p.killswitch, and ec DefaultEnabled are active.
+		p.applyMu.Lock()
+		code, err := p.applyVpnUpdateLocked(ec, vpnPanelUpdateRequest{
+			DefaultEnabled: ptrBool(true),
+			Killswitch:     ptrBool(true),
+		}, nil)
+		p.applyMu.Unlock()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, code)
+
+		drv.mu.Lock()
+		initialCalls := len(drv.applyCalls)
+		drv.applyErr = errNoPhysicalGateway
+		drv.mu.Unlock()
+
+		// Trigger first exit change -> hits errNoPhysicalGateway -> sets pendingNetReapply = true.
+		_, err = ec.configureWithGen(ExitClientUpdate{ManualExit: ptrAddr("10.42.0.11")})
+		require.NoError(t, err)
+		p.refreshOSOnExitChange()
+
+		p.mu.Lock()
+		assert.True(t, p.pendingNetReapply)
+		p.mu.Unlock()
+		drv.mu.Lock()
+		assert.Equal(t, initialCalls+1, len(drv.applyCalls))
+		drv.mu.Unlock()
+
+		// Subsequent exit changes while pendingNetReapply=true must NOT storm Apply.
+		_, err = ec.configureWithGen(ExitClientUpdate{ManualExit: ptrAddr("10.42.0.10")})
+		require.NoError(t, err)
+		p.refreshOSOnExitChange()
+		_, err = ec.configureWithGen(ExitClientUpdate{ManualExit: ptrAddr("10.42.0.11")})
+		require.NoError(t, err)
+		p.refreshOSOnExitChange()
+
+		drv.mu.Lock()
+		assert.Equal(t, initialCalls+1, len(drv.applyCalls), "must skip redundant applyOSWithPolicy retries while pendingNetReapply is true")
+		drv.mu.Unlock()
+	})
+
+	t.Run("rollback on errNoPhysicalGateway while osActive preserves pendingNetReapply", func(t *testing.T) {
+		drv := newMockVpnOSDriver()
+		p, ec := newTestVpnPanel(t, drv)
+		defer func() { _ = p.Close() }()
+
+		// Initial VPN + killswitch activation succeeds.
+		p.applyMu.Lock()
+		code, err := p.applyVpnUpdateLocked(ec, vpnPanelUpdateRequest{
+			DefaultEnabled: ptrBool(true),
+			Killswitch:     ptrBool(true),
+		}, nil)
+		p.applyMu.Unlock()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, code)
+
+		drv.mu.Lock()
+		drv.applyErr = errNoPhysicalGateway
+		drv.mu.Unlock()
+
+		// Update fails with errNoPhysicalGateway and rolls back, but must NOT clear pendingNetReapply.
+		p.applyMu.Lock()
+		code, err = p.applyVpnUpdateLocked(ec, vpnPanelUpdateRequest{
+			ManageDNS:  ptrBool(true),
+			DNSServers: &[]string{"1.1.1.1"},
+		}, nil)
+		p.applyMu.Unlock()
+		require.Error(t, err)
+		require.Equal(t, http.StatusInternalServerError, code)
+
+		p.mu.Lock()
+		assert.True(t, p.osActive)
+		assert.True(t, p.pendingNetReapply, "rollback must not clobber pendingNetReapply back to false when OS protection is active")
+		p.mu.Unlock()
+
+		// Same for split-route update rollback when pendingNetReapply starts false.
+		p.mu.Lock()
+		p.pendingNetReapply = false
+		p.mu.Unlock()
+
+		p.applyMu.Lock()
+		code, err = p.applySplitRoutesLocked(ec, []ExitSplitRoute{
+			{CIDR: netip.MustParsePrefix("203.0.113.0/24"), Via: netip.MustParseAddr("10.42.0.10")},
+		})
+		p.applyMu.Unlock()
+		require.Error(t, err)
+		require.Equal(t, http.StatusInternalServerError, code)
+
+		p.mu.Lock()
+		assert.True(t, p.pendingNetReapply, "split-route rollback must not clobber pendingNetReapply back to false when OS protection is active")
+		p.mu.Unlock()
+	})
+}
+
+func ptrAddr(s string) *netip.Addr {
+	a := netip.MustParseAddr(s)
+	return &a
+}
+func ptrBool(b bool) *bool { return &b }
+
+type mockSyncDirectDynamicDriver struct {
+	*mockVpnOSDriver
+	syncMu    sync.Mutex
+	syncCalls [][]netip.Prefix
+}
+
+func (m *mockSyncDirectDynamicDriver) SyncDirectDynamic(prefixes []netip.Prefix) error {
+	m.syncMu.Lock()
+	m.syncCalls = append(m.syncCalls, slices.Clone(prefixes))
+	m.syncMu.Unlock()
+	return nil
+}
+
+func TestVpnPanel_SyncsDynamicDirectPFOnStartAndClose(t *testing.T) {
+	l := test.NewLogger()
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultEnabled: true,
+			Exits:          []netip.Addr{netip.MustParseAddr("10.42.0.10")},
+		},
+		Logger: l,
+	})
+	require.NoError(t, err)
+	defer func() { _ = ec.Close() }()
+
+	ctrl := &Control{
+		f: &Interface{
+			exitClient:    ec,
+			myVpnAddrs:    []netip.Addr{netip.MustParseAddr("10.42.0.99")},
+			myVpnNetworks: []netip.Prefix{netip.MustParsePrefix("10.42.0.0/24")},
+			l:             l,
+		},
+		l: l,
+	}
+	drv := &mockSyncDirectDynamicDriver{mockVpnOSDriver: newMockVpnOSDriver()}
+	cfg := defaultVpnPanelConfig()
+	cfg.Enabled = true
+	cfg.Listen = "127.0.0.1:0"
+	cfg.StateDir = t.TempDir()
+
+	p, err := newVpnPanelFromConfig(context.Background(), l, nil, ctrl, cfg, drv)
+	require.NoError(t, err)
+	p.Start()
+
+	pfx := netip.MustParsePrefix("198.51.100.42/32")
+	ec.UpsertDynamicSplitRoutes([]DynamicSplitRouteEntry{
+		{Prefix: pfx, Route: ExitSplitRoute{CIDR: pfx, Direct: true}, TTL: 60 * time.Second, Domain: "twitch.tv"},
+	})
+
+	drv.syncMu.Lock()
+	require.Len(t, drv.syncCalls, 1)
+	assert.Equal(t, []netip.Prefix{pfx}, drv.syncCalls[0])
+	drv.syncMu.Unlock()
+
+	require.NoError(t, p.Close())
+
+	ec.ClearDynamicSplitRoutes()
+	drv.syncMu.Lock()
+	assert.Len(t, drv.syncCalls, 1, "Close must detach SetOnDynamicRoutesChange callback")
+	drv.syncMu.Unlock()
+}
+
+func TestVpnPanel_LoopbackDNSGuardWhenMeshDNSNotBound(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString(`
+mesh_dns:
+  enabled: true
+  listen: 127.0.0.1:53
+`))
+
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultEnabled: true,
+			Exits:          []netip.Addr{netip.MustParseAddr("10.42.0.10")},
+		},
+		Logger: l,
+	})
+	require.NoError(t, err)
+	defer func() { _ = ec.Close() }()
+
+	meshReady := false
+	ctrl := &Control{
+		f: &Interface{
+			exitClient:    ec,
+			myVpnAddrs:    []netip.Addr{netip.MustParseAddr("10.42.0.99")},
+			myVpnNetworks: []netip.Prefix{netip.MustParsePrefix("10.42.0.0/24")},
+			l:             l,
+		},
+		l:            l,
+		meshDNSReady: func() bool { return meshReady },
+	}
+
+	drv := newMockVpnOSDriver()
+	cfg := defaultVpnPanelConfig()
+	cfg.Enabled = true
+	cfg.Listen = "127.0.0.1:0"
+	cfg.StateDir = t.TempDir()
+
+	p, err := newVpnPanelFromConfig(context.Background(), l, c, ctrl, cfg, drv)
+	require.NoError(t, err)
+	p.Start()
+	defer func() { _ = p.Close() }()
+
+	// 1. meshDNS failed to bind -> loopback-only DNS must NOT be applied to OS, while killswitch still applies.
+	p.applyMu.Lock()
+	code, err := p.applyVpnUpdateLocked(ec, vpnPanelUpdateRequest{
+		DefaultEnabled: ptrBool(true),
+		Killswitch:     ptrBool(true),
+		ManageDNS:      ptrBool(true),
+		DNSServers:     &[]string{"127.0.0.1"},
+	}, nil)
+	p.applyMu.Unlock()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, code)
+
+	require.Len(t, drv.applyCalls, 1)
+	assert.True(t, drv.applyCalls[0].Killswitch)
+	assert.False(t, drv.applyCalls[0].ManageDNS)
+	assert.Empty(t, drv.applyCalls[0].DNSServers)
+	assert.False(t, drv.Status().DNSActive)
+	assert.Empty(t, drv.Status().AppliedDNS)
+
+	// 2. Non-loopback alongside loopback is allowed even if meshDNSReady is false.
+	p.applyMu.Lock()
+	code, err = p.applyVpnUpdateLocked(ec, vpnPanelUpdateRequest{
+		ManageDNS:  ptrBool(true),
+		DNSServers: &[]string{"127.0.0.1", "1.1.1.1"},
+	}, nil)
+	p.applyMu.Unlock()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, code)
+	require.Len(t, drv.applyCalls, 2)
+	assert.True(t, drv.applyCalls[1].ManageDNS)
+	assert.Equal(t, []string{"127.0.0.1", "1.1.1.1"}, drv.Status().AppliedDNS)
+
+	// 3. Once meshDNS is bound, loopback-only DNS applies cleanly.
+	meshReady = true
+	p.applyMu.Lock()
+	code, err = p.applyVpnUpdateLocked(ec, vpnPanelUpdateRequest{
+		ManageDNS:  ptrBool(true),
+		DNSServers: &[]string{"127.0.0.1"},
+	}, nil)
+	p.applyMu.Unlock()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, code)
+	require.Len(t, drv.applyCalls, 3)
+	assert.True(t, drv.applyCalls[2].ManageDNS)
+	assert.Equal(t, []string{"127.0.0.1"}, drv.Status().AppliedDNS)
 }

@@ -35,16 +35,17 @@ type vpnOSCapabilities struct {
 
 // vpnOSApplyRequest describes the desired host-level routing, firewall, and DNS state.
 type vpnOSApplyRequest struct {
-	TunDev           string
-	DefaultViaTunnel bool
-	Killswitch       bool
-	BlockIPv6        bool
-	ManageDNS        bool
-	DNSServers       []netip.Addr
-	BypassCIDRs      []netip.Prefix
-	UnderlayPeers    []netip.Prefix
-	SplitTunnelCIDRs []netip.Prefix
-	SplitDirectCIDRs []netip.Prefix
+	TunDev             string
+	DefaultViaTunnel   bool
+	Killswitch         bool
+	BlockIPv6          bool
+	ManageDNS          bool
+	DNSServers         []netip.Addr
+	DirectDNSUpstreams []netip.Addr
+	BypassCIDRs        []netip.Prefix
+	UnderlayPeers      []netip.Prefix
+	SplitTunnelCIDRs   []netip.Prefix
+	SplitDirectCIDRs   []netip.Prefix
 }
 
 // vpnOSStatus reports live host-level routing, PF killswitch, and DNS status.
@@ -80,6 +81,12 @@ type vpnOSDriver interface {
 	CheckExternalIP(ctx context.Context) vpnExternalIPResult
 }
 
+// vpnOSDirectDynamicSyncer is optionally implemented by OS drivers (such as
+// macOS PF) to synchronously reconcile the memory-only <direct_dynamic> table.
+type vpnOSDirectDynamicSyncer interface {
+	SyncDirectDynamic(prefixes []netip.Prefix) error
+}
+
 func (req vpnOSApplyRequest) isEmpty() bool {
 	return !req.DefaultViaTunnel &&
 		!req.Killswitch &&
@@ -91,6 +98,7 @@ func (req vpnOSApplyRequest) isEmpty() bool {
 
 func (req vpnOSApplyRequest) clone() vpnOSApplyRequest {
 	req.DNSServers = slices.Clone(req.DNSServers)
+	req.DirectDNSUpstreams = slices.Clone(req.DirectDNSUpstreams)
 	req.BypassCIDRs = slices.Clone(req.BypassCIDRs)
 	req.UnderlayPeers = slices.Clone(req.UnderlayPeers)
 	req.SplitTunnelCIDRs = slices.Clone(req.SplitTunnelCIDRs)

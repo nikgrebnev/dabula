@@ -953,13 +953,25 @@ func wireControlPlaneRuntime(
 
 	var meshDNS *MeshDNS
 	if meshDNSCfg.Enabled {
+		var exitClientPtr *exitClient
+		if ifce != nil {
+			exitClientPtr = ifce.exitClient
+		}
+		directExchangeFn, directRebindFn, directCloseFn := newMeshDNSDirectExchange(l, ifce)
 		var err error
 		meshDNS, err = NewMeshDNS(meshDNSCfg, MeshDNSOptions{
-			ExitClient: ifce.exitClient,
-			Logger:     l,
+			ExitClient:             exitClientPtr,
+			DirectUpstreamExchange: directExchangeFn,
+			Logger:                 l,
 		})
 		if err != nil {
+			if directCloseFn != nil {
+				directCloseFn()
+			}
 			return fmt.Errorf("create mesh_dns: %w", err)
+		}
+		if ctrl != nil {
+			ctrl.meshDNSRebind = directRebindFn
 		}
 		c.RegisterReloadCallback(func(nc *config.C, r *config.Reload) {
 			r.RestartRequiredIfChanged("mesh_dns.enabled", "mesh_dns.listen")
@@ -977,14 +989,20 @@ func wireControlPlaneRuntime(
 				r.Failed()
 			}
 		})
-		ctrl.meshDNSStart = func() {
-			if err := meshDNS.Start(ctx); err != nil {
-				l.Error("Failed to start mesh_dns", "listen", meshDNSCfg.Listen, "error", err)
+		if ctrl != nil {
+			ctrl.meshDNSStart = func() {
+				if err := meshDNS.Start(ctx); err != nil {
+					l.Error("Failed to start mesh_dns", "listen", meshDNSCfg.Listen, "error", err)
+				}
 			}
-		}
-		ctrl.meshDNSClose = func() {
-			if err := meshDNS.Close(); err != nil {
-				l.Error("Failed to close mesh_dns", "error", err)
+			ctrl.meshDNSReady = meshDNS.IsBound
+			ctrl.meshDNSClose = func() {
+				if err := meshDNS.Close(); err != nil {
+					l.Error("Failed to close mesh_dns", "error", err)
+				}
+				if directCloseFn != nil {
+					directCloseFn()
+				}
 			}
 		}
 	}

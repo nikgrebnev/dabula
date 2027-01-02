@@ -83,7 +83,9 @@ type Control struct {
 	exitClientStart        func(context.Context)
 	routeTableRegistry     *routetable.Registry
 	meshDNSStart           func()
+	meshDNSReady           func() bool
 	meshDNSClose           func()
+	meshDNSRebind          func()
 	controlPlaneStart      func()
 	controlPlaneClose      func()
 	syncAgentStart         func()
@@ -184,9 +186,6 @@ func (c *Control) Start() error {
 	if c.proxyRouterStart != nil {
 		go c.proxyRouterStart()
 	}
-	if c.vpnPanelStart != nil {
-		go c.vpnPanelStart()
-	}
 	if c.dnsStart != nil {
 		go c.dnsStart()
 	}
@@ -218,11 +217,10 @@ func (c *Control) Start() error {
 		c.exitClientStart(c.ctx)
 	}
 	if c.meshDNSStart != nil {
-		c.runtimeWG.Add(1)
-		go func() {
-			defer c.runtimeWG.Done()
-			c.meshDNSStart()
-		}()
+		c.meshDNSStart()
+	}
+	if c.vpnPanelStart != nil {
+		go c.vpnPanelStart()
 	}
 	if c.controlPlaneStart != nil {
 		c.runtimeWG.Add(1)
@@ -438,6 +436,9 @@ func (c *Control) rebindLocked() error {
 	}
 	if c.f != nil && c.f.directFwd != nil && c.f.ownsDirectFwd {
 		c.f.directFwd.NotifyRebind()
+	}
+	if c.meshDNSRebind != nil {
+		c.meshDNSRebind()
 	}
 
 	// Immediately wake direct-path recovery and path probes for active/relay-only peers.

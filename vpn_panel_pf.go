@@ -68,6 +68,7 @@ type vpnPFConfig struct {
 	ViaNetsFile        string
 	DirectDynamicNets  []netip.Prefix
 	DirectDynamicCount int
+	DirectDNSUpstreams []netip.Addr
 }
 
 // generateDarwinPFConf renders a deterministic, fail-closed macOS PF ruleset
@@ -194,6 +195,18 @@ func generateDarwinPFConf(cfg vpnPFConfig) (string, error) {
 		b.WriteString("\n")
 	}
 
+	// 5b. Root-only DNS pass for mesh_dns direct_upstreams over physical NIC.
+	directDNSv4, directDNSv6 := normalizePFDirectDNSUpstreams(cfg.DirectDNSUpstreams, !cfg.BlockIPv6)
+	if len(directDNSv4) > 0 || len(directDNSv6) > 0 {
+		if len(directDNSv4) > 0 {
+			fmt.Fprintf(&b, "pass out quick inet proto { udp tcp } to { %s } port 53 user 0 keep state\n", joinAddrStrings(directDNSv4))
+		}
+		if !cfg.BlockIPv6 && len(directDNSv6) > 0 {
+			fmt.Fprintf(&b, "pass out quick inet6 proto { udp tcp } to { %s } port 53 user 0 keep state\n", joinAddrStrings(directDNSv6))
+		}
+		b.WriteString("\n")
+	}
+
 	// 6. Layer 3 static via prefixes + pinned DNS servers (block physical leak).
 	if hasViaStatic {
 		b.WriteString("block drop out quick inet to <via_static_nets>\n")
@@ -246,6 +259,42 @@ func rejectZeroPrefixes(tableName string, pfxs []netip.Prefix) error {
 		}
 	}
 	return nil
+}
+
+func normalizePFDirectDNSUpstreams(in []netip.Addr, includeV6 bool) (v4 []netip.Addr, v6 []netip.Addr) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	seen := make(map[netip.Addr]struct{}, len(in))
+	for _, raw := range in {
+		if !raw.IsValid() {
+			continue
+		}
+		ip := raw.Unmap()
+		if !ip.IsValid() || ip.IsUnspecified() || ip.IsLoopback() || ip.Zone() != "" {
+			continue
+		}
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
+		if ip.Is4() {
+			v4 = append(v4, ip)
+		} else if includeV6 && ip.Is6() {
+			v6 = append(v6, ip)
+		}
+	}
+	slices.SortFunc(v4, netip.Addr.Compare)
+	slices.SortFunc(v6, netip.Addr.Compare)
+	return v4, v6
+}
+
+func joinAddrStrings(addrs []netip.Addr) string {
+	items := make([]string, len(addrs))
+	for i, a := range addrs {
+		items[i] = a.String()
+	}
+	return strings.Join(items, ", ")
 }
 
 func isSafePFTablePath(path string) bool {
@@ -1025,7 +1074,12 @@ func collectExitClientPFRoutePolicy(
 
 	var pinnedDNS []netip.Addr
 	if manageDNS && policy.DefaultAction == "direct" && len(dnsServers) > 0 {
-		pinnedDNS = dnsServers
+		for _, ip := range dnsServers {
+			if !ip.IsValid() || ip.IsLoopback() {
+				continue
+			}
+			pinnedDNS = append(pinnedDNS, ip)
+		}
 	}
 	l3Direct, l3Via := computeLayer3StaticSplitPFTables(snap.SplitRoutes, pinnedDNS, includeV6)
 	policy.ViaStaticNets = l3Via

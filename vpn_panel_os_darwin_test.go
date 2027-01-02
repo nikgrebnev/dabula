@@ -984,7 +984,7 @@ func TestDarwinVpnOSDriver_UnderlayIfscopeRoute(t *testing.T) {
 		assert.False(t, fileExists(d.statePath()))
 	})
 
-	t.Run("userspace with existing macOS ifscope default route does not add or delete on Restore", func(t *testing.T) {
+	t.Run("userspace with existing macOS ifscope default route records ownership and deletes on Restore", func(t *testing.T) {
 		pfEnabled := false
 		var cmds []string
 		d := newTestDarwinDriver(t, func(name string, args ...string) (string, error) {
@@ -1021,15 +1021,58 @@ func TestDarwinVpnOSDriver_UnderlayIfscopeRoute(t *testing.T) {
 		for _, c := range cmds {
 			assert.NotContains(t, c, "add -ifscope")
 		}
+		assert.Equal(t, "en0", d.state.UnderlayIfscopeIface)
+		assert.Equal(t, "192.168.0.1", d.state.UnderlayIfscopeGW)
 		persisted := readPersistedStateMap(t, d.statePath())
-		assert.Nil(t, persisted["underlayIfscopeIface"])
-		assert.Nil(t, persisted["underlayIfscopeGW"])
+		assert.Equal(t, "en0", persisted["underlayIfscopeIface"])
+		assert.Equal(t, "192.168.0.1", persisted["underlayIfscopeGW"])
 
 		cmds = nil
 		require.NoError(t, d.Restore())
-		for _, c := range cmds {
-			assert.NotContains(t, c, "delete -ifscope")
-		}
+		assert.Contains(t, cmds, "route -n delete -ifscope en0 default 192.168.0.1")
+	})
+
+	t.Run("userspace when route add -ifscope returns File exists still records ownership", func(t *testing.T) {
+		pfEnabled := false
+		var cmds []string
+		d := newTestDarwinDriver(t, func(name string, args ...string) (string, error) {
+			cmds = append(cmds, name+" "+strings.Join(args, " "))
+			switch {
+			case name == "route" && len(args) == 3 && args[1] == "get" && args[2] == "default":
+				return "gateway: 192.168.0.1\ninterface: en0\n", nil
+			case name == "route" && len(args) == 5 && args[1] == "get" && args[2] == "-ifscope" && args[3] == "en0" && args[4] == "default":
+				return "route: writing to routing socket: not in table\n", errors.New("exit status 1")
+			case name == "route" && len(args) == 6 && args[1] == "add" && args[2] == "-ifscope" && args[3] == "en0" && args[4] == "default" && args[5] == "192.168.0.1":
+				return "route: writing to routing socket: File exists\n", errors.New("exit status 1")
+			case name == "networksetup" && len(args) >= 1 && args[0] == "-listnetworkserviceorder":
+				return "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n", nil
+			case name == "netstat":
+				return "192.168.0/24       link#14            UCS            en0\n", nil
+			case name == "pfctl" && len(args) == 2 && args[0] == "-s" && args[1] == "info":
+				if pfEnabled {
+					return "Status: Enabled\n", nil
+				}
+				return "Status: Disabled\n", nil
+			case name == "pfctl" && len(args) >= 2 && args[0] == "-E":
+				pfEnabled = true
+				return "pf enabled\nToken : 112233\n", nil
+			}
+			return "", nil
+		})
+
+		require.NoError(t, d.ApplyWithPolicy(vpnOSApplyRequest{
+			TunDev:           "utun5",
+			DefaultViaTunnel: true,
+		}, vpnOSRoutePolicy{
+			DefaultAction: "direct",
+			DirectMode:    "userspace",
+		}))
+		assert.Contains(t, cmds, "route -n add -ifscope en0 default 192.168.0.1")
+		assert.Equal(t, "en0", d.state.UnderlayIfscopeIface)
+		assert.Equal(t, "192.168.0.1", d.state.UnderlayIfscopeGW)
+		persisted := readPersistedStateMap(t, d.statePath())
+		assert.Equal(t, "en0", persisted["underlayIfscopeIface"])
+		assert.Equal(t, "192.168.0.1", persisted["underlayIfscopeGW"])
 	})
 
 	t.Run("userspace when route get -ifscope returns exit 0 without IFSCOPE flag adds route and records ownership", func(t *testing.T) {
@@ -1212,5 +1255,304 @@ func TestDarwinVpnOSDriver_UnderlayIfscopeRoute(t *testing.T) {
 		require.NoError(t, d.Recover())
 		assert.Contains(t, cmds, "route -n delete -ifscope en0 default 192.168.0.1")
 		assert.False(t, fileExists(d.statePath()))
+	})
+}
+
+func TestParseDarwinDefaultRouteAndFallback(t *testing.T) {
+	t.Run("parseDarwinDefaultRoute prefers global non-I, falls back to IFSCOPE, skips link/lo/utun/excludeDev", func(t *testing.T) {
+		netstatDual := `Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            127.0.0.1          UGScIg                lo0
+default            link#20            UCSIg             utun4
+default            10.8.0.1           UGScg             utun5
+default            192.168.1.1        UGScIg                en0
+default            10.0.0.1           UGScg                 en8
+`
+		gw, iface := parseDarwinDefaultRoute(netstatDual, "utun5")
+		assert.Equal(t, netip.MustParseAddr("10.0.0.1"), gw)
+		assert.Equal(t, "en8", iface)
+
+		netstatIfscopeOnly := `Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            link#23            UCSIg           bridge100
+default            10.8.0.1           UGScg             utun5
+default            192.168.1.1        UGScIg                en0
+`
+		gw, iface = parseDarwinDefaultRoute(netstatIfscopeOnly, "utun5")
+		assert.Equal(t, netip.MustParseAddr("192.168.1.1"), gw)
+		assert.Equal(t, "en0", iface)
+
+		netstatExcluded := `Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            10.8.0.1           UGScg             utun5
+default            10.9.0.1           UGScg             feth0
+`
+		gw, iface = parseDarwinDefaultRoute(netstatExcluded, "feth0")
+		assert.False(t, gw.IsValid())
+		assert.Empty(t, iface)
+	})
+
+	t.Run("ProbePhysicalGateway and refreshUnderlayLocked fall back to netstat IFSCOPE when route get default is not in table", func(t *testing.T) {
+		netstatOut := "Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\ndefault            192.168.1.1        UGScIg                en0\n"
+		d := newTestDarwinDriver(t, func(name string, args ...string) (string, error) {
+			switch {
+			case name == "route" && len(args) == 3 && args[1] == "get" && args[2] == "default":
+				return "route: writing to routing socket: not in table\n", errors.New("exit status 1")
+			case name == "netstat" && len(args) == 3 && args[0] == "-rn" && args[1] == "-f" && args[2] == "inet":
+				return netstatOut, nil
+			case name == "networksetup" && len(args) >= 1 && args[0] == "-listnetworkserviceorder":
+				return "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n", nil
+			}
+			return "", nil
+		})
+		d.state.TunDev = "utun5"
+
+		gw, iface, ok := d.ProbePhysicalGateway()
+		assert.True(t, ok)
+		assert.Equal(t, "192.168.1.1", gw)
+		assert.Equal(t, "en0", iface)
+
+		require.NoError(t, d.refreshUnderlayLocked("utun5"))
+		assert.Equal(t, "192.168.1.1", d.state.OrigGW)
+		assert.Equal(t, "en0", d.state.OrigIface)
+		assert.Equal(t, "Wi-Fi", d.state.OrigService)
+
+		// Only utun in netstat -> returns errNoPhysicalGateway and Probe returns false.
+		netstatOut = "Routing tables\n\nInternet:\nDestination        Gateway            Flags               Netif Expire\ndefault            10.8.0.1           UGScg             utun5\n"
+		_, _, ok = d.ProbePhysicalGateway()
+		assert.False(t, ok)
+
+		err := d.refreshUnderlayLocked("utun5")
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, errNoPhysicalGateway))
+	})
+}
+
+func TestDarwinVpnOSDriver_SyncDirectDynamic(t *testing.T) {
+	var cmds []string
+	pfEnabled := false
+	d := newTestDarwinDriver(t, func(name string, args ...string) (string, error) {
+		cmds = append(cmds, name+" "+strings.Join(args, " "))
+		switch {
+		case name == "route" && len(args) >= 3 && args[1] == "get":
+			return "gateway: 192.168.1.1\ninterface: en0\n", nil
+		case name == "networksetup" && len(args) >= 1 && args[0] == "-listnetworkserviceorder":
+			return "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n", nil
+		case name == "pfctl" && len(args) == 2 && args[0] == "-s" && args[1] == "info":
+			if pfEnabled {
+				return "Status: Enabled for 0 days 00:01:00\n", nil
+			}
+			return "Status: Disabled\n", nil
+		case name == "pfctl" && len(args) >= 2 && args[0] == "-E":
+			pfEnabled = true
+			return "pf enabled\nToken : 11223344\n", nil
+		}
+		return "", nil
+	})
+
+	p1 := netip.MustParsePrefix("198.51.100.10/32")
+	p2 := netip.MustParsePrefix("203.0.113.5/32")
+	p6 := netip.MustParsePrefix("2001:db8::1/128")
+
+	// Before Apply, SyncDirectDynamic is a no-op.
+	require.NoError(t, d.SyncDirectDynamic([]netip.Prefix{p1}))
+	assert.Empty(t, cmds)
+
+	require.NoError(t, d.ApplyWithPolicy(vpnOSApplyRequest{
+		TunDev:           "utun5",
+		DefaultViaTunnel: true,
+		Killswitch:       true,
+		BlockIPv6:        true,
+	}, vpnOSRoutePolicy{DefaultAction: "exit"}))
+	cmds = nil
+
+	// First sync with prefixes replaces <direct_dynamic> (filtering IPv6 when IPv6Blocked=true).
+	require.NoError(t, d.SyncDirectDynamic([]netip.Prefix{p2, p6, p1}))
+	assert.Equal(t, []string{
+		"pfctl -t direct_dynamic -T replace 198.51.100.10/32 203.0.113.5/32",
+	}, cmds)
+
+	// Identical normalized set skips pfctl completely.
+	cmds = nil
+	require.NoError(t, d.SyncDirectDynamic([]netip.Prefix{p1, p2, p6}))
+	assert.Empty(t, cmds)
+
+	// Clearing removes entries via pfctl -t direct_dynamic -T flush and checks PF states, then second clear skips.
+	cmds = nil
+	require.NoError(t, d.SyncDirectDynamic(nil))
+	assert.Equal(t, []string{
+		"pfctl -t direct_dynamic -T flush",
+		"pfctl -s states",
+	}, cmds)
+
+	cmds = nil
+	require.NoError(t, d.SyncDirectDynamic(nil))
+	assert.Empty(t, cmds)
+}
+
+func TestDarwinVpnOSDriver_DirectDynamicHardening(t *testing.T) {
+	p1 := netip.MustParsePrefix("198.51.100.10/32")
+	p2 := netip.MustParsePrefix("203.0.113.5/32")
+
+	t.Run("initial ApplyWithPolicy flushes stale kernel <direct_dynamic> when directDynamic is empty", func(t *testing.T) {
+		var cmds []string
+		pfEnabled := false
+		d := newTestDarwinDriver(t, func(name string, args ...string) (string, error) {
+			cmds = append(cmds, name+" "+strings.Join(args, " "))
+			switch {
+			case name == "route" && len(args) >= 3 && args[1] == "get":
+				return "gateway: 192.168.1.1\ninterface: en0\n", nil
+			case name == "networksetup" && len(args) >= 1 && args[0] == "-listnetworkserviceorder":
+				return "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n", nil
+			case name == "pfctl" && len(args) == 2 && args[0] == "-s" && args[1] == "info":
+				if pfEnabled {
+					return "Status: Enabled for 0 days 00:01:00\n", nil
+				}
+				return "Status: Disabled\n", nil
+			case name == "pfctl" && len(args) >= 2 && args[0] == "-E":
+				pfEnabled = true
+				return "pf enabled\nToken : 11223344\n", nil
+			}
+			return "", nil
+		})
+
+		require.NoError(t, d.ApplyWithPolicy(vpnOSApplyRequest{
+			TunDev:           "utun5",
+			DefaultViaTunnel: true,
+			Killswitch:       true,
+		}, vpnOSRoutePolicy{DefaultAction: "exit"}))
+		assert.Contains(t, cmds, "pfctl -t direct_dynamic -T flush")
+
+		// Subsequent ApplyWithPolicy with still-empty directDynamic skips redundant flush.
+		cmds = nil
+		require.NoError(t, d.ApplyWithPolicy(vpnOSApplyRequest{
+			TunDev:           "utun5",
+			DefaultViaTunnel: true,
+			Killswitch:       true,
+		}, vpnOSRoutePolicy{DefaultAction: "exit"}))
+		assert.NotContains(t, cmds, "pfctl -t direct_dynamic -T flush")
+	})
+
+	t.Run("applyPFLocked error on direct_dynamic does not advance lastDirectDynamic or hasLastDirectDynamic", func(t *testing.T) {
+		pfEnabled := false
+		failDyn := true
+		d := newTestDarwinDriver(t, func(name string, args ...string) (string, error) {
+			switch {
+			case name == "route" && len(args) >= 3 && args[1] == "get":
+				return "gateway: 192.168.1.1\ninterface: en0\n", nil
+			case name == "networksetup" && len(args) >= 1 && args[0] == "-listnetworkserviceorder":
+				return "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n", nil
+			case name == "pfctl" && len(args) == 2 && args[0] == "-s" && args[1] == "info":
+				if pfEnabled {
+					return "Status: Enabled for 0 days 00:01:00\n", nil
+				}
+				return "Status: Disabled\n", nil
+			case name == "pfctl" && len(args) >= 2 && args[0] == "-E":
+				pfEnabled = true
+				return "pf enabled\nToken : 11223344\n", nil
+			case name == "pfctl" && len(args) >= 4 && args[0] == "-t" && args[1] == "direct_dynamic":
+				if failDyn {
+					return "pfctl: table error", errors.New("exit status 1")
+				}
+			}
+			return "", nil
+		})
+
+		err := d.ApplyWithPolicy(vpnOSApplyRequest{
+			TunDev:           "utun5",
+			DefaultViaTunnel: true,
+			Killswitch:       true,
+		}, vpnOSRoutePolicy{
+			DefaultAction:     "exit",
+			DirectDynamicNets: []netip.Prefix{p1},
+		})
+		require.Error(t, err)
+		assert.False(t, d.hasLastDirectDynamic)
+		assert.Nil(t, d.lastDirectDynamic)
+
+		// Succeeds once pfctl stops failing, then failing flush preserves hasLastDirectDynamic/lastDirectDynamic.
+		failDyn = false
+		require.NoError(t, d.ApplyWithPolicy(vpnOSApplyRequest{
+			TunDev:           "utun5",
+			DefaultViaTunnel: true,
+			Killswitch:       true,
+		}, vpnOSRoutePolicy{
+			DefaultAction:     "exit",
+			DirectDynamicNets: []netip.Prefix{p1},
+		}))
+		assert.True(t, d.hasLastDirectDynamic)
+		assert.Equal(t, []netip.Prefix{p1}, d.lastDirectDynamic)
+
+		failDyn = true
+		err = d.ApplyWithPolicy(vpnOSApplyRequest{
+			TunDev:           "utun5",
+			DefaultViaTunnel: true,
+			Killswitch:       true,
+		}, vpnOSRoutePolicy{DefaultAction: "exit"})
+		require.Error(t, err)
+		assert.True(t, d.hasLastDirectDynamic)
+		assert.Equal(t, []netip.Prefix{p1}, d.lastDirectDynamic)
+	})
+
+	t.Run("SyncDirectDynamic kills PF states for removed dynamic direct prefixes", func(t *testing.T) {
+		var cmds []string
+		pfEnabled := false
+		pfStates := "all tcp 192.168.1.50:51000 -> 198.51.100.10:443 ESTABLISHED:ESTABLISHED\n" +
+			"all tcp 192.168.1.50:51001 -> 203.0.113.5:443 ESTABLISHED:ESTABLISHED\n"
+		d := newTestDarwinDriver(t, func(name string, args ...string) (string, error) {
+			cmds = append(cmds, name+" "+strings.Join(args, " "))
+			switch {
+			case name == "route" && len(args) >= 3 && args[1] == "get":
+				return "gateway: 192.168.1.1\ninterface: en0\n", nil
+			case name == "networksetup" && len(args) >= 1 && args[0] == "-listnetworkserviceorder":
+				return "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n", nil
+			case name == "pfctl" && len(args) == 2 && args[0] == "-s" && args[1] == "info":
+				if pfEnabled {
+					return "Status: Enabled for 0 days 00:01:00\n", nil
+				}
+				return "Status: Disabled\n", nil
+			case name == "pfctl" && len(args) >= 2 && args[0] == "-E":
+				pfEnabled = true
+				return "pf enabled\nToken : 11223344\n", nil
+			case name == "pfctl" && len(args) == 2 && args[0] == "-s" && args[1] == "states":
+				return pfStates, nil
+			}
+			return "", nil
+		})
+
+		require.NoError(t, d.ApplyWithPolicy(vpnOSApplyRequest{
+			TunDev:           "utun5",
+			DefaultViaTunnel: true,
+			Killswitch:       true,
+			BlockIPv6:        true,
+		}, vpnOSRoutePolicy{
+			DefaultAction:     "exit",
+			DirectDynamicNets: []netip.Prefix{p1, p2},
+		}))
+
+		// Shrink {p1, p2} -> {p1}: only p2 (203.0.113.5) should have its PF states killed.
+		cmds = nil
+		require.NoError(t, d.SyncDirectDynamic([]netip.Prefix{p1}))
+		assert.Equal(t, []string{
+			"pfctl -t direct_dynamic -T replace 198.51.100.10/32",
+			"pfctl -s states",
+			"pfctl -k 0.0.0.0/0 -k 203.0.113.5",
+		}, cmds)
+
+		// Clear {p1} -> nil: flushes table and kills p1 (198.51.100.10) states.
+		pfStates = "all tcp 192.168.1.50:51000 -> 198.51.100.10:443 ESTABLISHED:ESTABLISHED\n"
+		cmds = nil
+		require.NoError(t, d.SyncDirectDynamic(nil))
+		assert.Equal(t, []string{
+			"pfctl -t direct_dynamic -T flush",
+			"pfctl -s states",
+			"pfctl -k 0.0.0.0/0 -k 198.51.100.10",
+		}, cmds)
 	})
 }

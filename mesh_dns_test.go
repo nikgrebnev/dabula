@@ -4,6 +4,8 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -689,4 +691,144 @@ func TestMeshDNS_ConcurrentStartCloseRace(t *testing.T) {
 		cancel()
 		require.NoError(t, m.Close())
 	}
+}
+
+func TestMeshDNS_PatternsFileMatchSubdomainsAndDirectUpstreams(t *testing.T) {
+	t.Run("parses patterns_file ignoring comments and match_subdomains matches apex and subdomains", func(t *testing.T) {
+		dir := t.TempDir()
+		patFile := filepath.Join(dir, "direct_domains.txt")
+		require.NoError(t, os.WriteFile(patFile, []byte(`
+# Streaming direct bypass list
+twitch.tv # primary site
+
+  ttvnw.net   # CDN segments
+d1g1f25tn8m2e6.cloudfront.net
+`), 0o600))
+
+		c := config.NewC(nil)
+		require.NoError(t, c.LoadString(`
+mesh_dns:
+  enabled: true
+  upstreams: ["1.1.1.1:53"]
+  direct_upstreams: ["77.88.8.8:53", "1.1.1.1:53"]
+  domain_routes:
+    - patterns_file: "`+patFile+`"
+      match_subdomains: true
+      action: "direct"
+    - pattern: "bare.example"
+      match_subdomains: true
+      action: "direct"
+    - pattern: "exact-only.example"
+      action: "direct"
+`))
+		cfg, err := parseMeshDNSConfig(c)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"77.88.8.8:53", "1.1.1.1:53"}, cfg.DirectUpstreams)
+
+		m, err := NewMeshDNS(cfg, MeshDNSOptions{})
+		require.NoError(t, err)
+
+		for _, hit := range []string{
+			"twitch.tv",
+			"www.twitch.tv",
+			"usher.ttvnw.net",
+			"video-weaver.arn03.hls.ttvnw.net",
+			"d1g1f25tn8m2e6.cloudfront.net",
+			"bare.example",
+			"sub.bare.example",
+			"exact-only.example",
+		} {
+			r, ok := m.MatchDomainRoute(hit)
+			require.True(t, ok, "expected %q to match direct route", hit)
+			assert.Equal(t, "direct", r.Action)
+		}
+
+		_, ok := m.MatchDomainRoute("sub.exact-only.example")
+		assert.False(t, ok, "exact-only.example without match_subdomains must not match subdomains")
+		_, ok = m.MatchDomainRoute("nottwitch.tv")
+		assert.False(t, ok)
+	})
+
+	t.Run("direct_upstreams defaults to upstreams when omitted", func(t *testing.T) {
+		c := config.NewC(nil)
+		require.NoError(t, c.LoadString(`
+mesh_dns:
+  enabled: true
+  upstreams: ["9.9.9.9:53"]
+`))
+		cfg, err := parseMeshDNSConfig(c)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"9.9.9.9:53"}, cfg.DirectUpstreams)
+	})
+
+	t.Run("DirectUpstreamExchange used ONLY for action direct rules", func(t *testing.T) {
+		exit1 := netip.MustParseAddr("10.100.0.1")
+		ec, err := newExitClient(exitClientOptions{
+			Config: ExitClientConfig{
+				DefaultEnabled: true,
+				Exits:          []netip.Addr{exit1},
+			},
+		})
+		require.NoError(t, err)
+
+		var directCalls, normalCalls atomic.Int32
+		var lastDirectUpstreams, lastNormalUpstreams []string
+
+		m, err := NewMeshDNS(MeshDNSConfig{
+			Enabled:         true,
+			Upstreams:       []string{"1.1.1.1:53"},
+			DirectUpstreams: []string{"77.88.8.8:53"},
+			DomainRoutes: []MeshDomainRoute{
+				{Pattern: "*.twitch.tv", Action: "direct"},
+				{Pattern: "*.work.example", ExitIP: exit1},
+			},
+		}, MeshDNSOptions{
+			ExitClient:                  ec,
+			RouteUnmatchedViaActiveExit: true,
+			DirectUpstreamExchange: func(ctx context.Context, req *dns.Msg, upstreams []string) (*dns.Msg, error) {
+				directCalls.Add(1)
+				lastDirectUpstreams = append([]string(nil), upstreams...)
+				resp := new(dns.Msg)
+				resp.SetReply(req)
+				resp.Answer = []dns.RR{
+					&dns.A{Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 120}, A: net.ParseIP("198.51.100.10")},
+				}
+				return resp, nil
+			},
+			UpstreamExchange: func(ctx context.Context, req *dns.Msg, targetExit netip.Addr, upstreams []string) (*dns.Msg, error) {
+				normalCalls.Add(1)
+				lastNormalUpstreams = append([]string(nil), upstreams...)
+				resp := new(dns.Msg)
+				resp.SetReply(req)
+				resp.Answer = []dns.RR{
+					&dns.A{Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 120}, A: net.ParseIP("203.0.113.20")},
+				}
+				return resp, nil
+			},
+		})
+		require.NoError(t, err)
+
+		qDirect := new(dns.Msg)
+		qDirect.SetQuestion("usher.twitch.tv.", dns.TypeA)
+		resp := m.HandleQuery(context.Background(), qDirect)
+		require.Equal(t, dns.RcodeSuccess, resp.Rcode)
+		assert.Equal(t, int32(1), directCalls.Load())
+		assert.Equal(t, int32(0), normalCalls.Load())
+		assert.Equal(t, []string{"77.88.8.8:53"}, lastDirectUpstreams)
+
+		qUnmatched := new(dns.Msg)
+		qUnmatched.SetQuestion("example.com.", dns.TypeA)
+		resp = m.HandleQuery(context.Background(), qUnmatched)
+		require.Equal(t, dns.RcodeSuccess, resp.Rcode)
+		assert.Equal(t, int32(1), directCalls.Load())
+		assert.Equal(t, int32(1), normalCalls.Load())
+		assert.Equal(t, []string{"1.1.1.1:53"}, lastNormalUpstreams)
+
+		qExit := new(dns.Msg)
+		qExit.SetQuestion("api.work.example.", dns.TypeA)
+		resp = m.HandleQuery(context.Background(), qExit)
+		require.Equal(t, dns.RcodeSuccess, resp.Rcode)
+		assert.Equal(t, int32(1), directCalls.Load())
+		assert.Equal(t, int32(2), normalCalls.Load())
+	})
 }

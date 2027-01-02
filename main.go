@@ -712,6 +712,9 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 			if ifce.directFwd != nil && ifce.ownsDirectFwd {
 				ifce.directFwd.NotifyRebind()
 			}
+			if ctrl.meshDNSRebind != nil {
+				ctrl.meshDNSRebind()
+			}
 			ifce.rebindEpoch.Add(1)
 			ifce.ResetDirectRecoveryAndWakePathProbes()
 		}

@@ -451,11 +451,12 @@ type exitClient struct {
 	directSuppressed    bool
 	blockingRouteSets   []string
 
-	rtReg            *routetable.Registry
-	ownsRTReg        bool
-	assetResolver    func(assetID string) (string, bool)
-	onRouteChange    func()
-	onConfigReloaded func()
+	rtReg                 *routetable.Registry
+	ownsRTReg             bool
+	assetResolver         func(assetID string) (string, bool)
+	onRouteChange         func()
+	onDynamicRoutesChange func()
+	onConfigReloaded      func()
 
 	started    bool
 	closed     bool
@@ -2736,7 +2737,6 @@ func (ec *exitClient) UpsertDynamicSplitRoutes(entries []DynamicSplitRouteEntry)
 
 	now := ec.now()
 	ec.mu.Lock()
-	defer ec.mu.Unlock()
 
 	knownExits := ec.knownExitIPsLocked()
 	blocked := ec.effectiveBlockedSetLocked()
@@ -2770,8 +2770,14 @@ func (ec *exitClient) UpsertDynamicSplitRoutes(entries []DynamicSplitRouteEntry)
 	pruned := ec.pruneDynamicSplitRoutesLocked(now)
 	changed := pruned > 0
 	if len(valid) == 0 {
+		var onDyn func()
 		if changed {
 			ec.publishSnapshotLocked()
+			onDyn = ec.onDynamicRoutesChange
+		}
+		ec.mu.Unlock()
+		if changed && onDyn != nil {
+			onDyn()
 		}
 		return 0
 	}
@@ -2809,8 +2815,14 @@ func (ec *exitClient) UpsertDynamicSplitRoutes(entries []DynamicSplitRouteEntry)
 		}
 		changed = true
 	}
+	var onDyn func()
 	if changed {
 		ec.publishSnapshotLocked()
+		onDyn = ec.onDynamicRoutesChange
+	}
+	ec.mu.Unlock()
+	if changed && onDyn != nil {
+		onDyn()
 	}
 	return len(valid)
 }
@@ -2924,11 +2936,15 @@ func (ec *exitClient) PruneDynamicSplitRoutes(now time.Time) int {
 		now = ec.now()
 	}
 	ec.mu.Lock()
-	defer ec.mu.Unlock()
-
 	removed := ec.pruneDynamicSplitRoutesLocked(now)
+	var onDyn func()
 	if removed > 0 {
 		ec.publishSnapshotLocked()
+		onDyn = ec.onDynamicRoutesChange
+	}
+	ec.mu.Unlock()
+	if removed > 0 && onDyn != nil {
+		onDyn()
 	}
 	return removed
 }
@@ -2954,12 +2970,43 @@ func (ec *exitClient) ClearDynamicSplitRoutes() {
 		return
 	}
 	ec.mu.Lock()
-	defer ec.mu.Unlock()
 	if len(ec.dynamicRoutes) == 0 {
+		ec.mu.Unlock()
 		return
 	}
 	clear(ec.dynamicRoutes)
 	ec.publishSnapshotLocked()
+	onDyn := ec.onDynamicRoutesChange
+	ec.mu.Unlock()
+	if onDyn != nil {
+		onDyn()
+	}
+}
+
+// DynamicDirectPrefixes returns a sorted copy of currently unexpired dynamic
+// direct-routed prefixes.
+func (ec *exitClient) DynamicDirectPrefixes() []netip.Prefix {
+	if ec == nil {
+		return nil
+	}
+	now := ec.now()
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+	if len(ec.dynamicRoutes) == 0 {
+		return nil
+	}
+	out := make([]netip.Prefix, 0, len(ec.dynamicRoutes))
+	for pfx, dr := range ec.dynamicRoutes {
+		if !dr.route.Direct {
+			continue
+		}
+		if !dr.expiresAt.IsZero() && !dr.expiresAt.After(now) {
+			continue
+		}
+		out = append(out, pfx)
+	}
+	slices.SortFunc(out, comparePrefixes)
+	return out
 }
 
 // DynamicSplitRouteCount returns the number of currently unexpired dynamic
@@ -3275,6 +3322,17 @@ func (ec *exitClient) SetOnChange(fn func()) {
 	}
 	ec.mu.Lock()
 	ec.onRouteChange = fn
+	ec.mu.Unlock()
+}
+
+// SetOnDynamicRoutesChange registers a synchronous notification callback invoked
+// outside ec.mu when dynamic split routes change without bumping ec.gen.
+func (ec *exitClient) SetOnDynamicRoutesChange(fn func()) {
+	if ec == nil {
+		return
+	}
+	ec.mu.Lock()
+	ec.onDynamicRoutesChange = fn
 	ec.mu.Unlock()
 }
 

@@ -14,20 +14,28 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/miekg/dns"
 	"github.com/slackhq/nebula/overlay"
 	"golang.org/x/sys/unix"
 )
 
-const darwinNetstatTimeout = 2 * time.Second
+const (
+	darwinNetstatTimeout      = 2 * time.Second
+	darwinLazyRefreshInterval = 2 * time.Second
+)
 
 type darwinUnderlayDialer struct {
 	l          *slog.Logger
 	excludeDev string
 	runCmd     func(name string, args ...string) (string, error)
 	ifaceIndex func(name string) (int32, error)
+	nowFn      func() time.Time
 
 	ifIndex4 atomic.Int32
 	ifIndex6 atomic.Int32
+
+	refreshMu     sync.Mutex
+	lastRefreshNs atomic.Int64
 
 	closed    atomic.Bool
 	closeOnce sync.Once
@@ -60,7 +68,15 @@ func (d *darwinUnderlayDialer) DialControl(network, address string, c syscall.Ra
 		idx = int(d.ifIndex6.Load())
 	}
 	if idx <= 0 {
-		return nil
+		d.maybeLazyRefresh()
+		if isV4 {
+			idx = int(d.ifIndex4.Load())
+		} else {
+			idx = int(d.ifIndex6.Load())
+		}
+		if idx <= 0 {
+			return nil
+		}
 	}
 
 	var sockErr error
@@ -95,7 +111,44 @@ func (d *darwinUnderlayDialer) Close() error {
 	return nil
 }
 
+func (d *darwinUnderlayDialer) now() time.Time {
+	if d.nowFn != nil {
+		return d.nowFn()
+	}
+	return time.Now()
+}
+
+func (d *darwinUnderlayDialer) maybeLazyRefresh() {
+	if d == nil || d.closed.Load() {
+		return
+	}
+	nowNs := d.now().UnixNano()
+	if prev := d.lastRefreshNs.Load(); prev != 0 && nowNs-prev < int64(darwinLazyRefreshInterval) {
+		return
+	}
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	if d.closed.Load() {
+		return
+	}
+	nowNs = d.now().UnixNano()
+	if prev := d.lastRefreshNs.Load(); prev != 0 && nowNs-prev < int64(darwinLazyRefreshInterval) {
+		return
+	}
+	d.refreshLocked()
+}
+
 func (d *darwinUnderlayDialer) refresh() {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	d.refreshLocked()
+}
+
+func (d *darwinUnderlayDialer) refreshLocked() {
+	if d.closed.Load() {
+		return
+	}
+	d.lastRefreshNs.Store(d.now().UnixNano())
 	idx4 := d.discoverDefaultIfIndex("inet")
 	idx6 := d.discoverDefaultIfIndex("inet6")
 	d.ifIndex4.Store(idx4)
@@ -106,6 +159,9 @@ func (d *darwinUnderlayDialer) refresh() {
 }
 
 func (d *darwinUnderlayDialer) discoverDefaultIfIndex(family string) int32 {
+	if d.runCmd == nil || d.ifaceIndex == nil {
+		return 0
+	}
 	out, err := d.runCmd("netstat", "-rn", "-f", family)
 	if err != nil {
 		if d.l != nil {
@@ -130,10 +186,11 @@ func (d *darwinUnderlayDialer) discoverDefaultIfIndex(family string) int32 {
 // parseDarwinDefaultIface extracts the preferred physical default-route
 // interface name from `netstat -rn -f inet` or `netstat -rn -f inet6` output.
 // It excludes loopback, TUN interfaces, excludeDev, link-local (`link#`)
-// gateways, and non-gateway routes, preferring IFSCOPE (`I`-flagged) physical
-// default routes when present.
+// gateways, and non-gateway routes, preferring non-IFSCOPE global physical
+// default routes and falling back to IFSCOPE (`I`-flagged) physical default
+// routes only when no non-excluded global default route exists.
 func parseDarwinDefaultIface(out string, excludeDev string) string {
-	var firstPhysical string
+	var firstIfscope string
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 4 {
@@ -154,14 +211,14 @@ func parseDarwinDefaultIface(out string, excludeDev string) string {
 		if isExcludedDarwinUnderlayIface(iface, excludeDev) {
 			continue
 		}
-		if strings.Contains(flags, "I") {
+		if !strings.Contains(flags, "I") {
 			return iface
 		}
-		if firstPhysical == "" {
-			firstPhysical = iface
+		if firstIfscope == "" {
+			firstIfscope = iface
 		}
 	}
-	return firstPhysical
+	return firstIfscope
 }
 
 func isExcludedDarwinUnderlayIface(iface, excludeDev string) bool {
@@ -222,4 +279,45 @@ func lookupDarwinIfaceIndex(name string) (int32, error) {
 		return 0, nil
 	}
 	return int32(ifi.Index), nil
+}
+
+func newMeshDNSDirectExchange(l *slog.Logger, ifce *Interface) (
+	exchangeFn func(ctx context.Context, req *dns.Msg, upstreams []string) (*dns.Msg, error),
+	rebindFn func(),
+	closeFn func(),
+) {
+	var (
+		dialer directUnderlayDialer
+		owned  bool
+	)
+	if ifce != nil && ifce.directFwd != nil && ifce.directFwd.underlayDialer != nil {
+		dialer = ifce.directFwd.underlayDialer
+	} else {
+		var dev overlay.Device
+		if ifce != nil {
+			dev = ifce.inside
+		}
+		d, err := newDirectUnderlayDialer(l, dev, nil, directUnderlayConfig{})
+		if err != nil {
+			if l != nil {
+				l.Warn("Failed to create macOS underlay dialer for mesh_dns direct exchange", "error", err)
+			}
+			return nil, nil, nil
+		}
+		dialer = d
+		owned = true
+	}
+	if dialer == nil {
+		return nil, nil, nil
+	}
+	exchangeFn = func(ctx context.Context, req *dns.Msg, upstreams []string) (*dns.Msg, error) {
+		return exchangeMeshDNSUpstreamsWithDialControl(ctx, req, upstreams, dialer.DialControl)
+	}
+	if owned || ifce == nil || !ifce.ownsDirectFwd {
+		rebindFn = dialer.NotifyRebind
+	}
+	if owned {
+		closeFn = func() { _ = dialer.Close() }
+	}
+	return exchangeFn, rebindFn, closeFn
 }

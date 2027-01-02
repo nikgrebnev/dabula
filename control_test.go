@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -522,4 +523,39 @@ func TestControl_MobileStatus_ExitHopPathAndJSON(t *testing.T) {
 	assert.NotContains(t, parsed.Exits[4], "via")
 	assert.NotContains(t, parsed.Exits[4], "chain")
 	assert.NotContains(t, parsed.Exits[4], "loss_pct")
+}
+
+func TestControl_StartRunsMeshDNSBeforeVpnPanel(t *testing.T) {
+	c, _, _ := newReadyControl(t)
+
+	meshDNS, err := NewMeshDNS(MeshDNSConfig{
+		Enabled: true,
+		Listen:  "127.0.0.1:0",
+	}, MeshDNSOptions{Logger: test.NewLogger()})
+	require.NoError(t, err)
+	defer func() { _ = meshDNS.Close() }()
+
+	var meshStartedBeforePanel atomic.Bool
+	panelDone := make(chan struct{})
+
+	c.meshDNSStart = func() {
+		require.NoError(t, meshDNS.Start(c.ctx))
+	}
+	c.meshDNSReady = meshDNS.IsBound
+	c.meshDNSClose = func() { _ = meshDNS.Close() }
+	c.vpnPanelStart = func() {
+		defer close(panelDone)
+		meshStartedBeforePanel.Store(c.meshDNSReady())
+	}
+
+	require.NoError(t, c.Start())
+	select {
+	case <-panelDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for vpnPanelStart")
+	}
+	assert.True(t, meshStartedBeforePanel.Load(), "mesh_dns must be bound before vpnPanelStart runs")
+	assert.True(t, meshDNS.IsBound())
+
+	c.Stop()
 }

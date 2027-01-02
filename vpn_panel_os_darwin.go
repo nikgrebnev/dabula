@@ -92,6 +92,7 @@ type darwinVpnOSDriver struct {
 
 	hasLastPFPolicy      bool
 	hasLastDirectDynamic bool
+	lastDirectDynamic    []netip.Prefix
 	lastDefaultAction    string
 	lastPendingSync      bool
 	lastDirectAllowed    *bart.Lite
@@ -349,13 +350,9 @@ func (d *darwinVpnOSDriver) applySequenceLocked(req vpnOSApplyRequest, policy vp
 }
 
 func (d *darwinVpnOSDriver) refreshUnderlayLocked(tunDev string) error {
-	out, err := d.runCmd("route", "-n", "get", "default")
+	gw, iface, err := detectDarwinPhysicalGateway(d.runCmd, tunDev)
 	if err != nil {
-		return fmt.Errorf("%w: detect default gateway: %v (%s)", errNoPhysicalGateway, err, strings.TrimSpace(out))
-	}
-	gw, iface := parseDarwinRouteGetDefault(out)
-	if !gw.IsValid() || !gw.Is4() || iface == "" || iface == tunDev {
-		return fmt.Errorf("%w (got gw=%q iface=%q)", errNoPhysicalGateway, gw, iface)
+		return err
 	}
 	svc := d.state.OrigService
 	if iface != d.state.OrigIface {
@@ -420,6 +417,7 @@ func (d *darwinVpnOSDriver) applyPFLocked(req vpnOSApplyRequest, policy vpnOSRou
 		ViaNets:            viaNets,
 		DirectDynamicNets:  directDynamic,
 		DirectDynamicCount: len(directDynamic),
+		DirectDNSUpstreams: slices.Clone(req.DirectDNSUpstreams),
 	}
 
 	if req.Killswitch {
@@ -475,7 +473,11 @@ func (d *darwinVpnOSDriver) applyPFLocked(req vpnOSApplyRequest, policy vpnOSRou
 		}
 	}
 
-	// Reconcile memory-only <direct_dynamic> table via pfctl -T replace so
+	d.state.PFActive = true
+	d.state.KillswitchOn = req.Killswitch
+	d.state.IPv6Blocked = req.BlockIPv6
+
+	// Reconcile memory-only <direct_dynamic> table via pfctl -T replace / -T flush so
 	// pfctl -f reloads never wipe live dynamic entries while stale entries are pruned.
 	if req.Killswitch {
 		if len(directDynamic) > 0 {
@@ -484,11 +486,17 @@ func (d *darwinVpnOSDriver) applyPFLocked(req vpnOSApplyRequest, policy vpnOSRou
 			for _, p := range directDynamic {
 				args = append(args, p.String())
 			}
-			_, _ = d.runCmd("pfctl", args...)
+			if out, err := d.runCmd("pfctl", args...); err != nil {
+				return fmt.Errorf("sync PF direct_dynamic table: %w (%s)", err, strings.TrimSpace(out))
+			}
 			d.hasLastDirectDynamic = true
-		} else if d.hasLastDirectDynamic {
-			_, _ = d.runCmd("pfctl", "-t", "direct_dynamic", "-T", "replace")
+			d.lastDirectDynamic = slices.Clone(directDynamic)
+		} else if !d.hasLastApplied || d.hasLastDirectDynamic {
+			if out, err := d.runCmd("pfctl", "-t", "direct_dynamic", "-T", "flush"); err != nil {
+				return fmt.Errorf("flush PF direct_dynamic table: %w (%s)", err, strings.TrimSpace(out))
+			}
 			d.hasLastDirectDynamic = false
+			d.lastDirectDynamic = nil
 		}
 	}
 
@@ -530,9 +538,65 @@ func (d *darwinVpnOSDriver) applyPFLocked(req vpnOSApplyRequest, policy vpnOSRou
 	d.lastDirectAllowed = newDirectAllowed
 	d.lastViaBlocked = newViaBlocked
 
-	d.state.PFActive = true
-	d.state.KillswitchOn = req.Killswitch
-	d.state.IPv6Blocked = req.BlockIPv6
+	return nil
+}
+
+func (d *darwinVpnOSDriver) SyncDirectDynamic(prefixes []netip.Prefix) error {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if !d.active || !d.state.KillswitchOn {
+		return nil
+	}
+	includeV6 := !d.state.IPv6Blocked
+	norm := normalizePrefixes(prefixes, netip.Addr{}, includeV6)
+	if err := rejectZeroPrefixes("direct_dynamic", norm); err != nil {
+		return err
+	}
+	if slices.Equal(d.lastDirectDynamic, norm) && (len(norm) > 0 || !d.hasLastDirectDynamic) {
+		return nil
+	}
+	if len(norm) > 0 {
+		args := make([]string, 0, 4+len(norm))
+		args = append(args, "-t", "direct_dynamic", "-T", "replace")
+		for _, p := range norm {
+			args = append(args, p.String())
+		}
+		if out, err := d.runCmd("pfctl", args...); err != nil {
+			return fmt.Errorf("sync PF direct_dynamic table: %w (%s)", err, strings.TrimSpace(out))
+		}
+		d.hasLastDirectDynamic = true
+		d.lastDirectDynamic = norm
+	} else if d.hasLastDirectDynamic {
+		if out, err := d.runCmd("pfctl", "-t", "direct_dynamic", "-T", "flush"); err != nil {
+			return fmt.Errorf("clear PF direct_dynamic table: %w (%s)", err, strings.TrimSpace(out))
+		}
+		d.hasLastDirectDynamic = false
+		d.lastDirectDynamic = nil
+	}
+	if d.hasLastPFPolicy {
+		var directNets []netip.Prefix
+		if d.hasLastApplied {
+			directNets = normalizePrefixes(d.lastAppliedPolicy.DirectNets, netip.Addr{}, includeV6)
+		}
+		prev := d.lastDirectAllowed
+		next := prefixesToBartLite(directNets, norm)
+		d.lastDirectAllowed = next
+		if prev != nil && prev.Size() > 0 {
+			var removed *bart.Lite
+			if next != nil && next.Size() > 0 {
+				removed = prev.DifferencePersist(next)
+			} else {
+				removed = prev
+			}
+			if removed != nil && removed.Size() > 0 {
+				_ = d.killPFStatesForPrefixes(context.Background(), removed.AggregatePersist())
+			}
+		}
+	}
 	return nil
 }
 
@@ -594,6 +658,7 @@ func (d *darwinVpnOSDriver) disablePFLocked() {
 	_ = os.Remove(d.pfViaNetsPath())
 	d.hasLastPFPolicy = false
 	d.hasLastDirectDynamic = false
+	d.lastDirectDynamic = nil
 	d.lastDefaultAction = ""
 	d.lastPendingSync = false
 	d.lastDirectAllowed = nil
@@ -718,26 +783,19 @@ func (d *darwinVpnOSDriver) reconcileUnderlayIfscopeRouteLocked(origIface, origG
 	if !need {
 		return nil
 	}
-	if d.state.UnderlayIfscopeIface == origIface && d.state.UnderlayIfscopeGW == origGW {
-		out, err := d.runCmd("route", "-n", "get", "-ifscope", origIface, "default")
-		if err == nil && darwinRouteGetHasIfscopeDefault(out, origIface) {
-			return nil
-		}
-		if addOut, addErr := d.runCmd("route", "-n", "add", "-ifscope", origIface, "default", origGW); addErr != nil && !strings.Contains(addOut, "File exists") {
-			return fmt.Errorf("re-add underlay ifscope default route on %s via %s: %w (%s)", origIface, origGW, addErr, strings.TrimSpace(addOut))
-		}
-		return nil
-	}
+	wasTracked := d.state.UnderlayIfscopeIface == origIface && d.state.UnderlayIfscopeGW == origGW
 
 	out, err := d.runCmd("route", "-n", "get", "-ifscope", origIface, "default")
 	if err == nil && darwinRouteGetHasIfscopeDefault(out, origIface) {
+		d.state.UnderlayIfscopeIface = origIface
+		d.state.UnderlayIfscopeGW = origGW
 		return nil
 	}
-	if addOut, addErr := d.runCmd("route", "-n", "add", "-ifscope", origIface, "default", origGW); addErr != nil {
-		if !strings.Contains(addOut, "File exists") {
-			return fmt.Errorf("add underlay ifscope default route on %s via %s: %w (%s)", origIface, origGW, addErr, strings.TrimSpace(addOut))
+	if addOut, addErr := d.runCmd("route", "-n", "add", "-ifscope", origIface, "default", origGW); addErr != nil && !strings.Contains(addOut, "File exists") {
+		if wasTracked {
+			return fmt.Errorf("re-add underlay ifscope default route on %s via %s: %w (%s)", origIface, origGW, addErr, strings.TrimSpace(addOut))
 		}
-		return nil
+		return fmt.Errorf("add underlay ifscope default route on %s via %s: %w (%s)", origIface, origGW, addErr, strings.TrimSpace(addOut))
 	}
 	d.state.UnderlayIfscopeIface = origIface
 	d.state.UnderlayIfscopeGW = origGW
@@ -1004,15 +1062,88 @@ func (d *darwinVpnOSDriver) ProbePhysicalGateway() (string, string, bool) {
 	runCmd := d.runCmd
 	d.mu.Unlock()
 
-	out, err := runCmd("route", "-n", "get", "default")
+	gw, iface, err := detectDarwinPhysicalGateway(runCmd, tunDev)
 	if err != nil {
 		return "", "", false
 	}
-	gw, iface := parseDarwinRouteGetDefault(out)
-	if !gw.IsValid() || !gw.Is4() || iface == "" || (tunDev != "" && iface == tunDev) {
-		return "", "", false
-	}
 	return gw.String(), iface, true
+}
+
+func detectDarwinPhysicalGateway(runCmd func(name string, args ...string) (string, error), excludeDev string) (netip.Addr, string, error) {
+	out, routeErr := runCmd("route", "-n", "get", "default")
+	if routeErr == nil {
+		gw, iface := parseDarwinRouteGetDefault(out)
+		if gw.IsValid() && gw.Is4() && !isExcludedDarwinGatewayIface(iface, excludeDev) {
+			return gw, iface, nil
+		}
+	}
+	nsOut, nsErr := runCmd("netstat", "-rn", "-f", "inet")
+	if nsErr == nil {
+		gw, iface := parseDarwinDefaultRoute(nsOut, excludeDev)
+		if gw.IsValid() && gw.Is4() && !isExcludedDarwinGatewayIface(iface, excludeDev) {
+			return gw, iface, nil
+		}
+	}
+	if routeErr != nil {
+		return netip.Addr{}, "", fmt.Errorf("%w: detect default gateway: %v (%s)", errNoPhysicalGateway, routeErr, strings.TrimSpace(out))
+	}
+	gw, iface := parseDarwinRouteGetDefault(out)
+	return netip.Addr{}, "", fmt.Errorf("%w (got gw=%q iface=%q)", errNoPhysicalGateway, gw, iface)
+}
+
+// parseDarwinDefaultRoute extracts the preferred physical IPv4 default gateway
+// and interface from `netstat -rn -f inet` output, preferring global non-IFSCOPE
+// routes and falling back to IFSCOPE (`I`) routes when no global physical
+// default route exists.
+func parseDarwinDefaultRoute(out string, excludeDev string) (netip.Addr, string) {
+	var ifscopeGW netip.Addr
+	var ifscopeIface string
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 || fields[0] != "default" {
+			continue
+		}
+		gateway := fields[1]
+		flags := fields[2]
+		iface := fields[3]
+		if strings.HasPrefix(gateway, "link#") || !strings.Contains(flags, "G") {
+			continue
+		}
+		if strings.ContainsAny(flags, "RB") {
+			continue
+		}
+		if isExcludedDarwinGatewayIface(iface, excludeDev) {
+			continue
+		}
+		ip, err := netip.ParseAddr(gateway)
+		if err != nil {
+			continue
+		}
+		ip = ip.Unmap()
+		if !ip.Is4() {
+			continue
+		}
+		if !strings.Contains(flags, "I") {
+			return ip, iface
+		}
+		if !ifscopeGW.IsValid() {
+			ifscopeGW = ip
+			ifscopeIface = iface
+		}
+	}
+	return ifscopeGW, ifscopeIface
+}
+
+func isExcludedDarwinGatewayIface(iface, excludeDev string) bool {
+	if iface == "" {
+		return true
+	}
+	if excludeDev != "" && iface == excludeDev {
+		return true
+	}
+	return strings.HasPrefix(iface, "lo") ||
+		strings.HasPrefix(iface, "utun") ||
+		strings.HasPrefix(iface, "tun")
 }
 
 func (d *darwinVpnOSDriver) CheckExternalIP(ctx context.Context) vpnExternalIPResult {

@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/slackhq/nebula/test"
 	"github.com/stretchr/testify/assert"
@@ -60,7 +61,7 @@ default            192.168.0.1        UGScg                 en8
 			want: "en8",
 		},
 		{
-			name:       "prefers IFSCOPE physical route and skips utun and loopback",
+			name:       "prefers global physical route over secondary IFSCOPE and skips utun and loopback",
 			excludeDev: "utun4",
 			out: `Routing tables
 
@@ -72,6 +73,18 @@ default            link#20            UCSIg             utun4
 default            10.0.0.1           UGScg                 en8
 default            192.168.1.1        UGScIg                en0
 128.0/1            utun4              USc               utun4
+`,
+			want: "en8",
+		},
+		{
+			name:       "falls back to IFSCOPE physical en0 when global default points to utun4",
+			excludeDev: "utun100",
+			out: `Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            10.8.0.1           UGScg               utun4
+default            192.168.1.1        UGScIg                en0
 `,
 			want: "en0",
 		},
@@ -388,5 +401,63 @@ func TestDarwinUnderlayDialControlAndLifecycle(t *testing.T) {
 		df.NotifyRebind()
 		require.NoError(t, df.Close())
 		require.NoError(t, df.Close())
+	})
+
+	t.Run("DialControl lazily refreshes when ifIndex is 0 with 2s throttle", func(t *testing.T) {
+		var phase atomic.Int32
+		var cmdCalls atomic.Int32
+		now := time.Unix(1000, 0)
+
+		d := &darwinUnderlayDialer{
+			l:          test.NewLogger(),
+			excludeDev: "utun100",
+			nowFn:      func() time.Time { return now },
+			runCmd: func(name string, args ...string) (string, error) {
+				cmdCalls.Add(1)
+				if phase.Load() == 0 {
+					return "Routing tables\n", nil
+				}
+				if args[2] == "inet" {
+					return "default 192.168.1.1 UGScg en0\n", nil
+				}
+				return "default fe80::1%en0 UGcgI en0\n", nil
+			},
+			ifaceIndex: func(name string) (int32, error) {
+				if name == "en0" {
+					return 12, nil
+				}
+				return 0, errors.New("unexpected iface")
+			},
+		}
+
+		// Initial boot refresh finds no default route yet -> indices stay 0.
+		d.refresh()
+		assert.Equal(t, int32(0), d.ifIndex4.Load())
+		assert.Equal(t, int32(2), cmdCalls.Load())
+
+		// Within 2s throttle window, DialControl does not re-run netstat even though en0 appeared.
+		phase.Store(1)
+		now = now.Add(1 * time.Second)
+		errBoundAttempted := errors.New("bound attempted")
+		spy := &spyRawConn{err: errBoundAttempted}
+		require.NoError(t, d.DialControl("udp", "1.1.1.1:53", spy))
+		assert.Equal(t, int32(2), cmdCalls.Load())
+		assert.Equal(t, int32(0), d.ifIndex4.Load())
+		assert.Equal(t, int32(0), spy.calls.Load())
+
+		// After 2s throttle expires, DialControl lazily refreshes, discovers en0, and binds socket.
+		now = now.Add(2 * time.Second)
+		err := d.DialControl("udp", "1.1.1.1:53", spy)
+		require.ErrorIs(t, err, errBoundAttempted)
+		assert.Equal(t, int32(4), cmdCalls.Load())
+		assert.Equal(t, int32(12), d.ifIndex4.Load())
+		assert.Equal(t, int32(12), d.ifIndex6.Load())
+		assert.Equal(t, int32(1), spy.calls.Load())
+
+		// Subsequent DialControl uses cached ifIndex4 without extra netstat calls.
+		err = d.DialControl("tcp", "8.8.8.8:443", spy)
+		require.ErrorIs(t, err, errBoundAttempted)
+		assert.Equal(t, int32(4), cmdCalls.Load())
+		assert.Equal(t, int32(2), spy.calls.Load())
 	})
 }

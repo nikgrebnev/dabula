@@ -1790,3 +1790,81 @@ func TestExitClient_ProbePortOverride(t *testing.T) {
 	ec.ClearAllProbePorts()
 	assert.Nil(t, ec.probePortOverrides.Load())
 }
+
+func TestExitClient_DynamicRoutesChangeCallbackAndDirectPrefixes(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	getNow := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	var onChangeCalls atomic.Int32
+	ec, err := newExitClient(exitClientOptions{
+		Config: ExitClientConfig{
+			DefaultEnabled: true,
+			Exits:          []netip.Addr{netip.MustParseAddr("10.42.0.10")},
+		},
+		Now: getNow,
+		OnChange: func(ExitClientSnapshot) {
+			onChangeCalls.Add(1)
+		},
+	})
+	require.NoError(t, err)
+	defer func() { _ = ec.Close() }()
+
+	var dynCalls atomic.Int32
+	var observed []netip.Prefix
+	ec.SetOnDynamicRoutesChange(func() {
+		dynCalls.Add(1)
+		// Must execute outside ec.mu so DynamicDirectPrefixes does not deadlock.
+		observed = ec.DynamicDirectPrefixes()
+	})
+
+	genBefore := ec.Snapshot(getNow()).Gen
+	pfx1 := netip.MustParsePrefix("198.51.100.10/32")
+	pfxVia := netip.MustParsePrefix("203.0.113.20/32")
+
+	// 1. Upsert new direct + via routes -> fires once without bumping gen or onChange.
+	n := ec.UpsertDynamicSplitRoutes([]DynamicSplitRouteEntry{
+		{Prefix: pfx1, Route: ExitSplitRoute{CIDR: pfx1, Direct: true}, TTL: 60 * time.Second, Domain: "twitch.tv"},
+		{Prefix: pfxVia, Route: ExitSplitRoute{CIDR: pfxVia, Via: netip.MustParseAddr("10.42.0.10")}, TTL: 60 * time.Second, Domain: "work.example"},
+	})
+	require.Equal(t, 2, n)
+	assert.Equal(t, int32(1), dynCalls.Load())
+	assert.Equal(t, []netip.Prefix{pfx1}, observed)
+	assert.Equal(t, genBefore, ec.Snapshot(getNow()).Gen)
+	assert.Equal(t, int32(0), onChangeCalls.Load())
+
+	// 2. Refreshing TTL on identical route does NOT fire callback.
+	ec.UpsertDynamicSplitRoutes([]DynamicSplitRouteEntry{
+		{Prefix: pfx1, Route: ExitSplitRoute{CIDR: pfx1, Direct: true}, TTL: 90 * time.Second, Domain: "twitch.tv"},
+	})
+	assert.Equal(t, int32(1), dynCalls.Load())
+
+	// 3. Pruning expired route fires callback synchronously and clears prefix.
+	advance(2 * time.Minute)
+	removed := ec.PruneDynamicSplitRoutes(getNow())
+	assert.Equal(t, 2, removed)
+	assert.Equal(t, int32(2), dynCalls.Load())
+	assert.Empty(t, observed)
+	assert.Equal(t, genBefore, ec.Snapshot(getNow()).Gen)
+	assert.Equal(t, int32(0), onChangeCalls.Load())
+
+	// 4. Upsert and ClearDynamicSplitRoutes fires synchronously.
+	ec.UpsertDynamicSplitRoutes([]DynamicSplitRouteEntry{
+		{Prefix: pfx1, Route: ExitSplitRoute{CIDR: pfx1, Direct: true}, TTL: 60 * time.Second, Domain: "twitch.tv"},
+	})
+	assert.Equal(t, int32(3), dynCalls.Load())
+	ec.ClearDynamicSplitRoutes()
+	assert.Equal(t, int32(4), dynCalls.Load())
+	assert.Empty(t, observed)
+	assert.Equal(t, genBefore, ec.Snapshot(getNow()).Gen)
+	assert.Equal(t, int32(0), onChangeCalls.Load())
+}
