@@ -8,8 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gaissmai/bart"
 	"github.com/slackhq/nebula/cert"
 	"github.com/slackhq/nebula/config"
+	"github.com/slackhq/nebula/header"
 	"github.com/slackhq/nebula/test"
 	"github.com/slackhq/nebula/udp"
 	"github.com/stretchr/testify/assert"
@@ -1452,5 +1454,232 @@ func Test_ConnectionManager_JudgePathProbe_PreferredUplink(t *testing.T) {
 		_, up = hi.GetRemoteVia()
 		assert.Equal(t, uint8(0), up, "multi-uplink LH must move to preferred u0 after clean rounds")
 		assert.Contains(t, logs.String(), `reason="preferred uplink"`)
+	})
+}
+
+func Test_SuppressRelayedProbeForPreferred(t *testing.T) {
+	relay := netip.MustParseAddr("172.1.1.2")
+	preferredPeer := netip.MustParseAddr("192.168.110.11")
+	nonPreferredPeer := netip.MustParseAddr("192.168.110.99")
+	remoteAddr := netip.MustParseAddrPort("178.64.108.248:39632")
+	relayRemote := netip.MustParseAddrPort("198.51.100.2:4242")
+
+	yamlCfg := `listen:
+  preferred_uplinks:
+    wan2:
+      - 192.168.110.11
+`
+
+	newSetup := func() (*Interface, *HostInfo) {
+		l := test.NewLogger()
+		c := config.NewC(l)
+		require.NoError(t, c.LoadString(yamlCfg))
+		conn0 := &writeRecConn{}
+		conn1 := &writeRecConn{}
+		f := &Interface{
+			l:       l,
+			writers: []udp.Conn{conn0},
+			uplinks: []UplinkConn{{Name: "wan1", Conn: conn0}, {Name: "wan2", Conn: conn1}},
+		}
+		cm := &connectionManager{l: l, intf: f}
+		cm.pathProbeInterval.Store(int64(30 * time.Second))
+		cm.reloadPreferredUplinks(c, true)
+		f.connectionManager = cm
+
+		hi := &HostInfo{
+			localIndexId: 42,
+			vpnAddrs:     []netip.Addr{preferredPeer},
+		}
+		hi.remote.Store(&remoteVia{addr: remoteAddr, uplink: 1})
+		return f, hi
+	}
+
+	t.Run("non-preferred peer is never suppressed", func(t *testing.T) {
+		f, hi := newSetup()
+		hi.vpnAddrs = []netip.Addr{nonPreferredPeer}
+		hi.noteDirectRx(1, time.Now())
+		assert.False(t, f.suppressRelayedProbeForPreferred(hi))
+	})
+
+	t.Run("preferred peer still on uplink 0 is not suppressed", func(t *testing.T) {
+		f, hi := newSetup()
+		hi.remote.Store(&remoteVia{addr: remoteAddr, uplink: 0})
+		hi.noteDirectRx(0, time.Now())
+		hi.noteDirectRx(1, time.Now())
+		assert.False(t, f.suppressRelayedProbeForPreferred(hi))
+	})
+
+	t.Run("preferred peer on preferred uplink with no direct rx yet is not suppressed", func(t *testing.T) {
+		f, hi := newSetup()
+		assert.False(t, f.suppressRelayedProbeForPreferred(hi))
+	})
+
+	t.Run("preferred peer healthy on preferred uplink with fresh direct rx is suppressed", func(t *testing.T) {
+		f, hi := newSetup()
+		hi.noteDirectRx(1, time.Now())
+		assert.True(t, f.suppressRelayedProbeForPreferred(hi))
+	})
+
+	t.Run("pendingDeletion unblocks relayed probes for failover", func(t *testing.T) {
+		f, hi := newSetup()
+		hi.noteDirectRx(1, time.Now())
+		require.True(t, f.suppressRelayedProbeForPreferred(hi))
+		hi.setPendingDeletion(true)
+		assert.False(t, f.suppressRelayedProbeForPreferred(hi))
+	})
+
+	t.Run("bulkBlocked on preferred uplink unblocks relayed probes", func(t *testing.T) {
+		f, hi := newSetup()
+		now := time.Now()
+		hi.noteDirectRx(1, now)
+		require.True(t, f.suppressRelayedProbeForPreferred(hi))
+		hi.probeMu.Lock()
+		hi.bulkStats = map[pathKey]bulkResult{
+			{uplink: 1}: {At: now, SentPackets: 30, RecvPackets: 10, State: "cut"},
+		}
+		hi.probeMu.Unlock()
+		assert.False(t, f.suppressRelayedProbeForPreferred(hi))
+	})
+
+	t.Run("stale direct rx (> pathProbeInterval + 30s) unblocks relayed probes", func(t *testing.T) {
+		f, hi := newSetup()
+		hi.noteDirectRx(1, time.Now().Add(-65*time.Second))
+		assert.False(t, f.suppressRelayedProbeForPreferred(hi))
+	})
+
+	t.Run("pinned relay unblocks relayed probes", func(t *testing.T) {
+		f, hi := newSetup()
+		hi.noteDirectRx(1, time.Now())
+		require.True(t, f.suppressRelayedProbeForPreferred(hi))
+		hi.pinRelay(relay)
+		assert.False(t, f.suppressRelayedProbeForPreferred(hi))
+	})
+
+	t.Run("answerTestRequest suppresses only relayed 16-byte path probes, never keepalives, bulk probes, or direct probes", func(t *testing.T) {
+		initR, respR := runTestHandshake(t)
+		ciPeerTx, err := newConnectionStateFromResult(initR)
+		require.NoError(t, err)
+		ciRelayTx, err := newConnectionStateFromResult(respR)
+		require.NoError(t, err)
+
+		l := test.NewLogger()
+		c := config.NewC(l)
+		require.NoError(t, c.LoadString(yamlCfg))
+		conn0 := &writeRecConn{}
+		conn1 := &writeRecConn{}
+		f := &Interface{
+			l:       l,
+			writers: []udp.Conn{conn0},
+			uplinks: []UplinkConn{{Name: "wan1", Conn: conn0}, {Name: "wan2", Conn: conn1}},
+		}
+		cm := &connectionManager{l: l, intf: f}
+		cm.pathProbeInterval.Store(int64(30 * time.Second))
+		cm.reloadPreferredUplinks(c, true)
+		f.connectionManager = cm
+
+		relayHI := &HostInfo{
+			vpnAddrs:        []netip.Addr{relay},
+			ConnectionState: ciRelayTx,
+			relayState: RelayState{
+				relayForByAddr: map[netip.Addr]*Relay{},
+				relayForByIdx:  map[uint32]*Relay{},
+			},
+		}
+		relayHI.SetRemoteVia(relayRemote, 0)
+		termRelay := &Relay{Type: TerminalType, State: Established, LocalIndex: 501, RemoteIndex: 601, PeerAddr: preferredPeer}
+		relayHI.relayState.InsertRelay(preferredPeer, termRelay.LocalIndex, termRelay)
+
+		hi := &HostInfo{
+			localIndexId:    42,
+			remoteIndexId:   43,
+			vpnAddrs:        []netip.Addr{preferredPeer},
+			ConnectionState: ciPeerTx,
+		}
+		hi.SetRemoteVia(remoteAddr, 1)
+		hi.markOut(0)
+		hi.noteDirectRx(1, time.Now())
+
+		reqHdr := header.H{Type: header.Test, Subtype: header.TestRequest}
+		relayedVia := ViaSender{UdpAddr: relayRemote, relayHI: relayHI, relay: termRelay, IsRelayed: true}
+
+		// 1. Relayed 16-byte path probe is suppressed.
+		f.answerTestRequest(hi, relayedVia, &reqHdr, pathProbePayload(1, 0), make([]byte, 12), make([]byte, 0, mtu))
+		assert.Empty(t, conn0.to)
+		assert.Empty(t, conn1.to)
+
+		// 2. Relayed empty keepalive is NOT suppressed.
+		f.answerTestRequest(hi, relayedVia, &reqHdr, []byte{}, make([]byte, 12), make([]byte, 0, mtu))
+		assert.Len(t, conn1.to, 1)
+		assert.Equal(t, remoteAddr, conn1.to[0])
+
+		// 3. Relayed bulk probe ("BPRB") is NOT suppressed.
+		bulkPayload := make([]byte, bulkProbePacketBytes)
+		copy(bulkPayload, bulkProbeMagic[:])
+		f.answerTestRequest(hi, relayedVia, &reqHdr, bulkPayload, make([]byte, 12), make([]byte, 0, mtu))
+		assert.Len(t, conn1.to, 2)
+
+		// 4. Direct 16-byte path probe on wan2 is NOT suppressed.
+		directVia := ViaSender{UdpAddr: remoteAddr, Uplink: 1}
+		f.answerTestRequest(hi, directVia, &reqHdr, pathProbePayload(1, 0), make([]byte, 12), make([]byte, 0, mtu))
+		assert.Len(t, conn1.to, 3)
+	})
+
+	t.Run("readOutsidePackets records lastDirectRx only for direct authenticated packets", func(t *testing.T) {
+		initR, respR := runTestHandshake(t)
+		ciInit, err := newConnectionStateFromResult(initR)
+		require.NoError(t, err)
+		ciResp, err := newConnectionStateFromResult(respR)
+		require.NoError(t, err)
+
+		l := test.NewLogger()
+		hm := newHostMap(l)
+		conn0 := &writeRecConn{}
+		conn1 := &writeRecConn{}
+		f := &Interface{
+			l:                  l,
+			hostMap:            hm,
+			writers:            []udp.Conn{conn0},
+			uplinks:            []UplinkConn{{Name: "wan1", Conn: conn0}, {Name: "wan2", Conn: conn1}},
+			myVpnNetworksTable: new(bart.Lite),
+			messageMetrics:     newMessageMetricsOnlyRecvError(),
+		}
+		f.connectionManager = &connectionManager{l: l, intf: f, hostMap: hm}
+
+		hi := &HostInfo{
+			localIndexId:    88,
+			remoteIndexId:   89,
+			vpnAddrs:        []netip.Addr{preferredPeer},
+			ConnectionState: ciResp,
+		}
+		hi.SetRemotes(NewRemoteList([]netip.Addr{preferredPeer}, nil))
+		hi.SetRemoteVia(remoteAddr, 1)
+		hm.Indexes[hi.localIndexId] = hi
+		hm.Hosts[preferredPeer] = hi
+
+		rxc := &rxContext{
+			h:            &header.H{},
+			nb:           make([]byte, 12),
+			scratch:      make([]byte, mtu),
+			hostmapCache: map[uint32]*HostInfo{},
+		}
+
+		// Relayed TestReply must NOT populate lastDirectRx[1].
+		c1, ok := ciInit.NextMessageCounter()
+		require.True(t, ok)
+		relayedPkt := header.Encode(make([]byte, 0, mtu), header.Version, header.Test, header.TestReply, hi.localIndexId, c1)
+		relayedPkt, err = ciInit.eKey.EncryptDanger(relayedPkt, relayedPkt, pathProbePayload(1, 0), c1, make([]byte, 12))
+		require.NoError(t, err)
+		f.readOutsidePackets(ViaSender{UdpAddr: relayRemote, Uplink: 1, IsRelayed: true}, relayedPkt, rxc)
+		assert.True(t, hi.lastDirectRxAt(1).IsZero(), "relayed packet must not update lastDirectRx")
+
+		// Direct TestRequest on uplink 1 MUST populate lastDirectRx[1] (even though skipRoam is true).
+		c2, ok := ciInit.NextMessageCounter()
+		require.True(t, ok)
+		directProbe := header.Encode(make([]byte, 0, mtu), header.Version, header.Test, header.TestRequest, hi.localIndexId, c2)
+		directProbe, err = ciInit.eKey.EncryptDanger(directProbe, directProbe, pathProbePayload(2, 1), c2, make([]byte, 12))
+		require.NoError(t, err)
+		f.readOutsidePackets(ViaSender{UdpAddr: remoteAddr, Uplink: 1}, directProbe, rxc)
+		assert.False(t, hi.lastDirectRxAt(1).IsZero(), "direct TestRequest must update lastDirectRx")
+		assert.True(t, hi.lastDirectRxAt(0).IsZero(), "uplink 0 must remain untouched")
 	})
 }

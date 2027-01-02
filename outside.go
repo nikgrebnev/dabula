@@ -140,6 +140,10 @@ func (f *Interface) readOutsidePackets(via ViaSender, packet []byte, rxc *rxCont
 		return
 	}
 
+	if !via.IsRelayed && via.UdpAddr.IsValid() {
+		hostinfo.noteDirectRx(via.Uplink, time.Now())
+	}
+
 	// Roam before we respond. Packets skipped from roaming (whoami and path
 	// probes sent on non-active uplinks) only count as inbound liveness when
 	// they arrived on the tunnel's active direct path, and path-probe replies
@@ -339,6 +343,9 @@ func isPathProbeReply(h *header.H, out []byte) bool {
 // active path is different or down.
 func (f *Interface) answerTestRequest(hostinfo *HostInfo, via ViaSender, h *header.H, out, nb, scratch []byte) {
 	if isPathProbeRequest(h, out) {
+		if via.IsRelayed && f.suppressRelayedProbeForPreferred(hostinfo) {
+			return
+		}
 		if !via.IsRelayed {
 			f.SendMessageToRemote(header.Test, header.TestReply, hostinfo, via.UdpAddr, via.Uplink, out, nb, scratch)
 			return
@@ -362,6 +369,41 @@ func findEstablishedTerminalRelay(relayHI *HostInfo, targetAddrs []netip.Addr) *
 		}
 	}
 	return nil
+}
+
+// suppressRelayedProbeForPreferred reports whether relayed 16-byte path probes
+// from a peer should be suppressed because the peer is currently healthy on its
+// configured preferred direct uplink. Suppressing relayed probe replies prevents
+// the peer from seeing a lower-RTT relay via a non-preferred uplink and pinning
+// return bulk traffic onto it.
+func (f *Interface) suppressRelayedProbeForPreferred(hostinfo *HostInfo) bool {
+	if f == nil || f.connectionManager == nil || hostinfo == nil || len(hostinfo.vpnAddrs) == 0 {
+		return false
+	}
+	prefUp, ok := f.connectionManager.preferredUplinkFor(hostinfo.vpnAddrs[0])
+	if !ok {
+		return false
+	}
+	if hostinfo.PinnedRelay().IsValid() {
+		return false
+	}
+	addr, up := hostinfo.GetRemoteVia()
+	if !addr.IsValid() || up != prefUp {
+		return false
+	}
+	if hostinfo.isPendingDeletion() {
+		return false
+	}
+	now := time.Now()
+	if hostinfo.bulkBlocked(pathKey{uplink: prefUp}, now) {
+		return false
+	}
+	last := hostinfo.lastDirectRxAt(prefUp)
+	maxAge := f.connectionManager.probeInterval() + 30*time.Second
+	if maxAge < 30*time.Second {
+		maxAge = 30 * time.Second
+	}
+	return !last.IsZero() && now.Sub(last) <= maxAge
 }
 
 // isActiveDirectPath reports whether via matches the tunnel's current direct

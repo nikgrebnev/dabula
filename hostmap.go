@@ -432,6 +432,10 @@ type HostInfo struct {
 	// emergency-probe wakeup may actually be deleted. Only used by the
 	// ConnectionManager ticker routine.
 	deleteAfter time.Time
+
+	// lastDirectRx records UnixNano timestamps of the most recent authenticated
+	// non-relayed packet received on each local uplink socket.
+	lastDirectRx [maxUplinks]atomic.Int64
 }
 
 // remoteVia pairs a peer's underlay address with the local uplink socket
@@ -1015,6 +1019,24 @@ func (i *HostInfo) setPendingDeletion(v bool) {
 
 func (i *HostInfo) isPendingDeletion() bool {
 	return i.state.Load()&statePendingDeletion != 0
+}
+
+func (i *HostInfo) noteDirectRx(uplink uint8, now time.Time) {
+	if i == nil || int(uplink) >= len(i.lastDirectRx) || now.IsZero() {
+		return
+	}
+	i.lastDirectRx[uplink].Store(now.UnixNano())
+}
+
+func (i *HostInfo) lastDirectRxAt(uplink uint8) time.Time {
+	if i == nil || int(uplink) >= len(i.lastDirectRx) {
+		return time.Time{}
+	}
+	ns := i.lastDirectRx[uplink].Load()
+	if ns <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
 }
 
 func (i *HostInfo) GetCert() *cert.CachedCertificate {
