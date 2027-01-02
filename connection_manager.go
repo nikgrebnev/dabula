@@ -90,6 +90,9 @@ type connectionManager struct {
 	// or UDP socket rebind so direct-recovery probes and path probes run promptly.
 	rebindWakeCh chan struct{}
 
+	preferredUplinks     atomic.Pointer[[]preferredUplinkRule]
+	preferredUplinksInit atomic.Bool
+
 	l *slog.Logger
 }
 
@@ -247,6 +250,46 @@ func (cm *connectionManager) reload(c *config.C, r *config.Reload, initial bool)
 			)
 		}
 	}
+
+	cm.reloadPreferredUplinks(c, initial)
+}
+
+func (cm *connectionManager) reloadPreferredUplinks(c *config.C, initial bool) {
+	if cm.intf == nil || len(cm.intf.uplinks) == 0 {
+		cm.preferredUplinks.Store(nil)
+		return
+	}
+	if !initial && cm.preferredUplinksInit.Load() && !c.HasChanged("listen.preferred_uplinks") {
+		return
+	}
+	rules := parsePreferredUplinks(c, cm.intf.uplinks, cm.l)
+	if len(rules) == 0 {
+		cm.preferredUplinks.Store(nil)
+	} else {
+		cm.preferredUplinks.Store(&rules)
+	}
+	cm.preferredUplinksInit.Store(true)
+	if !initial {
+		cm.l.Info("Preferred uplinks reloaded", "rules", len(rules))
+	} else if len(rules) > 0 {
+		cm.l.Info("Preferred uplinks configured", "rules", len(rules))
+	}
+}
+
+func (cm *connectionManager) preferredUplinkFor(addr netip.Addr) (uint8, bool) {
+	if cm == nil || !addr.IsValid() {
+		return 0, false
+	}
+	rules := cm.preferredUplinks.Load()
+	if rules == nil {
+		return 0, false
+	}
+	for _, r := range *rules {
+		if r.prefix.Contains(addr) {
+			return r.uplink, true
+		}
+	}
+	return 0, false
 }
 
 func (cm *connectionManager) getInactivityTimeout() time.Duration {
@@ -392,17 +435,28 @@ func (cm *connectionManager) isMultiUplinkLighthouse() bool {
 		cm.intf.lightHouse.amLighthouse && len(cm.intf.uplinks) > 1
 }
 
-// needsPrimaryMigration reports whether hostinfo is a direct tunnel on u0
-// (:4242) of a multi-uplink lighthouse that should migrate onto u1..u3.
+// needsPrimaryMigration reports whether hostinfo is a direct tunnel on an
+// uplink that should migrate promptly via earlyProbeTimer: either a peer with a
+// configured preferred uplink currently sitting on a different direct uplink, or
+// (when no preferred uplink applies) a direct tunnel on u0 (:4242) of a
+// multi-uplink lighthouse.
 func (cm *connectionManager) needsPrimaryMigration(hostinfo *HostInfo) bool {
-	if hostinfo == nil || !cm.isMultiUplinkLighthouse() || cm.pathProbeInterval.Load() <= 0 {
+	if hostinfo == nil || cm == nil || cm.intf == nil || len(cm.intf.uplinks) <= 1 || cm.pathProbeInterval.Load() <= 0 {
 		return false
 	}
 	if hostinfo.PinnedRelay().IsValid() {
 		return false
 	}
 	addr, up := hostinfo.GetRemoteVia()
-	return addr.IsValid() && up == 0
+	if !addr.IsValid() {
+		return false
+	}
+	if len(hostinfo.vpnAddrs) > 0 {
+		if prefUp, hasPref := cm.preferredUplinkFor(hostinfo.vpnAddrs[0]); hasPref {
+			return up != prefUp && int(prefUp) < len(cm.intf.uplinks)
+		}
+	}
+	return cm.isMultiUplinkLighthouse() && up == 0
 }
 
 // onHostAdded registers a newly added tunnel with the normal liveness timer
@@ -1235,16 +1289,41 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 		live = filterBulkBlocked(hostinfo, live, now)
 	}
 	live = dropChainsWhenSingleHop(live)
-	avoidPrimaryUplink := cm.isMultiUplinkLighthouse()
-	if avoidPrimaryUplink {
-		live = dropPrimaryDirectWhenSecondaryAlive(live, func(k pathKey) bool {
-			return hostinfo.bulkBlocked(k, now)
-		})
-	}
 
-	// Within the configured spread, prefer direct paths and otherwise spread
-	// pairs deterministically across equivalent relays.
-	best, haveBest := chooseLeg(live, spread, cm.pairSeed(hostinfo))
+	// If this peer has a configured preferred uplink and that direct leg is
+	// currently live (answered this round and not filtered by bulk_probe_gate),
+	// prefer it over lower-RTT uplinks, lighthouse primary avoidance, or
+	// relays. Otherwise fall through to normal selection so failover is automatic.
+	var (
+		best           probeLeg
+		haveBest       bool
+		usingPreferred bool
+	)
+	if len(hostinfo.vpnAddrs) > 0 {
+		if prefUp, hasPref := cm.preferredUplinkFor(hostinfo.vpnAddrs[0]); hasPref {
+			prefKey := pathKey{uplink: prefUp}
+			for _, l := range live {
+				if !l.relay.IsValid() && l.uplink == prefUp && l.key() == prefKey {
+					best = l
+					haveBest = true
+					usingPreferred = true
+					break
+				}
+			}
+		}
+	}
+	avoidPrimaryUplink := cm.isMultiUplinkLighthouse()
+	if !usingPreferred {
+		if avoidPrimaryUplink {
+			live = dropPrimaryDirectWhenSecondaryAlive(live, func(k pathKey) bool {
+				return hostinfo.bulkBlocked(k, now)
+			})
+		}
+
+		// Within the configured spread, prefer direct paths and otherwise spread
+		// pairs deterministically across equivalent relays.
+		best, haveBest = chooseLeg(live, spread, cm.pairSeed(hostinfo))
+	}
 	hostinfo.wantChain.Store(!haveBest)
 	if !haveBest {
 		cm.l.Info("Path probe got no replies",
@@ -1289,7 +1368,31 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 		hostinfo.pathCleanForReturn(best.key()) &&
 		(!cm.bulkProbeGate.Load() || !hostinfo.bulkBlocked(best.key(), now))
 
-	if (!curBulkBlocked && !migrateOffPrimary && haveCurrent && !chainToSingle && !directReturn && best.rtt+margin >= current.rtt) || best.key() == cur {
+	if usingPreferred {
+		if best.key() == cur {
+			cm.l.Debug("Path probe kept the same path",
+				"vpnAddrs", hostinfo.vpnAddrs,
+				"paths", p.describe(),
+				"pinnedRelay", pinned,
+				"margin", margin,
+			)
+			return
+		}
+		// When the current path is healthy and answering, require pathProbeRounds
+		// consecutive clean rounds on the preferred uplink before switching onto
+		// it (bypasses the RTT margin gate, since the preferred uplink may be
+		// intentionally slower). If the current path stopped answering, failed
+		// its 32KB bulk check, is migrating a lighthouse tunnel off u0, or is a
+		// 2-hop chain, fail over immediately.
+		if haveCurrent && !curBulkBlocked && !migrateOffPrimary && !chainToSingle && !hostinfo.pathCleanForReturn(best.key()) {
+			cm.l.Debug("Path probe waiting for clean rounds on preferred uplink",
+				"vpnAddrs", hostinfo.vpnAddrs,
+				"paths", p.describe(),
+				"preferredUplink", best.uplink,
+			)
+			return
+		}
+	} else if (!curBulkBlocked && !migrateOffPrimary && haveCurrent && !chainToSingle && !directReturn && best.rtt+margin >= current.rtt) || best.key() == cur {
 		cm.l.Debug("Path probe kept the same path",
 			"vpnAddrs", hostinfo.vpnAddrs,
 			"paths", p.describe(),
@@ -1300,20 +1403,23 @@ func (cm *connectionManager) judgePathProbe(hostinfo *HostInfo, p *pathProbeStat
 	}
 
 	// When bulk_probe_gate is enabled, do not promote a direct leg over a working
-	// relay until that direct leg has passed a 32KB bulk check within TTL.
-	if cm.bulkProbeGate.Load() && !best.relay.IsValid() && pinned.IsValid() && haveCurrent && !curBulkBlocked {
+	// relay (or onto a preferred uplink over another working path) until that
+	// direct leg has passed a 32KB bulk check within TTL.
+	if cm.bulkProbeGate.Load() && !best.relay.IsValid() && haveCurrent && !curBulkBlocked &&
+		(pinned.IsValid() || usingPreferred) && !migrateOffPrimary {
 		if !hostinfo.bulkPassedRecently(best.key(), now, bulkProbeBlockTTL) {
 			cm.triggerAsyncBulkProbe(hostinfo, best.key(), now, false)
 			cm.l.Info("Path probe holding direct promotion pending 32KB bulk check",
 				"vpnAddrs", hostinfo.vpnAddrs,
 				"pinnedRelay", pinned,
+				"uplink", best.uplink,
 				"paths", p.describe(),
 			)
 			return
 		}
 	}
 
-	reason := pathChoiceReason(p, cur, haveCurrent, curBulkBlocked, migrateOffPrimary, chainToSingle, directReturn && best.rtt+margin >= current.rtt)
+	reason := pathChoiceReason(p, cur, haveCurrent, curBulkBlocked, migrateOffPrimary, chainToSingle, usingPreferred, directReturn && best.rtt+margin >= current.rtt)
 	cm.applyPathChoice(hostinfo, best, reason, p.describe(), margin)
 }
 
@@ -1345,7 +1451,7 @@ func judgedPathKey(hostinfo *HostInfo) pathKey {
 }
 
 // pathChoiceReason explains why path selection moved the tunnel.
-func pathChoiceReason(p *pathProbeState, cur pathKey, haveCurrent, curBulkBlocked, migrateOffPrimary, chainToSingle, directReturn bool) string {
+func pathChoiceReason(p *pathProbeState, cur pathKey, haveCurrent, curBulkBlocked, migrateOffPrimary, chainToSingle, usingPreferred, directReturn bool) string {
 	switch {
 	case curBulkBlocked:
 		return "path in use failed 32KB bulk check"
@@ -1362,6 +1468,8 @@ func pathChoiceReason(p *pathProbeState, cur pathKey, haveCurrent, curBulkBlocke
 		default:
 			return "path in use is gone"
 		}
+	case usingPreferred:
+		return "preferred uplink"
 	case directReturn:
 		return "direct path recovered and matches or beats pinned relay"
 	default:

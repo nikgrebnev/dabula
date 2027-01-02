@@ -2,6 +2,8 @@ package nebula
 
 import (
 	"bytes"
+	"log/slog"
+	"net/netip"
 	"testing"
 
 	"github.com/slackhq/nebula/config"
@@ -110,4 +112,172 @@ func Test_WarnUplinksReload(t *testing.T) {
 	res = c.ReloadConfigString("listen:\n  uplinks:\n    - {name: wan1, port: 4243}\n")
 	require.NoError(t, res.Err)
 	assert.Contains(t, buf.String(), "listen.uplinks changed; restart nebula to apply")
+}
+
+func Test_ParsePreferredUplinks(t *testing.T) {
+	uplinks := []UplinkConn{{Name: "wan1"}, {Name: "wan2"}}
+
+	t.Run("no uplinks skips cleanly without warning", func(t *testing.T) {
+		var logs bytes.Buffer
+		l := slog.New(slog.NewTextHandler(&logs, nil))
+		c := config.NewC(l)
+		require.NoError(t, c.LoadString("listen:\n  preferred_uplinks:\n    wan2:\n      - 192.168.110.11\n"))
+		assert.Nil(t, parsePreferredUplinks(c, nil, l))
+		assert.Empty(t, logs.String())
+	})
+
+	t.Run("bare IP, CIDR, IPv6, and longest-prefix match", func(t *testing.T) {
+		var logs bytes.Buffer
+		l := slog.New(slog.NewTextHandler(&logs, nil))
+		c := config.NewC(l)
+		require.NoError(t, c.LoadString(`listen:
+  preferred_uplinks:
+    wan1:
+      - 192.168.110.0/24
+    wan2:
+      - 192.168.110.11
+      - 192.168.110.12/32
+      - fd00::10
+`))
+		rules := parsePreferredUplinks(c, uplinks, l)
+		require.Len(t, rules, 4)
+		assert.Empty(t, logs.String())
+
+		cm := &connectionManager{l: l}
+		cm.preferredUplinks.Store(&rules)
+
+		up, ok := cm.preferredUplinkFor(netip.MustParseAddr("192.168.110.11"))
+		assert.True(t, ok)
+		assert.Equal(t, uint8(1), up, "host /32 rule must win over /24")
+
+		up, ok = cm.preferredUplinkFor(netip.MustParseAddr("192.168.110.12"))
+		assert.True(t, ok)
+		assert.Equal(t, uint8(1), up)
+
+		up, ok = cm.preferredUplinkFor(netip.MustParseAddr("192.168.110.99"))
+		assert.True(t, ok)
+		assert.Equal(t, uint8(0), up, "/24 fallback must match wan1")
+
+		up, ok = cm.preferredUplinkFor(netip.MustParseAddr("fd00::10"))
+		assert.True(t, ok)
+		assert.Equal(t, uint8(1), up)
+
+		_, ok = cm.preferredUplinkFor(netip.MustParseAddr("192.168.111.11"))
+		assert.False(t, ok)
+	})
+
+	t.Run("unknown uplink and invalid IP warn and skip without error", func(t *testing.T) {
+		var logs bytes.Buffer
+		l := slog.New(slog.NewTextHandler(&logs, nil))
+		c := config.NewC(l)
+		require.NoError(t, c.LoadString(`listen:
+  preferred_uplinks:
+    bogus:
+      - 192.168.110.11
+    wan2:
+      - not-an-ip
+      - 192.168.110.20
+`))
+		rules := parsePreferredUplinks(c, uplinks, l)
+		require.Len(t, rules, 1)
+		assert.Equal(t, uint8(1), rules[0].uplink)
+		assert.Equal(t, netip.MustParsePrefix("192.168.110.20/32"), rules[0].prefix)
+		assert.Contains(t, logs.String(), "Unknown uplink in listen.preferred_uplinks")
+		assert.Contains(t, logs.String(), "Invalid IP/CIDR in listen.preferred_uplinks")
+
+		logs.Reset()
+		validatePreferredUplinksConfig(c, []uplinkConfig{{Name: "wan1"}, {Name: "wan2"}}, l)
+		assert.Contains(t, logs.String(), "Unknown uplink in listen.preferred_uplinks")
+		assert.Contains(t, logs.String(), "Invalid IP/CIDR in listen.preferred_uplinks")
+	})
+
+	t.Run("map[any]any from generic unmarshaling", func(t *testing.T) {
+		var logs bytes.Buffer
+		l := slog.New(slog.NewTextHandler(&logs, nil))
+		c := config.NewC(l)
+		c.Settings = map[string]any{
+			"listen": map[string]any{
+				"preferred_uplinks": map[any]any{
+					"wan2": []any{"192.168.110.30"},
+				},
+			},
+		}
+		rules := parsePreferredUplinks(c, uplinks, l)
+		require.Len(t, rules, 1)
+		assert.Equal(t, uint8(1), rules[0].uplink)
+		assert.Equal(t, netip.MustParsePrefix("192.168.110.30/32"), rules[0].prefix)
+	})
+
+	t.Run("non-canonical CIDR is masked and []string accepted", func(t *testing.T) {
+		var logs bytes.Buffer
+		l := slog.New(slog.NewTextHandler(&logs, nil))
+		c := config.NewC(l)
+		c.Settings = map[string]any{
+			"listen": map[string]any{
+				"preferred_uplinks": map[string]any{
+					"wan2": []string{"192.168.110.55/24"},
+				},
+			},
+		}
+		rules := parsePreferredUplinks(c, uplinks, l)
+		require.Len(t, rules, 1)
+		assert.Equal(t, netip.MustParsePrefix("192.168.110.0/24"), rules[0].prefix)
+		assert.Empty(t, logs.String())
+	})
+}
+
+func Test_PreferredUplinks_HUPReload(t *testing.T) {
+	l := test.NewLogger()
+	c := config.NewC(l)
+	require.NoError(t, c.LoadString(`listen:
+  preferred_uplinks:
+    wan2:
+      - 192.168.110.11
+`))
+	hm := newHostMap(l)
+	cm, err := newConnectionManagerFromConfig(l, c, hm, &Punchy{})
+	require.NoError(t, err)
+	cm.intf = &Interface{l: l, uplinks: []UplinkConn{{Name: "wan1"}, {Name: "wan2"}}}
+	cm.reloadPreferredUplinks(c, true)
+
+	peer := netip.MustParseAddr("192.168.110.11")
+	up, ok := cm.preferredUplinkFor(peer)
+	require.True(t, ok)
+	assert.Equal(t, uint8(1), up)
+
+	// HUP reload changes rule from wan2 to wan1.
+	res := c.ReloadConfigString(`listen:
+  preferred_uplinks:
+    wan1:
+      - 192.168.110.11/32
+`)
+	require.NoError(t, res.Err)
+	up, ok = cm.preferredUplinkFor(peer)
+	require.True(t, ok)
+	assert.Equal(t, uint8(0), up)
+
+	// HUP reload clears rules when listen.preferred_uplinks is absent.
+	res = c.ReloadConfigString("listen: {}\n")
+	require.NoError(t, res.Err)
+	_, ok = cm.preferredUplinkFor(peer)
+	assert.False(t, ok, "absent preferred_uplinks on reload must clear rules")
+
+	// HUP reload adds rules back.
+	res = c.ReloadConfigString(`listen:
+  preferred_uplinks:
+    wan2:
+      - 192.168.110.0/24
+`)
+	require.NoError(t, res.Err)
+	up, ok = cm.preferredUplinkFor(peer)
+	require.True(t, ok)
+	assert.Equal(t, uint8(1), up)
+
+	// HUP reload with empty map clears rules.
+	res = c.ReloadConfigString(`listen:
+  preferred_uplinks: {}
+`)
+	require.NoError(t, res.Err)
+	_, ok = cm.preferredUplinkFor(peer)
+	assert.False(t, ok, "empty preferred_uplinks on reload must clear rules")
 }

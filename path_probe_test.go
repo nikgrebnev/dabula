@@ -1,6 +1,8 @@
 package nebula
 
 import (
+	"bytes"
+	"log/slog"
 	"net/netip"
 	"slices"
 	"testing"
@@ -1272,4 +1274,183 @@ timers:
 	_, up := hi.GetRemoteVia()
 	assert.Equal(t, uint8(2), up, "tunnel must migrate off u0 to u2 via early probe before checkInterval")
 	assert.NotEmpty(t, conns[2].writes, "notifyUplinkMove should transmit on new uplink u2")
+}
+
+func Test_ConnectionManager_JudgePathProbe_PreferredUplink(t *testing.T) {
+	ms := time.Millisecond
+	relay := netip.MustParseAddr("172.1.1.2")
+	peerVPN := netip.MustParseAddr("192.168.110.11")
+	remoteAddr := netip.MustParseAddrPort("10.1.1.5:4242")
+
+	newSetup := func(bulkGate, amLH bool, yamlCfg string) (*connectionManager, *HostInfo, *bytes.Buffer) {
+		var logs bytes.Buffer
+		l := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		c := config.NewC(l)
+		require.NoError(t, c.LoadString(yamlCfg))
+		var lh *LightHouse
+		if amLH {
+			lh = newTestLighthouse()
+			lh.amLighthouse = true
+		}
+		f := &Interface{
+			l:          l,
+			lightHouse: lh,
+			uplinks:    []UplinkConn{{Name: "wan1"}, {Name: "wan2"}},
+		}
+		cm := &connectionManager{l: l, intf: f}
+		cm.pathProbeMargin.Store(int64(10 * ms))
+		cm.pathProbeInterval.Store(int64(30 * time.Second))
+		cm.bulkProbeGate.Store(bulkGate)
+		cm.reloadPreferredUplinks(c, true)
+
+		hi := &HostInfo{vpnAddrs: []netip.Addr{peerVPN}}
+		hi.remote.Store(&remoteVia{addr: remoteAddr, uplink: 0})
+		hi.relayState.InsertRelayTo(relay)
+		return cm, hi, &logs
+	}
+
+	defaultYAML := `listen:
+  preferred_uplinks:
+    wan2:
+      - 192.168.110.11
+`
+
+	makeRound := func(up0RTT, up1RTT, relayRTT time.Duration) *pathProbeState {
+		return &pathProbeState{
+			round:   1,
+			started: time.Now(),
+			legs: []probeLeg{
+				{uplink: 0, rtt: up0RTT, got: up0RTT > 0},
+				{uplink: 1, rtt: up1RTT, got: up1RTT > 0},
+				{relay: relay, rtt: relayRTT, got: relayRTT > 0},
+			},
+		}
+	}
+
+	t.Run("preferred uplink beats faster non-preferred uplink and relay after clean rounds", func(t *testing.T) {
+		cm, hi, logs := newSetup(false, false, defaultYAML)
+		// Starts on uplink 0 (wan1, 6ms). Preferred uplink 1 (wan2) is 20ms, relay is 10ms.
+		for range pathProbeRounds - 1 {
+			cm.judgePathProbe(hi, makeRound(6*ms, 20*ms, 10*ms))
+			_, up := hi.GetRemoteVia()
+			assert.Equal(t, uint8(0), up, "must wait for %d clean rounds before switching from healthy wan1", pathProbeRounds)
+		}
+		cm.judgePathProbe(hi, makeRound(6*ms, 20*ms, 10*ms))
+		_, up := hi.GetRemoteVia()
+		assert.Equal(t, uint8(1), up, "preferred wan2 (20ms) must win over faster wan1 (6ms) and relay (10ms)")
+		assert.False(t, hi.PinnedRelay().IsValid())
+		assert.Contains(t, logs.String(), `reason="preferred uplink"`)
+	})
+
+	t.Run("already on preferred uplink stays put despite faster wan1 and relay", func(t *testing.T) {
+		cm, hi, logs := newSetup(false, false, defaultYAML)
+		hi.remote.Store(&remoteVia{addr: remoteAddr, uplink: 1})
+		for range 5 {
+			cm.judgePathProbe(hi, makeRound(6*ms, 20*ms, 5*ms))
+		}
+		_, up := hi.GetRemoteVia()
+		assert.Equal(t, uint8(1), up)
+		assert.False(t, hi.PinnedRelay().IsValid())
+		assert.NotContains(t, logs.String(), "Path probe moved the peer")
+		assert.NotContains(t, logs.String(), "Path probe pinned a faster relay")
+	})
+
+	t.Run("failover when preferred uplink stops answering falls back to wan1", func(t *testing.T) {
+		cm, hi, logs := newSetup(false, false, defaultYAML)
+		hi.remote.Store(&remoteVia{addr: remoteAddr, uplink: 1})
+
+		cm.judgePathProbe(hi, makeRound(6*ms, 0, 30*ms))
+		_, up := hi.GetRemoteVia()
+		assert.Equal(t, uint8(0), up, "must fail over to wan1 when wan2 stops answering")
+		assert.Contains(t, logs.String(), `reason="path in use stopped answering"`)
+	})
+
+	t.Run("failover under bulk_probe_gate when preferred uplink is bulkBlocked", func(t *testing.T) {
+		cm, hi, logs := newSetup(true, false, defaultYAML)
+		hi.remote.Store(&remoteVia{addr: remoteAddr, uplink: 1})
+		now := time.Now()
+		hi.probeMu.Lock()
+		hi.bulkStats = map[pathKey]bulkResult{
+			{uplink: 1}: {At: now, SentPackets: 30, RecvPackets: 14, State: "cut"},
+		}
+		hi.probeMu.Unlock()
+
+		cm.judgePathProbe(hi, makeRound(6*ms, 20*ms, 30*ms))
+		_, up := hi.GetRemoteVia()
+		assert.Equal(t, uint8(0), up, "must fail over to wan1 when preferred wan2 fails 32KB bulk check")
+		assert.Contains(t, logs.String(), `reason="path in use failed 32KB bulk check"`)
+	})
+
+	t.Run("recovery waits for clean rounds and bulk check then switches back despite higher RTT", func(t *testing.T) {
+		cm, hi, logs := newSetup(true, false, defaultYAML)
+		hi.remote.Store(&remoteVia{addr: remoteAddr, uplink: 1})
+
+		// First, fail over because wan2 stopped answering.
+		cm.judgePathProbe(hi, makeRound(6*ms, 0, 30*ms))
+		_, up := hi.GetRemoteVia()
+		require.Equal(t, uint8(0), up)
+
+		// Now wan2 recovers (20ms vs wan1 6ms): first 2 clean rounds must stay on wan1.
+		for range pathProbeRounds - 1 {
+			cm.judgePathProbe(hi, makeRound(6*ms, 20*ms, 30*ms))
+			_, up = hi.GetRemoteVia()
+			assert.Equal(t, uint8(0), up, "must wait for %d consecutive clean rounds before returning to wan2", pathProbeRounds)
+		}
+
+		// 3rd clean round passes pathCleanForReturn, but bulk_probe_gate holds until 32KB check passes.
+		cm.judgePathProbe(hi, makeRound(6*ms, 20*ms, 30*ms))
+		_, up = hi.GetRemoteVia()
+		assert.Equal(t, uint8(0), up, "bulk_probe_gate must hold promotion until wan2 passes 32KB check")
+		assert.Contains(t, logs.String(), "Path probe holding direct promotion pending 32KB bulk check")
+		assert.Contains(t, logs.String(), "uplink=1")
+
+		// Once wan2 passes the 32KB bulk check, the next round switches back to wan2 despite 20ms > 6ms.
+		hi.probeMu.Lock()
+		hi.bulkStats = map[pathKey]bulkResult{
+			{uplink: 1}: {At: time.Now(), SentPackets: 30, RecvPackets: 30, State: "ok"},
+		}
+		hi.probeMu.Unlock()
+
+		cm.judgePathProbe(hi, makeRound(6*ms, 20*ms, 30*ms))
+		_, up = hi.GetRemoteVia()
+		assert.Equal(t, uint8(1), up, "must return to preferred wan2 despite higher RTT once clean and bulk-verified")
+		assert.Contains(t, logs.String(), `reason="preferred uplink"`)
+	})
+
+	t.Run("failover onto preferred wan2 when wan1 dies preserves stopped answering reason", func(t *testing.T) {
+		cm, hi, logs := newSetup(false, false, defaultYAML)
+		// Starts on wan1 (0), and wan1 stops answering while preferred wan2 answers.
+		cm.judgePathProbe(hi, makeRound(0, 20*ms, 10*ms))
+		_, up := hi.GetRemoteVia()
+		assert.Equal(t, uint8(1), up, "must fail over onto wan2 immediately when wan1 stops answering")
+		assert.False(t, hi.PinnedRelay().IsValid())
+		assert.Contains(t, logs.String(), `reason="path in use stopped answering"`)
+	})
+
+	t.Run("multi-uplink lighthouse respects explicit preference for wan1 (u0)", func(t *testing.T) {
+		preferWan1YAML := `listen:
+  preferred_uplinks:
+    wan1:
+      - 192.168.110.11
+`
+		cm, hi, logs := newSetup(false, true, preferWan1YAML)
+		// Needs migration is false when already on preferred u0, even on a multi-uplink lighthouse.
+		assert.False(t, cm.needsPrimaryMigration(hi))
+
+		// Staying on u0 when u0 and u1 are both live must NOT migrate off u0.
+		cm.judgePathProbe(hi, makeRound(20*ms, 6*ms, 10*ms))
+		_, up := hi.GetRemoteVia()
+		assert.Equal(t, uint8(0), up, "multi-uplink LH must honor explicit preference for wan1 (u0)")
+		assert.NotContains(t, logs.String(), "Path probe moved the peer")
+
+		// When started on u1, peer migrates onto preferred u0 after clean rounds.
+		hi.remote.Store(&remoteVia{addr: remoteAddr, uplink: 1})
+		assert.True(t, cm.needsPrimaryMigration(hi))
+		for range pathProbeRounds {
+			cm.judgePathProbe(hi, makeRound(20*ms, 6*ms, 10*ms))
+		}
+		_, up = hi.GetRemoteVia()
+		assert.Equal(t, uint8(0), up, "multi-uplink LH must move to preferred u0 after clean rounds")
+		assert.Contains(t, logs.String(), `reason="preferred uplink"`)
+	})
 }

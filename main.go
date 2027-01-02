@@ -556,6 +556,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 		ifce.reloadDisconnectInvalid(c)
 		ifce.reloadSendRecvError(c)
 		ifce.reloadAcceptRecvError(c)
+		connManager.reloadPreferredUplinks(c, true)
 
 		handshakeManager.f = ifce
 		if len(uplinks) > 0 {
@@ -588,6 +589,7 @@ func Main(c *config.C, configTest bool, buildVersion string, l *slog.Logger, dev
 	}
 
 	if configTest {
+		validatePreferredUplinksConfig(c, ups, l)
 		return nil, nil
 	}
 

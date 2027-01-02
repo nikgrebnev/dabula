@@ -1,10 +1,13 @@
 package nebula
 
 import (
+	"cmp"
 	"fmt"
 	"log/slog"
 	"math"
 	"net"
+	"net/netip"
+	"slices"
 	"strconv"
 
 	"github.com/slackhq/nebula/config"
@@ -176,4 +179,152 @@ func (f *Interface) extraUplinkConns() []udp.Conn {
 		out = append(out, u.Conn)
 	}
 	return out
+}
+
+// preferredUplinkRule pins matching peer VPN addresses to a specific direct
+// uplink whenever that uplink is healthy.
+type preferredUplinkRule struct {
+	prefix netip.Prefix
+	uplink uint8
+}
+
+// parsePreferredUplinks reads listen.preferred_uplinks (<uplink-name> -> list
+// of IP/CIDR strings) and resolves uplink names against uplinks. Unknown
+// uplink names and invalid IP/CIDR entries log a warning and are skipped so a
+// bad rule never breaks startup or HUP reload.
+func parsePreferredUplinks(c *config.C, uplinks []UplinkConn, l *slog.Logger) []preferredUplinkRule {
+	if len(uplinks) == 0 {
+		return nil
+	}
+	names := make([]string, len(uplinks))
+	for i, u := range uplinks {
+		names[i] = u.Name
+	}
+	return parsePreferredUplinksByName(c, names, l)
+}
+
+// validatePreferredUplinksConfig validates listen.preferred_uplinks against
+// parsed uplinkConfig entries during configTest when UDP sockets are not open.
+func validatePreferredUplinksConfig(c *config.C, ups []uplinkConfig, l *slog.Logger) {
+	if len(ups) == 0 {
+		return
+	}
+	names := make([]string, len(ups))
+	for i, u := range ups {
+		names[i] = u.Name
+	}
+	parsePreferredUplinksByName(c, names, l)
+}
+
+func parsePreferredUplinksByName(c *config.C, uplinkNames []string, l *slog.Logger) []preferredUplinkRule {
+	if len(uplinkNames) == 0 || c == nil {
+		return nil
+	}
+	raw := c.Get("listen.preferred_uplinks")
+	if raw == nil {
+		return nil
+	}
+
+	rawMap := make(map[string]any)
+	switch m := raw.(type) {
+	case map[string]any:
+		for k, v := range m {
+			rawMap[k] = v
+		}
+	case map[any]any:
+		for k, v := range m {
+			ks, ok := k.(string)
+			if !ok {
+				if l != nil {
+					l.Warn("Ignoring non-string uplink key in listen.preferred_uplinks", "key", k)
+				}
+				continue
+			}
+			rawMap[ks] = v
+		}
+	default:
+		if l != nil {
+			l.Warn("listen.preferred_uplinks must be a map; ignoring", "type", fmt.Sprintf("%T", raw))
+		}
+		return nil
+	}
+	if len(rawMap) == 0 {
+		return nil
+	}
+
+	byName := make(map[string]uint8, len(uplinkNames))
+	for k, name := range uplinkNames {
+		byName[name] = uint8(k)
+	}
+
+	names := make([]string, 0, len(rawMap))
+	for name := range rawMap {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	var rules []preferredUplinkRule
+	for _, name := range names {
+		upIdx, ok := byName[name]
+		if !ok {
+			if l != nil {
+				l.Warn("Unknown uplink in listen.preferred_uplinks; skipping", "uplink", name)
+			}
+			continue
+		}
+
+		val := rawMap[name]
+		if val == nil {
+			continue
+		}
+
+		var entries []any
+		switch xs := val.(type) {
+		case []any:
+			entries = xs
+		case []string:
+			entries = make([]any, len(xs))
+			for i, s := range xs {
+				entries[i] = s
+			}
+		default:
+			if l != nil {
+				l.Warn("listen.preferred_uplinks entry must be a list; skipping", "uplink", name, "type", fmt.Sprintf("%T", val))
+			}
+			continue
+		}
+
+		for _, item := range entries {
+			s, ok := item.(string)
+			if !ok {
+				if l != nil {
+					l.Warn("Invalid IP/CIDR entry in listen.preferred_uplinks; skipping", "uplink", name, "entry", item)
+				}
+				continue
+			}
+			var pfx netip.Prefix
+			if p, err := netip.ParsePrefix(s); err == nil {
+				pfx = p.Masked()
+			} else if addr, err := netip.ParseAddr(s); err == nil {
+				pfx = netip.PrefixFrom(addr, addr.BitLen())
+			} else {
+				if l != nil {
+					l.Warn("Invalid IP/CIDR in listen.preferred_uplinks; skipping", "uplink", name, "entry", s)
+				}
+				continue
+			}
+			rules = append(rules, preferredUplinkRule{prefix: pfx, uplink: upIdx})
+		}
+	}
+
+	slices.SortFunc(rules, func(a, b preferredUplinkRule) int {
+		if c := cmp.Compare(b.prefix.Bits(), a.prefix.Bits()); c != 0 {
+			return c
+		}
+		if c := a.prefix.Addr().Compare(b.prefix.Addr()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.uplink, b.uplink)
+	})
+	return rules
 }
